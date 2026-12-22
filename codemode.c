@@ -2,10 +2,15 @@
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
-#include <luajit.h>
 #include <math.h>
 #include <ctype.h>
 #include <errno.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <sys/select.h>
+#include <sys/types.h>
 
 #define CM_MEMORY_LIMIT (256u * 1024u * 1024u)
 #define CM_MAX_OUTPUT_CHARS (16u * 1024u * 1024u)
@@ -31,26 +36,43 @@ typedef struct {
   int ok;
 } CALL_REC;
 
-enum { CM_ERR_NONE = 0, CM_ERR_LUA, CM_ERR_TIMEOUT, CM_ERR_INTERRUPT, CM_ERR_OUTPUT };
+/* Child-side Lua sandbox state. */
+enum { CM_ERR_NONE = 0, CM_ERR_LUA, CM_ERR_OUTPUT, CM_ERR_IPC };
 
 typedef struct {
   LUA_MEM mem;
-  double deadline;
-  int timeout_ms;
+  int fd_in, fd_out;
   int exited;
   int error_kind;
-  OUT_ITEM *items;
-  size_t nitems, cap_items;
-  BUF console;
-  int console_calls;
+  int allow_store;
   size_t out_chars;
   size_t out_calls;
   json_object *store;
   int store_dirty;
+  int call_seq;
+  char out_err[160];
+  BUF in_buf;
+  TOOL_DEF *defs;
+  char **owned_params;
+  int ndefs;
+} CM;
+
+/* Parent-side collected result of one forked sandbox run. */
+typedef struct {
+  int ok;
+  int timed_out;
+  int interrupted;
+  char *error;
+  OUT_ITEM *items;
+  size_t nitems, cap_items;
+  BUF console; int console_calls;
   CALL_REC *calls;
   size_t ncalls, cap_calls;
-  char out_err[160];
-} CM;
+  json_object *store;
+  int max_tokens;
+  int timeout_ms;
+  double wall;
+} SB_RESULT;
 
 static void *cm_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
   LUA_MEM *m = ud;
@@ -70,29 +92,97 @@ static void *cm_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
   return np;
 }
 
-static CM *cm_from_L(lua_State *L) {
-  void *ud = 0;
-  lua_getallocf(L, &ud);
-  return ud ? ((LUA_MEM *)ud)->cm : 0;
-}
 static CM *cm_up(lua_State *L) { return (CM *)lua_touserdata(L, lua_upvalueindex(1)); }
 
-static void cm_check(lua_State *L, CM *cm) {
-  if(!cm) return;
-  if(cm->exited) luaL_error(L, "__soloua_exit__");
-  if(IN) {
-    cm->error_kind = CM_ERR_INTERRUPT;
-    luaL_error(L, "Script interrupted");
-  }
-  if(cm->deadline > 0 && now_mono() >= cm->deadline) {
-    cm->error_kind = CM_ERR_TIMEOUT;
-    luaL_error(L, "Execution timed out after %d ms", cm->timeout_ms);
-  }
+static void cm_check_exited(lua_State *L, CM *cm) {
+  if(cm && cm->exited) luaL_error(L, "__soloua_exit__");
 }
-static void cm_hook(lua_State *L, lua_Debug *ar) {
-  (void)ar;
-  CM *cm = cm_from_L(L);
-  cm_check(L, cm);
+
+/* ------------------------------------------------------------------------- */
+/* IPC line helpers                                                          */
+
+static int ipc_write_all(int fd, const char *p, size_t n) {
+  while(n) {
+    ssize_t w = write(fd, p, n);
+    if(w < 0) {
+      if(errno == EINTR) continue;
+      return -1;
+    }
+    if(w == 0) return -1;
+    p += w;
+    n -= (size_t)w;
+  }
+  return 0;
+}
+
+static int ipc_send_json(int fd, json_object *o) {
+  const char *s = json_object_to_json_string_ext(o, JSON_PLAIN);
+  if(!s) return -1;
+  size_t n = strlen(s);
+  if(ipc_write_all(fd, s, n) != 0) return -1;
+  return ipc_write_all(fd, "\n", 1);
+}
+
+static int ipc_extract_line(BUF *acc, char **line) {
+  if(acc->n == 0) return 0;
+  char *nl = memchr(acc->p, '\n', acc->n);
+  if(!nl) return 0;
+  size_t len = (size_t)(nl - acc->p);
+  if(len > 0 && acc->p[len - 1] == '\r') len--;
+  *line = xstrndup(acc->p, len);
+  size_t consumed = (size_t)(nl - acc->p) + 1;
+  size_t rest = acc->n - consumed;
+  if(rest) memmove(acc->p, nl + 1, rest);
+  acc->n = rest;
+  if(acc->p) acc->p[acc->n] = 0;
+  return 1;
+}
+
+/* status: 0 line, 1 EOF, 2 deadline, 3 interrupted, 4 error */
+static int ipc_read_line(int fd, BUF *acc, char **line, double deadline,
+                         int check_signal, int *status) {
+  *line = 0;
+  *status = 0;
+  if(ipc_extract_line(acc, line)) return 0;
+  char tmp[65536];
+  for(;;) {
+    if(check_signal && IN) { *status = 3; return -1; }
+    double wait = 0.1;
+    int timed = 0;
+    if(deadline > 0) {
+      timed = 1;
+      double rem = deadline - now_mono();
+      if(rem <= 0) { *status = 2; return -1; }
+      if(rem < wait) wait = rem;
+    }
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    struct timeval tv;
+    tv.tv_sec = (time_t)wait;
+    tv.tv_usec = (suseconds_t)((wait - (double)tv.tv_sec) * 1000000.0);
+    if(tv.tv_usec < 0) tv.tv_usec = 0;
+    int sr = select(fd + 1, &rfds, 0, 0, (timed || check_signal) ? &tv : 0);
+    if(sr < 0) {
+      if(errno == EINTR) continue;
+      *status = 4;
+      return -1;
+    }
+    if(sr == 0) continue;
+    ssize_t n = read(fd, tmp, sizeof tmp);
+    if(n < 0) {
+      if(errno == EINTR) continue;
+      *status = 4;
+      return -1;
+    }
+    if(n == 0) {
+      if(ipc_extract_line(acc, line)) return 0;
+      *status = 1;
+      return -1;
+    }
+    ba(acc, tmp, (size_t)n);
+    if(ipc_extract_line(acc, line)) return 0;
+  }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -174,7 +264,6 @@ static json_object *lua2json(L2J *st, int idx) {
       KV *kvs = 0; size_t nkv = 0, cap = 0;
       lua_pushnil(L);
       while(lua_next(L, idx) != 0) {
-        /* key at -2, value at -1 */
         int kt = lua_type(L, -2);
         char *ks = 0;
         if(kt == LUA_TSTRING) {
@@ -286,7 +375,25 @@ static char *lua_value_to_json_string(lua_State *L, int idx, CM *cm) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Output and call tracking helpers                                          */
+/* Child output helpers (stream events to the parent)                        */
+
+static int cm_send_text_event(CM *cm, const char *s, size_t n) {
+  json_object *ev = json_object_new_object();
+  A(ev, "t", S("text"));
+  A(ev, "s", json_object_new_string_len(s, (int)n));
+  int rc = ipc_send_json(cm->fd_out, ev);
+  json_object_put(ev);
+  return rc;
+}
+
+static int cm_send_console_event(CM *cm, const char *s, size_t n) {
+  json_object *ev = json_object_new_object();
+  A(ev, "t", S("console"));
+  A(ev, "s", json_object_new_string_len(s, (int)n));
+  int rc = ipc_send_json(cm->fd_out, ev);
+  json_object_put(ev);
+  return rc;
+}
 
 static int cm_add_item_raw(CM *cm, const char *s, size_t n) {
   if(cm->out_calls >= CM_MAX_OUTPUT_ITEMS) {
@@ -299,13 +406,11 @@ static int cm_add_item_raw(CM *cm, const char *s, size_t n) {
     snprintf(cm->out_err, sizeof cm->out_err, "Output limit exceeded: more than %u characters of output", CM_MAX_OUTPUT_CHARS);
     return -1;
   }
-  if(cm->nitems == cm->cap_items) {
-    cm->cap_items = cm->cap_items ? cm->cap_items * 2 : 8;
-    cm->items = realloc(cm->items, cm->cap_items * sizeof *cm->items);
+  if(cm_send_text_event(cm, s, n) != 0) {
+    cm->error_kind = CM_ERR_IPC;
+    snprintf(cm->out_err, sizeof cm->out_err, "codemode host disconnected");
+    return -1;
   }
-  cm->items[cm->nitems].data = xstrndup(s, n);
-  cm->items[cm->nitems].len = n;
-  cm->nitems++;
   cm->out_chars += n;
   cm->out_calls++;
   return 0;
@@ -323,21 +428,12 @@ static void cm_add_console(lua_State *L, CM *cm, const char *s, size_t n) {
     cm->error_kind = CM_ERR_OUTPUT;
     luaL_error(L, "Output limit exceeded: more than %u characters of output", CM_MAX_OUTPUT_CHARS);
   }
-  ba(&cm->console, s, n);
-  ba(&cm->console, "\n", 1);
-  cm->console_calls++;
+  if(cm_send_console_event(cm, s, n) != 0) {
+    cm->error_kind = CM_ERR_IPC;
+    luaL_error(L, "codemode host disconnected");
+  }
   cm->out_chars += n;
   cm->out_calls++;
-}
-
-static void cm_record_call(CM *cm, const char *name, int ok) {
-  if(cm->ncalls == cm->cap_calls) {
-    cm->cap_calls = cm->cap_calls ? cm->cap_calls * 2 : 8;
-    cm->calls = realloc(cm->calls, cm->cap_calls * sizeof *cm->calls);
-  }
-  cm->calls[cm->ncalls].name = xstrdup(name);
-  cm->calls[cm->ncalls].ok = ok;
-  cm->ncalls++;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -345,7 +441,7 @@ static void cm_record_call(CM *cm, const char *name, int ok) {
 
 static int l_text(lua_State *L) {
   CM *cm = cm_up(L);
-  cm_check(L, cm);
+  cm_check_exited(L, cm);
   if(lua_gettop(L) < 1 || lua_isnil(L, 1)) return 0;
   if(lua_type(L, 1) == LUA_TSTRING) {
     size_t n = 0; const char *s = lua_tolstring(L, 1, &n);
@@ -397,7 +493,7 @@ static void console_join(lua_State *L, int from, BUF *out) {
 
 static int l_console(lua_State *L) {
   CM *cm = cm_up(L);
-  cm_check(L, cm);
+  cm_check_exited(L, cm);
   BUF b; bg(&b);
   console_join(L, 1, &b);
   cm_add_console(L, cm, b.p ? b.p : "", b.n);
@@ -415,7 +511,7 @@ static int l_exit(lua_State *L) {
 
 static int l_store(lua_State *L) {
   CM *cm = cm_up(L);
-  cm_check(L, cm);
+  cm_check_exited(L, cm);
   if(lua_gettop(L) < 1 || lua_type(L, 1) != LUA_TSTRING)
     return luaL_error(L, "store() expects a string key");
   const char *key = lua_tostring(L, 1);
@@ -450,7 +546,7 @@ static int l_store(lua_State *L) {
 
 static int l_load_store(lua_State *L) {
   CM *cm = cm_up(L);
-  cm_check(L, cm);
+  cm_check_exited(L, cm);
   if(lua_gettop(L) < 1 || lua_type(L, 1) != LUA_TSTRING)
     return luaL_error(L, "load() expects a string key");
   const char *key = lua_tostring(L, 1);
@@ -549,41 +645,37 @@ static void comparable_name(const char *s, char *out, size_t n) {
   out[j] = 0;
 }
 
-static const TOOL_DEF *callable_find_loose(const char *name) {
-  if(!name) return NULL;
+static const TOOL_DEF *callable_find_loose(CM *cm, const char *name) {
+  if(!name || !cm) return NULL;
   if(!strncmp(name, "tools.", 6)) name += 6;
-  const TOOL_DEF *exact = tool_find(name);
-  if(exact && strcmp(exact->name, "codemode") != 0) return exact;
+  for(int i = 0; i < cm->ndefs; i++) {
+    if(!strcmp(cm->defs[i].name, name)) return &cm->defs[i];
+  }
   char want[128]; comparable_name(name, want, sizeof want);
   if(!*want) return NULL;
   const TOOL_DEF *found = NULL;
   int count = 0;
-  for(int i = 0; i < tool_def_count(); i++) {
-    const TOOL_DEF *d = tool_def_at(i);
-    if(!strcmp(d->name, "codemode")) continue;
-    char c[128]; comparable_name(d->name, c, sizeof c);
-    if(!strcmp(c, want)) { found = d; count++; }
+  for(int i = 0; i < cm->ndefs; i++) {
+    char c[128]; comparable_name(cm->defs[i].name, c, sizeof c);
+    if(!strcmp(c, want)) { found = &cm->defs[i]; count++; }
   }
   return count == 1 ? found : NULL;
 }
 
-/* Simple BM25-ish ranking for the small built-in tool set. */
-static int search_hits(const char *query, int limit, const TOOL_DEF **hits, int max_hits) {
+static int search_hits(CM *cm, const char *query, int limit, const TOOL_DEF **hits, int max_hits) {
   char q[512];
   snprintf(q, sizeof q, "%s", query ? query : "");
   for(char *p = q; *p; p++) *p = (char)tolower((unsigned char)*p);
-  /* tokens */
   char *tokens[32]; int ntok = 0;
   char *save = 0;
   for(char *t = strtok_r(q, " \t\r\n,.;:/\\|_-", &save); t && ntok < 32; t = strtok_r(NULL, " \t\r\n,.;:/\\|_-", &save))
     tokens[ntok++] = t;
   typedef struct { const TOOL_DEF *d; double score; int idx; } HIT;
   HIT list[64]; int n = 0;
-  for(int i = 0; i < tool_def_count() && n < 64; i++) {
-    const TOOL_DEF *d = tool_def_at(i);
-    if(!strcmp(d->name, "codemode")) continue;
+  for(int i = 0; i < cm->ndefs && n < 64; i++) {
+    const TOOL_DEF *d = &cm->defs[i];
     char name[128], desc[4096], params[4096], guide[2048];
-    snprintf(name, sizeof name, "%s", d->name);
+    snprintf(name, sizeof name, "%s", d->name ? d->name : "");
     snprintf(desc, sizeof desc, "%s", d->description ? d->description : "");
     snprintf(params, sizeof params, "%s", d->params_json ? d->params_json : "");
     snprintf(guide, sizeof guide, "%s", d->guidelines ? d->guidelines : "");
@@ -602,7 +694,6 @@ static int search_hits(const char *query, int limit, const TOOL_DEF **hits, int 
     }
     if(score > 0) { list[n].d = d; list[n].score = score; list[n].idx = i; n++; }
   }
-  /* sort descending score, then original order */
   for(int i = 0; i < n; i++) {
     for(int j = i + 1; j < n; j++) {
       if(list[j].score > list[i].score || (list[j].score == list[i].score && list[j].idx < list[i].idx)) {
@@ -651,7 +742,7 @@ static void search_answer(const char *query, const TOOL_DEF **hits, int n, BUF *
 
 static int l_api(lua_State *L) {
   CM *cm = cm_up(L);
-  cm_check(L, cm);
+  cm_check_exited(L, cm);
   int nargs = lua_gettop(L);
   if(nargs == 0) return luaL_error(L, "api() expects a tool name, namespace, or { query = \"...\" }");
   BUF out; bg(&out);
@@ -660,14 +751,14 @@ static int l_api(lua_State *L) {
     int t = lua_type(L, i);
     if(t == LUA_TSTRING) {
       const char *s = lua_tostring(L, i);
-      const TOOL_DEF *d = callable_find_loose(s);
+      const TOOL_DEF *d = callable_find_loose(cm, s);
       if(d) {
         char *decl = codemode_declaration(d);
         bs(&out, decl);
         free(decl);
       } else {
         const TOOL_DEF *hits[16];
-        int n = search_hits(s, 6, hits, 16);
+        int n = search_hits(cm, s, 6, hits, 16);
         search_answer(s, hits, n, &out);
       }
     } else if(t == LUA_TTABLE) {
@@ -683,7 +774,7 @@ static int l_api(lua_State *L) {
       if(query_idx) {
         const char *q = lua_tostring(L, query_idx);
         const TOOL_DEF *hits[32];
-        int n = search_hits(q, limit, hits, 32);
+        int n = search_hits(cm, q, limit, hits, 32);
         search_answer(q, hits, n, &out);
       } else {
         lua_getfield(L, i, "namespace");
@@ -694,9 +785,9 @@ static int l_api(lua_State *L) {
         }
       }
       lua_pop(L, 1);
-      if(query_idx) { /* value still above? it was below? clean by stack reset below */ }
       lua_settop(L, nargs);
     } else {
+      bfree(&out);
       luaL_error(L, "api() arguments must be strings or { query = \"...\" } tables");
     }
   }
@@ -707,7 +798,7 @@ static int l_api(lua_State *L) {
 
 static int l_searchTools(lua_State *L) {
   CM *cm = cm_up(L);
-  cm_check(L, cm);
+  cm_check_exited(L, cm);
   if(lua_gettop(L) < 1 || lua_type(L, 1) != LUA_TSTRING)
     return luaL_error(L, "searchTools() expects a query string");
   const char *query = lua_tostring(L, 1);
@@ -736,7 +827,7 @@ static int l_searchTools(lua_State *L) {
     lua_pop(L, 1);
   }
   const TOOL_DEF *hits[64];
-  int n = search_hits(query, limit, hits, 64);
+  int n = search_hits(cm, query, limit, hits, 64);
   lua_createtable(L, n, 0);
   for(int i = 0; i < n; i++) {
     lua_createtable(L, 0, 2);
@@ -753,10 +844,10 @@ static int l_searchTools(lua_State *L) {
 
 static int l_describeTool(lua_State *L) {
   CM *cm = cm_up(L);
-  cm_check(L, cm);
+  cm_check_exited(L, cm);
   if(lua_gettop(L) < 1 || lua_type(L, 1) != LUA_TSTRING)
     return luaL_error(L, "describeTool() expects a tool name");
-  const TOOL_DEF *d = callable_find_loose(lua_tostring(L, 1));
+  const TOOL_DEF *d = callable_find_loose(cm, lua_tostring(L, 1));
   if(!d) { lua_pushnil(L); return 1; }
   char *decl = codemode_declaration(d);
   lua_pushstring(L, decl);
@@ -766,7 +857,7 @@ static int l_describeTool(lua_State *L) {
 
 static int l_describeNamespace(lua_State *L) {
   CM *cm = cm_up(L);
-  cm_check(L, cm);
+  cm_check_exited(L, cm);
   if(lua_gettop(L) < 1 || lua_type(L, 1) != LUA_TSTRING)
     return luaL_error(L, "describeNamespace() expects a namespace name");
   lua_pushnil(L);
@@ -779,7 +870,7 @@ static int l_describeNamespace(lua_State *L) {
 static int l_tool_call(lua_State *L) {
   CM *cm = cm_up(L);
   const char *name = lua_tostring(L, lua_upvalueindex(2));
-  cm_check(L, cm);
+  cm_check_exited(L, cm);
   json_object *args = 0;
   if(lua_gettop(L) >= 1 && !lua_isnil(L, 1)) {
     if(lua_type(L, 1) != LUA_TTABLE)
@@ -794,74 +885,66 @@ static int l_tool_call(lua_State *L) {
   } else {
     args = json_object_new_object();
   }
-  /* Keep the script's deadline hard, including a blocking bash tool call. */
-  int is_bash = !strcmp(name, "bash");
-  if(is_bash && cm->deadline > 0) {
-    double rem = cm->deadline - now_mono();
-    if(rem <= 0) {
-      cm_record_call(cm, name, 0);
-      json_object_put(args);
-      cm->error_kind = CM_ERR_TIMEOUT;
-      luaL_error(L, "Execution timed out after %d ms", cm->timeout_ms);
-    }
-    double cur = G(args, "timeout") ? GD(args, "timeout", 0) : 0;
-    if(!G(args, "timeout") || cur <= 0 || cur > rem) {
-      const char *js = json_object_to_json_string_ext(args, JSON_PLAIN);
-      json_object *copy = js ? json_tokener_parse(js) : 0;
-      if(copy && json_object_get_type(copy) == json_type_object) {
-        if(G(copy, "timeout")) json_object_object_del(copy, "timeout");
-        A(copy, "timeout", D(rem));
-        json_object_put(args);
-        args = copy;
-      } else if(copy) json_object_put(copy);
-    }
+  int id = ++cm->call_seq;
+  json_object *req = json_object_new_object();
+  A(req, "t", S("call"));
+  A(req, "id", N(id));
+  A(req, "name", S(name));
+  A(req, "args", args);
+  if(ipc_send_json(cm->fd_out, req) != 0) {
+    json_object_put(req);
+    return luaL_error(L, "codemode host disconnected");
   }
-  cm_check(L, cm);
-  TOOLRES res;
-  tool_execute(name, args, &res, 1);
-  json_object_put(args);
-  int bash_deadline_hit = is_bash && cm->deadline > 0 && res.is_error && !res.structured &&
-      res.text && strstr(res.text, "Command timed out after") && now_mono() >= cm->deadline;
-  cm_record_call(cm, name, res.is_error ? 0 : 1);
-  if(bash_deadline_hit) {
-    cm->error_kind = CM_ERR_TIMEOUT;
-    toolres_free(&res);
-    luaL_error(L, "Execution timed out after %d ms", cm->timeout_ms);
+  json_object_put(req);
+  char *line = 0;
+  int rd_status = 0;
+  if(ipc_read_line(cm->fd_in, &cm->in_buf, &line, 0, 0, &rd_status) != 0) {
+    return luaL_error(L, "codemode host disconnected");
   }
-  cm_check(L, cm);
-  if(res.is_error && !res.structured) {
-    const char *msg = res.text ? res.text : "tool failed";
-    lua_pushstring(L, msg);
-    toolres_free(&res);
-    return lua_error(L);
+  json_object *resp = json_tokener_parse(line);
+  free(line);
+  if(!resp || json_object_get_type(resp) != json_type_object) {
+    if(resp) json_object_put(resp);
+    return luaL_error(L, "codemode host sent an invalid tool response");
   }
-  if(res.structured) {
-    json_to_lua(L, res.structured, 0);
-  } else {
-    lua_pushstring(L, res.text ? res.text : "");
+  int ok = GB(resp, "ok", 0);
+  if(ok) {
+    json_object *v = G(resp, "value");
+    json_to_lua(L, v, 0);
+    json_object_put(resp);
+    return 1;
   }
-  toolres_free(&res);
-  return 1;
+  const char *err = GS(resp, "error");
+  lua_pushstring(L, err && *err ? err : "tool failed");
+  json_object_put(resp);
+  return lua_error(L);
 }
 
 static int l_tools_index(lua_State *L) {
-  (void)cm_up(L);
+  CM *cm = cm_up(L);
   if(lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
   const char *key = lua_tostring(L, 2);
-  const TOOL_DEF *d = callable_find_loose(key);
+  const TOOL_DEF *d = callable_find_loose(cm, key);
   if(d) {
     lua_getfield(L, 1, d->name);
     return 1;
   }
   if(!strcmp(key, "codemode") || !strcmp(key, "Codemode"))
     return luaL_error(L, "tools.codemode is not available: scripts cannot start other codemode scripts");
-  return luaL_error(L, "Unknown tool \"%s\". Available tools: read, write, edit, bash, grep, find, ls", key);
+  BUF b; bg(&b);
+  bf(&b, "Unknown tool \"%s\". Available tools: ", key);
+  for(int i = 0; i < cm->ndefs; i++) {
+    if(i > 0) bs(&b, ", ");
+    bs(&b, cm->defs[i].name ? cm->defs[i].name : "");
+  }
+  lua_pushlstring(L, b.p ? b.p : "", b.n);
+  bfree(&b);
+  return lua_error(L);
 }
 
 /* ------------------------------------------------------------------------- */
 /* Source options parsing                                                    */
 
-/* Returns pointer to the "@options:" directive body if line is an options line, else NULL. */
 static const char *options_directive(const char *line, size_t len) {
   size_t i = 0;
   while(i < len && (line[i] == ' ' || line[i] == '\t')) i++;
@@ -890,7 +973,6 @@ static int parse_source(const char *input, const char **code_out, int *max_token
   }
   const char *nl = strchr(input, '\n');
   size_t first_len = nl ? (size_t)(nl - input) : strlen(input);
-  /* Misplaced options line after line 1. */
   {
     int lineno = 1;
     const char *lp = nl ? nl + 1 : 0;
@@ -913,7 +995,7 @@ static int parse_source(const char *input, const char **code_out, int *max_token
     *err_out = xstrdup("The @options line must be followed by Lua source on subsequent lines");
     return -1;
   }
-  const char *rest = nl; /* include the newline so Lua line numbers match the source */
+  const char *rest = nl;
   const char *code = nl + 1;
   const char *q = code;
   while(*q && isspace((unsigned char)*q)) q++;
@@ -991,16 +1073,9 @@ static void set_cfunc(lua_State *L, int env, CM *cm, const char *name, lua_CFunc
   lua_setfield(L, env, name);
 }
 
-static void build_env(lua_State *L, CM *cm) {
+static void build_env(lua_State *L, CM *cm, json_object *args) {
   luaL_openlibs(L);
-  /* Disable the JIT engine: count hooks (timeouts, Ctrl-C) must fire in every loop. */
-  lua_getglobal(L, "jit");
-  if(lua_istable(L, -1)) {
-    lua_getfield(L, -1, "off");
-    if(lua_isfunction(L, -1)) lua_call(L, 0, 0);
-    else lua_pop(L, 1);
-  }
-  lua_pop(L, 1);
+  /* JIT stays enabled: timeout/Ctrl-C are enforced by the parent killing this process. */
   lua_newtable(L);
   int env = lua_gettop(L);
   static const char *safe_base[] = {
@@ -1024,7 +1099,6 @@ static void build_env(lua_State *L, CM *cm) {
       }
     } else lua_setfield(L, env, libs[i]);
   }
-  /* Remove string.dump: bytecode cannot be loaded anyway, keep the surface small. */
   lua_getfield(L, env, "string");
   if(lua_istable(L, -1)) { lua_pushnil(L); lua_setfield(L, -2, "dump"); }
   lua_pop(L, 1);
@@ -1037,14 +1111,15 @@ static void build_env(lua_State *L, CM *cm) {
   set_cfunc(L, env, cm, "text", l_text);
   set_cfunc(L, env, cm, "print", l_console);
   set_cfunc(L, env, cm, "exit", l_exit);
-  set_cfunc(L, env, cm, "store", l_store);
-  set_cfunc(L, env, cm, "load", l_load_store);
+  if(cm->allow_store) {
+    set_cfunc(L, env, cm, "store", l_store);
+    set_cfunc(L, env, cm, "load", l_load_store);
+  }
   set_cfunc(L, env, cm, "api", l_api);
   set_cfunc(L, env, cm, "searchTools", l_searchTools);
   set_cfunc(L, env, cm, "describeTool", l_describeTool);
   set_cfunc(L, env, cm, "describeNamespace", l_describeNamespace);
 
-  /* console table */
   lua_newtable(L);
   static const char *levels[] = { "log", "info", "warn", "error", "debug", NULL };
   for(int i = 0; levels[i]; i++) {
@@ -1054,11 +1129,9 @@ static void build_env(lua_State *L, CM *cm) {
   }
   lua_setfield(L, env, "console");
 
-  /* tools table with a case/punctuation-fallback metatable */
   lua_newtable(L);
-  for(int i = 0; i < tool_def_count(); i++) {
-    const TOOL_DEF *d = tool_def_at(i);
-    if(!strcmp(d->name, "codemode")) continue;
+  for(int i = 0; i < cm->ndefs; i++) {
+    const TOOL_DEF *d = &cm->defs[i];
     lua_pushlightuserdata(L, cm);
     lua_pushstring(L, d->name);
     lua_pushcclosure(L, l_tool_call, 2);
@@ -1071,12 +1144,10 @@ static void build_env(lua_State *L, CM *cm) {
   lua_setmetatable(L, -2);
   lua_setfield(L, env, "tools");
 
-  /* ALL_TOOLS */
   lua_newtable(L);
   int idx = 1;
-  for(int i = 0; i < tool_def_count(); i++) {
-    const TOOL_DEF *d = tool_def_at(i);
-    if(!strcmp(d->name, "codemode")) continue;
+  for(int i = 0; i < cm->ndefs; i++) {
+    const TOOL_DEF *d = &cm->defs[i];
     lua_createtable(L, 0, 2);
     lua_pushstring(L, d->name);
     lua_setfield(L, -2, "name");
@@ -1087,6 +1158,11 @@ static void build_env(lua_State *L, CM *cm) {
     lua_rawseti(L, -2, idx++);
   }
   lua_setfield(L, env, "ALL_TOOLS");
+
+  if(args) {
+    json_to_lua(L, args, 0);
+    lua_setfield(L, env, "args");
+  }
 }
 
 static int cm_msghandler(lua_State *L) {
@@ -1109,23 +1185,190 @@ static int cm_msghandler(lua_State *L) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Formatting helpers                                                        */
+/* Child sandbox                                                             */
 
-static void append_error_and_summary(BUF *out, CM *cm, const char *error, int include_summary) {
+static void sandbox_child(const char *code, json_object *args, const char *chunkname,
+                          int allow_store, int fd_in, int fd_out) {
+  CM cm;
+  memset(&cm, 0, sizeof cm);
+  cm.fd_in = fd_in;
+  cm.fd_out = fd_out;
+  cm.allow_store = allow_store;
+  cm.mem.limit = CM_MEMORY_LIMIT;
+  cm.mem.cm = &cm;
+  if(allow_store) {
+    json_object *ss = SSN ? G(SSN, "codemode_store") : 0;
+    if(ss && json_object_get_type(ss) == json_type_object) {
+      const char *sj = json_object_to_json_string_ext(ss, JSON_PLAIN);
+      cm.store = sj ? json_tokener_parse(sj) : 0;
+      if(!cm.store || json_object_get_type(cm.store) != json_type_object) {
+        if(cm.store) json_object_put(cm.store);
+        cm.store = json_object_new_object();
+      }
+    } else cm.store = json_object_new_object();
+  }
+  cm.ndefs = tool_collect_callable(&cm.defs, &cm.owned_params);
+  char *error = 0;
+  int ok = 0;
+  lua_State *L = lua_newstate(cm_alloc, &cm.mem);
+  if(!L) {
+    error = xstrdup("cannot create Lua state");
+  } else {
+    build_env(L, &cm, args);
+    int env = 1;
+    lua_pushcfunction(L, cm_msghandler);
+    int lstatus = luaL_loadbuffer(L, code, strlen(code), chunkname);
+    if(lstatus != 0) {
+      const char *m = lua_tostring(L, -1);
+      error = xstrdup(m ? m : "syntax error");
+    } else {
+      lua_pushvalue(L, env);
+      lua_setfenv(L, -2);
+      int status = lua_pcall(L, 0, LUA_MULTRET, 2);
+      const char *m = status != 0 ? lua_tostring(L, -1) : 0;
+      if(cm.exited && cm.error_kind == CM_ERR_NONE) {
+        ok = 1;
+      } else if(cm.error_kind != CM_ERR_NONE) {
+        ok = 0;
+        error = xstrdup(cm.out_err[0] ? cm.out_err : "sandbox error");
+      } else if(status != 0) {
+        ok = 0;
+        if(cm.mem.failed) error = xstrdup("not enough memory");
+        else error = xstrdup(m && *m ? m : "Lua error");
+      } else if(cm.mem.failed) {
+        ok = 0;
+        error = xstrdup("not enough memory");
+      } else {
+        ok = 1;
+        int top = lua_gettop(L);
+        for(int i = 3; i <= top; i++) {
+          int t = lua_type(L, i);
+          if(t == LUA_TNIL) continue;
+          char *js = 0, *err = 0;
+          if(t == LUA_TSTRING) {
+            size_t n = 0; const char *s = lua_tolstring(L, i, &n);
+            js = xstrndup(s, n);
+          } else if(lua_json_string_safe(L, i, &js, &err) != 0) {
+            ok = 0;
+            error = err ? err : xstrdup("cannot serialize return value");
+            break;
+          }
+          if(cm_add_item_raw(&cm, js, strlen(js)) != 0) {
+            ok = 0;
+            free(error);
+            error = xstrdup(cm.out_err[0] ? cm.out_err : "output error");
+            free(js);
+            break;
+          }
+          free(js);
+        }
+        if(ok && cm.error_kind != CM_ERR_NONE) {
+          ok = 0;
+          error = xstrdup(cm.out_err[0] ? cm.out_err : "sandbox error");
+        }
+      }
+    }
+  }
+  json_object *done = json_object_new_object();
+  A(done, "t", S("done"));
+  A(done, "ok", B(ok));
+  if(ok) {
+    if(allow_store && cm.store_dirty && cm.store)
+      A(done, "store", json_object_get(cm.store));
+  } else {
+    A(done, "error", S(error ? error : "unknown error"));
+  }
+  ipc_send_json(fd_out, done);
+  json_object_put(done);
+  free(error);
+  if(L) lua_close(L);
+  tool_free_collected(cm.defs, cm.owned_params, cm.ndefs);
+  if(cm.store) json_object_put(cm.store);
+  bfree(&cm.in_buf);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Parent-side collection and formatting                                     */
+
+static void pc_add_item(SB_RESULT *sb, const char *s, size_t n) {
+  if(sb->nitems == sb->cap_items) {
+    sb->cap_items = sb->cap_items ? sb->cap_items * 2 : 8;
+    sb->items = realloc(sb->items, sb->cap_items * sizeof *sb->items);
+  }
+  sb->items[sb->nitems].data = xstrndup(s, n);
+  sb->items[sb->nitems].len = n;
+  sb->nitems++;
+}
+
+static void pc_add_console(SB_RESULT *sb, const char *s, size_t n) {
+  ba(&sb->console, s, n);
+  ba(&sb->console, "\n", 1);
+  sb->console_calls++;
+}
+
+static void pc_record_call(SB_RESULT *sb, const char *name, int ok) {
+  if(sb->ncalls == sb->cap_calls) {
+    sb->cap_calls = sb->cap_calls ? sb->cap_calls * 2 : 8;
+    sb->calls = realloc(sb->calls, sb->cap_calls * sizeof *sb->calls);
+  }
+  sb->calls[sb->ncalls].name = xstrdup(name ? name : "");
+  sb->calls[sb->ncalls].ok = ok;
+  sb->ncalls++;
+}
+
+static void sb_free(SB_RESULT *sb) {
+  if(!sb) return;
+  free(sb->error);
+  for(size_t i = 0; i < sb->nitems; i++) free(sb->items[i].data);
+  free(sb->items);
+  bfree(&sb->console);
+  for(size_t i = 0; i < sb->ncalls; i++) free(sb->calls[i].name);
+  free(sb->calls);
+  if(sb->store) json_object_put(sb->store);
+  memset(sb, 0, sizeof *sb);
+}
+
+static void build_body(const SB_RESULT *sb, int numbered, BUF *body) {
+  int total_text = (int)sb->nitems;
+  for(size_t i = 0; i < sb->nitems; i++) {
+    if(i > 0 && body->n > 0 && body->p[body->n - 1] != '\n') ba(body, "\n", 1);
+    if(numbered && total_text > 1) bf(body, "==> text %d/%d <==\n", (int)i + 1, total_text);
+    ba(body, sb->items[i].data, sb->items[i].len);
+  }
+  if(sb->console_calls > 0) {
+    if(body->n > 0 && body->p[body->n - 1] != '\n') ba(body, "\n", 1);
+    bs(body, "<console_output>\n");
+    if(sb->console.n) ba(body, sb->console.p, sb->console.n);
+    if(sb->console.n == 0 || sb->console.p[sb->console.n - 1] != '\n') ba(body, "\n", 1);
+    bs(body, "</console_output>");
+  }
+}
+
+static void append_error_and_summary(BUF *out, const SB_RESULT *sb, const char *error, int include_summary) {
   if(out->n > 0 && out->p[out->n - 1] != '\n') ba(out, "\n", 1);
   bs(out, "Script error:\n");
   bs(out, error && *error ? error : "unknown error");
   if(include_summary) {
     ba(out, "\n\n", 2);
-    if(cm->ncalls == 0) bs(out, "No tool calls were made.");
+    if(sb->ncalls == 0) bs(out, "No tool calls were made.");
     else {
       bs(out, "Tool calls made before the failure (they are not undone): ");
-      for(size_t i = 0; i < cm->ncalls; i++) {
+      for(size_t i = 0; i < sb->ncalls; i++) {
         if(i > 0) bs(out, ", ");
-        bf(out, "%s (%s)", cm->calls[i].name, cm->calls[i].ok ? "ok" : "error");
+        bf(out, "%s (%s)", sb->calls[i].name, sb->calls[i].ok ? "ok" : "error");
       }
     }
   }
+}
+
+static char *sb_error_text(const SB_RESULT *sb) {
+  if(sb->timed_out) {
+    BUF b; bg(&b);
+    bf(&b, "Script timed out: %s", sb->error && *sb->error ? sb->error : "Execution timed out");
+    return b.p ? b.p : xstrdup("Script timed out");
+  }
+  if(sb->interrupted) return xstrdup("Script aborted: Interrupted");
+  return xstrdup(sb->error && *sb->error ? sb->error : "unknown error");
 }
 
 static void truncate_combined(const char *combined, size_t len, int max_tokens, BUF *out) {
@@ -1156,18 +1399,197 @@ static void truncate_combined(const char *combined, size_t len, int max_tokens, 
 }
 
 /* ------------------------------------------------------------------------- */
-/* run_codemode_tool                                                         */
+/* Forked sandbox runner                                                     */
 
-static char *format_error_for_kind(CM *cm, const char *lua_error) {
-  if(cm->error_kind == CM_ERR_TIMEOUT) {
-    BUF b; bg(&b);
-    bf(&b, "Script timed out: Execution timed out after %d ms", cm->timeout_ms);
-    return b.p;
+static int run_sandbox(const char *code_input, json_object *args, const char *chunkname,
+                       int allow_store, double caller_deadline, SB_RESULT *sb) {
+  memset(sb, 0, sizeof *sb);
+  double started = now_mono();
+  const char *code = 0;
+  int max_tokens = DEFAULT_MAX_OUTPUT_TOKENS, timeout_ms = 0;
+  char *perr = 0;
+  if(parse_source(code_input, &code, &max_tokens, &timeout_ms, &perr) != 0) {
+    sb->ok = 0;
+    sb->error = perr ? perr : xstrdup("invalid source");
+    sb->max_tokens = max_tokens;
+    sb->timeout_ms = timeout_ms;
+    sb->wall = now_mono() - started;
+    return 0;
   }
-  if(cm->error_kind == CM_ERR_INTERRUPT) return xstrdup("Script aborted: Interrupted");
-  if(cm->error_kind == CM_ERR_OUTPUT && cm->out_err[0]) return xstrdup(cm->out_err);
-  return xstrdup(lua_error && *lua_error ? lua_error : "unknown error");
+  sb->max_tokens = max_tokens;
+  sb->timeout_ms = timeout_ms;
+  double deadline = timeout_ms > 0 ? started + (double)timeout_ms / 1000.0 : 0;
+  if(caller_deadline > 0 && (deadline == 0 || caller_deadline < deadline)) deadline = caller_deadline;
+  if(deadline > 0 && now_mono() >= deadline) {
+    sb->ok = 0;
+    sb->timed_out = 1;
+    BUF b; bg(&b);
+    if(timeout_ms > 0) bf(&b, "Execution timed out after %d ms", timeout_ms);
+    else bs(&b, "Execution timed out");
+    sb->error = b.p ? b.p : xstrdup("Execution timed out");
+    sb->wall = now_mono() - started;
+    return 0;
+  }
+  int p2c[2], c2p[2];
+  if(pipe(p2c) != 0) {
+    sb->error = xstrdup("cannot create pipe");
+    return 0;
+  }
+  if(pipe(c2p) != 0) {
+    close(p2c[0]); close(p2c[1]);
+    sb->error = xstrdup("cannot create pipe");
+    return 0;
+  }
+  pid_t pid = fork();
+  if(pid < 0) {
+    close(p2c[0]); close(p2c[1]); close(c2p[0]); close(c2p[1]);
+    sb->error = xstrdup("cannot fork sandbox worker");
+    return 0;
+  }
+  if(pid == 0) {
+    close(p2c[1]);
+    close(c2p[0]);
+    setpgid(0, 0);
+    signal(SIGINT, SIG_IGN);
+    sandbox_child(code, args, chunkname, allow_store, p2c[0], c2p[1]);
+    close(p2c[0]);
+    close(c2p[1]);
+    _exit(0);
+  }
+  close(p2c[0]);
+  close(c2p[1]);
+  (void)setpgid(pid, pid);
+
+  BUF inbuf; bg(&inbuf);
+  int done_received = 0;
+  for(;;) {
+    char *line = 0;
+    int rstatus = 0;
+    if(ipc_read_line(c2p[0], &inbuf, &line, deadline, 1, &rstatus) != 0) {
+      if(rstatus == 2) sb->timed_out = 1;
+      else if(rstatus == 3) sb->interrupted = 1;
+      else if(rstatus == 1) {
+        if(!sb->error) sb->error = xstrdup("sandbox worker exited before returning a result");
+      } else {
+        if(!sb->error) sb->error = xstrdup("sandbox IPC error");
+      }
+      break;
+    }
+    json_object *msg = json_tokener_parse(line);
+    free(line);
+    if(!msg || json_object_get_type(msg) != json_type_object) {
+      if(msg) json_object_put(msg);
+      continue;
+    }
+    const char *t = GS(msg, "t");
+    if(!t) {
+      json_object_put(msg);
+      continue;
+    }
+    if(!strcmp(t, "text")) {
+      json_object *sv = G(msg, "s");
+      if(sv && json_object_get_type(sv) == json_type_string)
+        pc_add_item(sb, json_object_get_string(sv), (size_t)json_object_get_string_len(sv));
+    } else if(!strcmp(t, "console")) {
+      json_object *sv = G(msg, "s");
+      if(sv && json_object_get_type(sv) == json_type_string)
+        pc_add_console(sb, json_object_get_string(sv), (size_t)json_object_get_string_len(sv));
+    } else if(!strcmp(t, "call")) {
+      const char *name = GS(msg, "name");
+      if(!name) name = "";
+      json_object *a = G(msg, "args");
+      if(!a || json_object_get_type(a) != json_type_object) {
+        if(a) json_object_get(a);
+        else a = json_object_new_object();
+      } else json_object_get(a);
+      int id = GN(msg, "id", 0);
+      if(IN) {
+        sb->interrupted = 1;
+        json_object_put(a);
+        json_object_put(msg);
+        break;
+      }
+      if(deadline > 0 && now_mono() >= deadline) {
+        sb->timed_out = 1;
+        json_object_put(a);
+        json_object_put(msg);
+        break;
+      }
+      TOOLRES res;
+      memset(&res, 0, sizeof res);
+      tool_execute(name, a, &res, 1, deadline);
+      pc_record_call(sb, name, res.is_error ? 0 : 1);
+      if(deadline > 0 && now_mono() >= deadline) {
+        sb->timed_out = 1;
+        toolres_free(&res);
+        json_object_put(a);
+        json_object_put(msg);
+        break;
+      }
+      json_object *resp = json_object_new_object();
+      A(resp, "t", S("result"));
+      A(resp, "id", N(id));
+      if(res.structured) {
+        A(resp, "ok", B(1));
+        A(resp, "value", json_object_get(res.structured));
+      } else if(res.is_error) {
+        A(resp, "ok", B(0));
+        A(resp, "error", S(res.text ? res.text : "tool failed"));
+      } else {
+        A(resp, "ok", B(1));
+        A(resp, "value", S(res.text ? res.text : ""));
+      }
+      ipc_send_json(p2c[1], resp);
+      json_object_put(resp);
+      toolres_free(&res);
+      json_object_put(a);
+      json_object_put(msg);
+      continue;
+    } else if(!strcmp(t, "done")) {
+      sb->ok = GB(msg, "ok", 0);
+      if(!sb->ok) {
+        const char *e = GS(msg, "error");
+        sb->error = xstrdup(e && *e ? e : "unknown error");
+      } else {
+        json_object *st = G(msg, "store");
+        if(st && json_object_get_type(st) == json_type_object) sb->store = json_object_get(st);
+      }
+      done_received = 1;
+      json_object_put(msg);
+      break;
+    }
+    json_object_put(msg);
+  }
+  bfree(&inbuf);
+  if(!done_received) kill(pid, SIGKILL);
+  int ws = 0;
+  waitpid(pid, &ws, 0);
+  close(p2c[1]);
+  close(c2p[0]);
+  sb->wall = now_mono() - started;
+  if(sb->timed_out) {
+    sb->ok = 0;
+    free(sb->error);
+    BUF b; bg(&b);
+    if(timeout_ms > 0) bf(&b, "Execution timed out after %d ms", timeout_ms);
+    else bs(&b, "Execution timed out");
+    sb->error = b.p ? b.p : xstrdup("Execution timed out");
+  } else if(sb->interrupted) {
+    sb->ok = 0;
+    free(sb->error);
+    sb->error = xstrdup("Interrupted");
+  } else if(!done_received) {
+    sb->ok = 0;
+    if(!sb->error) sb->error = xstrdup("sandbox worker exited before returning a result");
+  }
+  if(sb->ok && allow_store && sb->store && SSN) {
+    A(SSN, "codemode_store", json_object_get(sb->store));
+  }
+  return sb->ok ? 0 : -1;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Public entry points                                                       */
 
 int run_codemode_tool(json_object *args, TOOLRES *res) {
   double started = now_mono();
@@ -1179,141 +1601,77 @@ int run_codemode_tool(json_object *args, TOOLRES *res) {
     res->is_error = 1;
     return 1;
   }
-  const char *code = 0;
-  int max_tokens = DEFAULT_MAX_OUTPUT_TOKENS, timeout_ms = 0;
-  char *perr = 0;
-  if(parse_source(code_input, &code, &max_tokens, &timeout_ms, &perr) != 0) {
-    BUF out; bg(&out);
-    double wall = now_mono() - started;
-    bf(&out, "Script failed\nWall time %.1f seconds\nOutput:\n", wall);
-    bs(&out, "Script error:\n");
-    bs(&out, perr ? perr : "invalid source");
-    free(perr);
-    res->text = out.p ? out.p : xstrdup("Script failed");
+  SB_RESULT sb;
+  run_sandbox(code_input, NULL, "=codemode", 1, 0, &sb);
+  BUF body; bg(&body);
+  build_body(&sb, 1, &body);
+  if(!sb.ok) {
+    char *et = sb_error_text(&sb);
+    append_error_and_summary(&body, &sb, et, 1);
+    free(et);
+  }
+  BUF truncated; bg(&truncated);
+  truncate_combined(body.p ? body.p : "", body.n, sb.max_tokens, &truncated);
+  double wall = now_mono() - started;
+  BUF result; bg(&result);
+  bf(&result, "%s\nWall time %.1f seconds\nOutput:\n", sb.ok ? "Script completed" : "Script failed", wall);
+  if(truncated.n) ba(&result, truncated.p, truncated.n);
+  res->text = result.p ? result.p : xstrdup("");
+  res->is_error = sb.ok ? 0 : 1;
+  bfree(&truncated);
+  bfree(&body);
+  sb_free(&sb);
+  return 1;
+}
+
+static int custom_depth = 0;
+
+int run_custom_tool(json_object *def, json_object *args, TOOLRES *res, double deadline) {
+  res->dispatched = 1;
+  if(custom_depth >= 8) {
+    res->text = xstrdup("Custom tool recursion limit reached (max depth 8)");
     res->is_error = 1;
     return 1;
   }
-  CM cm; memset(&cm, 0, sizeof cm);
-  cm.mem.limit = CM_MEMORY_LIMIT;
-  cm.mem.cm = &cm;
-  cm.timeout_ms = timeout_ms;
-  cm.deadline = timeout_ms > 0 ? started + (double)timeout_ms / 1000.0 : 0;
-  json_object *session_store = G(SSN, "codemode_store");
-  if(session_store && json_object_get_type(session_store) == json_type_object) {
-    /* Work on a private copy: store() writes are kept only when the script succeeds. */
-    const char *sj = json_object_to_json_string_ext(session_store, JSON_PLAIN);
-    cm.store = sj ? json_tokener_parse(sj) : 0;
-    if(!cm.store || json_object_get_type(cm.store) != json_type_object) {
-      if(cm.store) json_object_put(cm.store);
-      cm.store = json_object_new_object();
-    }
-  } else cm.store = json_object_new_object();
-
-  lua_State *L = lua_newstate(cm_alloc, &cm.mem);
-  char *lua_error = 0;
-  int ok = 0;
-  if(!L) {
-    lua_error = xstrdup("cannot create Lua state");
+  const char *name = def ? GS(def, "name") : 0;
+  const char *code = def ? GS(def, "code") : 0;
+  if(!name || !*name || !code) {
+    res->text = xstrdup("Custom tool definition is invalid");
+    res->is_error = 1;
+    return 1;
+  }
+  BUF cn; bg(&cn);
+  bf(&cn, "=tool:%s", name);
+  SB_RESULT sb;
+  custom_depth++;
+  run_sandbox(code, args, cn.p ? cn.p : "=tool", 0, deadline, &sb);
+  custom_depth--;
+  bfree(&cn);
+  if(sb.ok) {
+    BUF body; bg(&body);
+    build_body(&sb, 0, &body);
+    if(body.n == 0) bs(&body, "(no output)");
+    BUF truncated; bg(&truncated);
+    truncate_combined(body.p ? body.p : "", body.n, sb.max_tokens, &truncated);
+    res->text = truncated.p ? truncated.p : xstrdup("");
+    truncated.p = 0;
+    res->is_error = 0;
+    bfree(&truncated);
+    bfree(&body);
   } else {
-    build_env(L, &cm); /* leaves env on stack at index 1 */
-    int env = 1;
-    lua_pushcfunction(L, cm_msghandler); /* index 2 */
-      int lstatus = luaL_loadbuffer(L, code, strlen(code), "=codemode");
-    if(lstatus != 0) {
-      const char *m = lua_tostring(L, -1);
-      lua_error = xstrdup(m ? m : "syntax error");
-    } else {
-      lua_pushvalue(L, env);
-      lua_setfenv(L, -2);
-      lua_sethook(L, cm_hook, LUA_MASKCOUNT, 1000);
-      int status = lua_pcall(L, 0, LUA_MULTRET, 2);
-      lua_sethook(L, 0, 0, 0);
-      const char *m = status != 0 ? lua_tostring(L, -1) : 0;
-      if(cm.exited && cm.error_kind == CM_ERR_NONE) {
-        ok = 1;
-        /* exit() cancels any trailing result and counts as success */
-      } else if(cm.error_kind == CM_ERR_TIMEOUT || cm.error_kind == CM_ERR_INTERRUPT || cm.error_kind == CM_ERR_OUTPUT) {
-        ok = 0;
-        lua_error = format_error_for_kind(&cm, m ? m : cm.out_err);
-      } else if(status != 0) {
-        lua_error = format_error_for_kind(&cm, m ? m : "Lua error");
-        if(cm.error_kind == CM_ERR_NONE && cm.mem.failed) {
-          free(lua_error);
-          lua_error = xstrdup("not enough memory");
-        }
-      } else if(cm.mem.failed) {
-        ok = 0;
-        lua_error = xstrdup("not enough memory");
-      } else {
-        ok = 1;
-        int top = lua_gettop(L);
-        for(int i = 3; i <= top; i++) {
-          int t = lua_type(L, i);
-          if(t == LUA_TNIL) continue;
-          char *js = 0, *err = 0;
-          if(t == LUA_TSTRING) {
-            size_t n = 0; const char *s = lua_tolstring(L, i, &n);
-            js = xstrndup(s, n);
-          } else if(lua_json_string_safe(L, i, &js, &err) != 0) {
-            ok = 0;
-            lua_error = err ? err : xstrdup("cannot serialize return value");
-            break;
-          }
-          if(cm_add_item_raw(&cm, js, strlen(js)) != 0) {
-            ok = 0;
-            free(lua_error);
-            lua_error = xstrdup(cm.out_err);
-            free(js);
-            break;
-          }
-          free(js);
-        }
-      }
-      if(cm.mem.failed && cm.error_kind == CM_ERR_NONE && !lua_error) lua_error = xstrdup("not enough memory");
-    }
+    BUF body; bg(&body);
+    build_body(&sb, 0, &body);
+    char *et = sb_error_text(&sb);
+    append_error_and_summary(&body, &sb, et, 1);
+    free(et);
+    BUF truncated; bg(&truncated);
+    truncate_combined(body.p ? body.p : "", body.n, sb.max_tokens, &truncated);
+    res->text = truncated.p ? truncated.p : xstrdup("");
+    truncated.p = 0;
+    res->is_error = 1;
+    bfree(&truncated);
+    bfree(&body);
   }
-
-  /* Build output body */
-  BUF body; bg(&body);
-  int total_text = (int)cm.nitems;
-  for(size_t i = 0; i < cm.nitems; i++) {
-    if(i > 0 && body.n > 0 && body.p[body.n - 1] != '\n') ba(&body, "\n", 1);
-    if(total_text > 1) bf(&body, "==> text %d/%d <==\n", (int)i + 1, total_text);
-    ba(&body, cm.items[i].data, cm.items[i].len);
-  }
-  if(cm.console_calls > 0) {
-    if(body.n > 0 && body.p[body.n - 1] != '\n') ba(&body, "\n", 1);
-    bs(&body, "<console_output>\n");
-    if(cm.console.n) ba(&body, cm.console.p, cm.console.n);
-    if(cm.console.n == 0 || cm.console.p[cm.console.n - 1] != '\n') ba(&body, "\n", 1);
-    bs(&body, "</console_output>");
-  }
-  if(!ok) append_error_and_summary(&body, &cm, lua_error, 1);
-
-  BUF truncated; bg(&truncated);
-  truncate_combined(body.p ? body.p : "", body.n, max_tokens, &truncated);
-  double wall = now_mono() - started;
-  BUF result; bg(&result);
-  bf(&result, "%s\nWall time %.1f seconds\nOutput:\n", ok ? "Script completed" : "Script failed", wall);
-  if(truncated.n) ba(&result, truncated.p, truncated.n);
-  bfree(&truncated);
-  bfree(&body);
-  free(lua_error);
-
-  if(ok) {
-    if(cm.store_dirty && SSN) {
-      json_object_object_add(SSN, "codemode_store", json_object_get(cm.store));
-    }
-  }
-  if(L) lua_close(L);
-  if(cm.store) json_object_put(cm.store);
-  for(size_t i = 0; i < cm.nitems; i++) free(cm.items[i].data);
-  free(cm.items);
-  bfree(&cm.console);
-  for(size_t i = 0; i < cm.ncalls; i++) free(cm.calls[i].name);
-  free(cm.calls);
-
-  res->text = result.p ? result.p : xstrdup("");
-  res->is_error = ok ? 0 : 1;
+  sb_free(&sb);
   return 1;
 }

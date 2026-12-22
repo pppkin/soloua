@@ -99,15 +99,23 @@ int tool_def_count(void);
 const TOOL_DEF *tool_def_at(int i);
 const TOOL_DEF *tool_find(const char *name);
 json_object *tool_build_schema(void); /* new array of OpenAI tool objects */
-int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested);
+int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, double deadline);
+int tool_is_builtin(const char *name);
+json_object *tool_custom_array(int create);
+json_object *tool_custom_find(const char *name);
+int tool_custom_count(void);
+int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out);
+void tool_free_collected(TOOL_DEF *defs, char **owned_params, int n);
 int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
                    int *timed_out, double *wall, int *was_interrupted);
 
 /* Codemode (LuaJIT) */
 int run_codemode_tool(json_object *args, TOOLRES *res);
+int run_custom_tool(json_object *def, json_object *args, TOOLRES *res, double deadline);
 char *codemode_declaration(const TOOL_DEF *d);
 
 /* Session save (main.c) */
 void session_save(void);
+void session_tools_changed(void);
 
 #endif

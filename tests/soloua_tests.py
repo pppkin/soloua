@@ -216,8 +216,8 @@ def test_schemas_and_provider():
     check(len(r["requests"]) == 1, "one request sent")
     req = r["requests"][0]
     names = [t["function"]["name"] for t in req.get("tools", [])]
-    check(names == ["read", "write", "edit", "bash", "grep", "find", "ls", "codemode"],
-          "all eight tools declared to model", str(names))
+    check(names == ["read", "write", "edit", "bash", "grep", "find", "ls", "define_tool", "codemode"],
+          "all built-in tools declared to model", str(names))
     check(req.get("tool_choice") == "auto", "tool_choice auto")
     check(req.get("stream") is False, "stream false")
     check("codemode_store" not in req, "session store is not sent to provider")
@@ -556,7 +556,7 @@ return {a=a, b=b, c=c, d=d, e=e, n=n, q=q, multi=multi,
     res = r["result"]
     contains(res, "tools.bash(args:", "api() shows tool signature")
     contains(res, '"c":"nil"', "describeTool unknown returns nil")
-    check('"all_names":"read,write,edit,bash,grep,find,ls"' in res,
+    check('"all_names":"read,write,edit,bash,grep,find,ls,define_tool"' in res,
           "ALL_TOOLS lists callable tools without codemode", res[:500])
     contains(res, '"n":"nil"', "describeNamespace returns nil")
     contains(res, "best matches for", "api query returns ranked answer")
@@ -635,6 +635,140 @@ def test_codemode_errors_and_failures():
     # tool error summary with successful call before failure
     r = cm('tools.ls({path="."}); error("stop")')
     contains(r["result"], "ls (ok)", "failure summary shows ok status")
+
+
+def test_dynamic_tools():
+    defn = {
+        "name": "word_count",
+        "description": "Count whitespace-separated words in text.",
+        "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+        "code": 'local n = 0\nfor _ in string.gmatch(args.text, "%S+") do n = n + 1 end\nreturn {words=n}',
+    }
+    responses = [
+        tool_call("define_tool", defn, "d1"),
+        tool_call("word_count", {"text": "one two three"}, "d2"),
+        tool_call("codemode", {"code": 'local r = tools.word_count({text="a b"})\nreturn r'}, "d3"),
+        {"role": "assistant", "content": "ok"},
+    ]
+    r = run(responses)
+    msgs = tool_messages(r)
+    contains(msgs[0], 'Defined custom tool "word_count"', "define_tool confirms creation")
+    contains(msgs[1], '"words":3', "custom tool callable directly")
+    contains(msgs[2], '"words":2', "custom tool callable from codemode")
+    reqs = r["requests"]
+    first_names = [t["function"]["name"] for t in reqs[0].get("tools", [])]
+    second_names = [t["function"]["name"] for t in reqs[1].get("tools", [])]
+    check("word_count" not in first_names, "custom tool absent before definition", str(first_names))
+    check("word_count" in second_names, "custom tool schema appears after definition", str(second_names))
+    wc = [t["function"] for t in reqs[1]["tools"] if t["function"]["name"] == "word_count"]
+    check(len(wc) == 1 and wc[0]["description"].startswith("Count") and wc[0]["parameters"]["required"] == ["text"],
+          "custom tool schema carries description and parameters", str(wc))
+    check(all("custom_tools" not in q for q in reqs), "custom tool definitions are not sent to provider")
+    sess = session(r)
+    check(len(sess.get("custom_tools", [])) == 1 and sess["custom_tools"][0]["name"] == "word_count",
+          "custom tools persisted in session", str(sess.get("custom_tools")))
+
+    # A codemode script can define a tool too; it becomes available on the next call.
+    r = run([
+        tool_call("codemode", {"code": 'return tools.define_tool({name="echo_arg", description="Echo a value.", '
+                                       'parameters={type="object", properties={value={type="string"}}, required={"value"}}, '
+                                       'code=\'return args.value\'})'}),
+        tool_call("codemode", {"code": 'return tools.echo_arg({value="echoed"})'}),
+        {"role": "assistant", "content": "ok"},
+    ])
+    msgs = tool_messages(r)
+    contains(msgs[0], 'Defined custom tool "echo_arg"', "codemode can call define_tool")
+    contains(msgs[1], "echoed", "tool defined inside codemode is available next call")
+
+    # Custom tool can call built-in tools and sees its args table.
+    r = run([
+        tool_call("define_tool", {
+            "name": "read_len",
+            "description": "Return the length of a file using tools.read.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            "code": 'local s = tools.read({path=args.path})\nreturn "len="..#s',
+        }, "e1"),
+        tool_call("read_len", {"path": "f.txt"}, "e2"),
+        {"role": "assistant", "content": "ok"},
+    ], files={"f.txt": "abcde"})
+    contains(tool_messages(r)[1], "len=5", "custom tool uses tools.* and args")
+
+    # Custom tools persist across sessions and /clear, and can be replaced.
+    d = make_workdir()
+    r = run([
+        tool_call("define_tool", {"name": "inc", "description": "Add one.", "code": "return args.n + 1"}, "p1"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=d)
+    contains(tool_messages(r)[0], 'Defined custom tool "inc"', "inc defined for persistence test")
+    r = run([], args=[], input_text="/clear\n/quit\n", workdir=d)
+    check([x["name"] for x in session(r).get("custom_tools", [])] == ["inc"], "/clear keeps custom tools")
+    r = run([tool_call("inc", {"n": 4}, "p2"), {"role": "assistant", "content": "ok"}], workdir=d)
+    contains(tool_messages(r)[0], "5", "custom tool persists across sessions")
+    r = run([
+        tool_call("define_tool", {"name": "inc", "description": "Double.", "code": "return args.n * 2"}, "p3"),
+        tool_call("inc", {"n": 4}, "p4"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=d)
+    msgs = tool_messages(r)
+    contains(msgs[-2], 'Updated custom tool "inc"', "define_tool can replace an existing custom tool")
+    contains(msgs[-1], "8", "replaced custom tool runs new code")
+
+    # Invalid definitions are rejected.
+    bad_cases = [
+        ({"name": "read", "description": "x", "code": "return 1"}, "conflicts with built-in"),
+        ({"name": "bad-name", "description": "x", "code": "return 1"}, "name must be"),
+        ({"name": "p_bad", "description": "x", "parameters": [], "code": "return 1"}, "parameters"),
+        ({"name": "blank", "description": "x", "code": "  \n  "}, "must not be blank"),
+    ]
+    for args, needle in bad_cases:
+        r = run([tool_call("define_tool", args), {"role": "assistant", "content": "ok"}])
+        contains(last_tool(r), needle, f"invalid define_tool rejected: {needle}")
+
+    # Custom tools cannot use store/load and have a recursion guard.
+    r = run([
+        tool_call("define_tool", {"name": "store_user", "description": "Tries store.", "code": 'store("x", 1); return "ok"'}),
+        tool_call("store_user", {}, "s2"),
+        {"role": "assistant", "content": "ok"},
+    ])
+    res = tool_messages(r)[1]
+    contains(res, "Script error", "custom tool store is unavailable")
+    check("not ok" not in res and "(no output)" not in res, "store_user did not succeed", res)
+
+    r = run([
+        tool_call("define_tool", {"name": "self_call", "description": "Recurses.", "code": "return tools.self_call({})"}),
+        tool_call("self_call", {}, "r2"),
+        {"role": "assistant", "content": "ok"},
+    ], timeout=30)
+    contains(tool_messages(r)[1], "recursion limit", "custom tool recursion guard works")
+
+    # Custom tool timeout from its own @options.
+    t0 = time.time()
+    r = run([
+        tool_call("define_tool", {"name": "spin", "description": "Spins.", "code": '-- @options: {"timeout_ms": 150}\nwhile true do end'}),
+        tool_call("spin", {}, "t2"),
+        {"role": "assistant", "content": "ok"},
+    ])
+    elapsed = time.time() - t0
+    res = tool_messages(r)[1]
+    contains(res, "Script timed out: Execution timed out after 150 ms", "custom tool timeout enforced")
+    check(elapsed < 4, "custom tool timeout is prompt", str(elapsed))
+
+    # Outer codemode deadline also bounds a nested custom tool without its own timeout.
+    t0 = time.time()
+    r = run([
+        tool_call("define_tool", {"name": "spin2", "description": "Spins forever.", "code": "while true do end"}),
+        tool_call("codemode", {"code": '-- @options: {"timeout_ms": 250}\nreturn tools.spin2({})'}, "n2"),
+        {"role": "assistant", "content": "ok"},
+    ])
+    elapsed = time.time() - t0
+    messages = tool_messages(r)
+    contains(messages[0], 'Defined custom tool "spin2"', "spin2 defined")
+    contains(messages[1], "Script timed out: Execution timed out after 250 ms", "outer deadline kills nested custom tool")
+    check(elapsed < 4, "nested custom tool deadline is prompt", str(elapsed))
 
 
 def test_malformed_and_dead_rounds():
@@ -718,6 +852,7 @@ def main():
         test_codemode_discovery,
         test_codemode_options_and_limits,
         test_codemode_errors_and_failures,
+        test_dynamic_tools,
         test_malformed_and_dead_rounds,
         test_interrupts,
     ]

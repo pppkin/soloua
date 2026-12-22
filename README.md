@@ -7,7 +7,9 @@
 
 - 核心循环和 Solo-C 一脉相承：readline REPL、OpenAI-compatible chat-completions provider shim、工具调用循环、`.soloua_sess.json` 会话、Ctrl-C / 超时 / 子代理约定。
 - 提供 pi 风格的基础工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`。
+- 提供 `define_tool`：模型可以在会话中定义/更新自己的 LuaJIT 工具，新工具立即出现在工具 schema 和 codemode 的 `tools.*` 中，持久化在会话里，让极简 agent 越用越强。
 - 额外提供核心工具 `codemode`：嵌入 LuaJIT 的沙盒，提供 `tools.*`、`text()`、`return`、`print`/`console.*`、`exit()`、`store()`/`load()`、`api()`、`ALL_TOOLS`、`searchTools()`、`describeTool()`、结果截断/超时/内存限制/成功才提交的 store。
+- `codemode` 在 fork 出的独立 LuaJIT worker 中运行：JIT 保持开启，`timeout_ms` 和 Ctrl-C 由父进程直接 kill worker 实现，不需要指令 hook。
 
 没有框架、没有运行时依赖管理、没有守护进程：一个 C 二进制，链接 `libcurl`、`json-c`、`readline`、`LuaJIT`。
 
@@ -77,7 +79,7 @@ soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
 ```text
 > /help
 > /quit
-> /clear                 # 清空对话和 codemode store，保留 system prompt
+> /clear                 # 清空对话和 codemode store，保留 system prompt 和自定义工具
 > /models                # 列出 endpoint 的模型
 > /api_key your-key      # 设置/查看 key（不回显明文）
 > /endpoint https://...  # 设置/查看 endpoint
@@ -93,7 +95,7 @@ soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
 
 ## 工具
 
-模型直接可调用 8 个工具，和 codemode 脚本可调用前 7 个（`codemode` 不能嵌套调用自己）：
+模型直接可调用 9 个内置工具（外加通过 `define_tool` 定义的任意自定义工具）；codemode 脚本可调用除 `codemode` 外的所有工具（包括 `define_tool` 和自定义工具）：
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
@@ -104,7 +106,8 @@ soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
 | `grep` | `pattern`, `path?`, `glob?`, `ignoreCase?`, `literal?`, `context?`, `limit?` | POSIX regex（或字面量）逐行搜索，遵守 `.gitignore`，跳过 `.git` 和二进制文件，长行截断 500 字符 |
 | `find` | `pattern`, `path?`, `limit?` | 按 glob 查找文件/目录，遵守 `.gitignore`，输出相对路径 |
 | `ls` | `path?`, `limit?` | 按名称排序列出目录，目录带 `/`，包含 dotfiles |
-| `codemode` | `code` | 在 LuaJIT 沙盒中执行脚本，见下文与 [`docs/codemode.md`](docs/codemode.md) |
+| `define_tool` | `name`, `description`, `parameters?`, `code` | 定义或替换一个会话级自定义 LuaJIT 工具；立即加入模型工具 schema 和 codemode 的 `tools.*`，持久化到会话 |
+| `codemode` | `code` | 在 fork 出的 LuaJIT 沙盒中执行脚本，见下文与 [`docs/codemode.md`](docs/codemode.md) |
 
 截断策略和 pi 对齐：`read` 保留头部（行/字节双限）、`bash` 保留尾部，两者超过 50KB 时都会把完整内容写入 `$SOLOUA_TMPDIR` 并在提示中给出路径；`bash` 在 codemode 中返回结构化值：
 
@@ -116,6 +119,29 @@ soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
 其中 `output` 最多 1MiB（超过时保留首尾各 512KiB，中间放省略标记，`truncated=true` 并给出 `full_output_path`）。非零退出码仍然返回结构化值（`exit_code != 0`），脚本可自行判断；超时/中断则作为工具错误抛出。
 
 `.gitignore` 支持常见模式：`#` 注释、`!` 取反、尾 `/` 目录匹配、前导 `/` 锚定、`*.ext` 任意深度、`dir/**` 等；遍历时跳过 `.git`。
+
+### 自定义工具（define_tool）
+
+模型可以随时调用 `define_tool` 把重复工作流固化成一个命名工具：
+
+```json
+{
+  "name": "word_count",
+  "description": "Count whitespace-separated words in text.",
+  "parameters": {
+    "type": "object",
+    "properties": {"text": {"type": "string"}},
+    "required": ["text"]
+  },
+  "code": "local n = 0\nfor _ in string.gmatch(args.text, \"%S+\") do n = n + 1 end\nreturn {words = n}"
+}
+```
+
+- `name` 必须是合法标识符（字母/数字/下划线，字母或下划线开头，最长 64），且不能与内置工具或其他自定义工具重名/仅大小写标点不同；同名自定义工具可覆盖更新。
+- 新工具立即写入会话的 `custom_tools`、更新 `tools` schema 并刷新 system prompt。下一次模型请求就能直接调用它，codemode 脚本也能用 `tools.<name>(args)` 调用。
+- 自定义工具代码是 LuaJIT chunk，参数通过全局 table `args` 传入；可用 `tools.*`（不能调 codemode 或 store/load）、`text()`、`return`、`print`/`console.*`、`exit()`、`api()` 和发现接口。它运行在同一套 fork 沙盒里，同样有 256MB 内存/16MiB 输出限制、首行 `-- @options`（可设 `timeout_ms`/`max_output_tokens`）、以及 8 层递归深度保护。
+- 自定义工具直接调用的结果就是脚本主体文本（`return`/`text()` 项按行连接，console 输出附在 `<console_output>` 块中）；失败时返回带错误和工具调用摘要的错误文本。
+- 自定义工具定义保存在 `.soloua_sess.json` 的 `custom_tools` 字段中，不会发送给 provider；`/clear` 保留自定义工具。
 
 ## LuaJIT codemode
 
@@ -143,22 +169,22 @@ console.log("next page", page + 5, "missing?", not ok)
 
 核心约定（详见 [`docs/codemode.md`](docs/codemode.md)）：
 
-- **全局函数 / 变量**：`tools.<name>(args)`、`text(value)`、`return value`、`print(...)`、`console.log/info/warn/error/debug(...)`、`exit()`、`store(key, value)` / `load(key)`、`api(...)`、`ALL_TOOLS`、`searchTools(query, opts)`、`describeTool(name)`、`describeNamespace(name)`。
+- **全局函数 / 变量**：`tools.<name>(args)`（含内置工具、`define_tool` 和自定义工具）、`text(value)`、`return value`、`print(...)`、`console.log/info/warn/error/debug(...)`、`exit()`、`store(key, value)` / `load(key)`、`api(...)`、`ALL_TOOLS`、`searchTools(query, opts)`、`describeTool(name)`、`describeNamespace(name)`。
 - **首行选项**：
   ```lua
   -- @options: {"max_output_tokens": 10000, "timeout_ms": 60000}
   ```
-  `max_output_tokens` 默认 10000（按 4 字符/token 估算）；`timeout_ms` 默认不设，设置后是整个脚本（含阻塞中的 `tools.bash`）的硬截止时间。选项行必须在第一行，否则直接失败。
+  `max_output_tokens` 默认 10000（按 4 字符/token 估算）；`timeout_ms` 默认不设（模型自己决定是否/等多久），设置后是整个脚本（含阻塞中的 `tools.bash`）的硬截止时间。选项行必须在第一行，否则直接失败。
 - **只有脚本输出回到模型**：`text()` / `return` 文本项按顺序输出（多于一个时带 `==> text N/M <==`），`print`/`console.*` 汇总到 `<console_output>` 块；嵌套工具调用的原始结果不会进入对话。
 - **结果格式**：`Script completed` / `Script failed` + `Wall time X seconds` + `Output:`；失败时保留部分输出，并附 `Script error:` 和已执行工具调用摘要（工具副作用不会回滚）。
 - **沙盒**：每次执行全新 Lua state；可用 base（`assert/error/ipairs/next/pairs/pcall/rawequal/rawget/rawset/select/setmetatable/getmetatable/tonumber/tostring/type/unpack/xpcall`）、`string`、`table`、`math`、`bit`；**没有** `io`、`os`、`package`、`require`、`debug`、`ffi`、`jit`、`coroutine`、`dofile/loadfile/loadstring/getfenv/setfenv`。外部世界只能通过工具访问。`print` 是安全的，只进入 `<console_output>`，不会直接污染终端。
 - **限制**：256MB 内存（自定义分配器）；最多 16MiB / 100000 个输出项；store 单值 ≤ 256KiB JSON、总量 ≤ 1MiB；嵌套调用的脚本崩溃/超时不会带走主进程。
-- **LuaJIT JIT 关闭**：沙盒内会执行 `jit.off()`，因为 LuaJIT 编译后的 trace 不会触发行数/count hook；关闭 JIT 后 count hook 才能严格保证 `timeout_ms` 和 Ctrl-C 随时生效。运行时仍是 LuaJIT 2.1 解释器，并提供了 `bit` 库。
+- **fork worker + JIT 开启**：每次脚本在 fork 出的独立进程中运行，父进程通过管道处理 `tools.*` 和流式输出；`timeout_ms` 或 Ctrl-C 由父进程直接 `SIGKILL` worker（Lua 沙盒内隐藏 `jit` 全局，但 LuaJIT 编译引擎保持开启）。不设 `timeout_ms` 时不主动杀 worker；模型自己决定截止时间。
 - **同步模型 / 与 pi 的差异**：Lua 没有 Promise，`tools.*` 是同步函数调用，因此没有 `Promise.allSettled` 这样的并行原语；可以用 `pcall` 收集成功的调用。Soloua 只有文本 chat provider，没有 pi 的 `models.*`（分类/图像模型目录）和图片工具，所以也没有 `image()` 与 MCP namespace；`describeNamespace()` 始终返回 `nil`。除这些与平台相关的裁剪、以及语言/同步差异外，选项行、全局 API、store、发现接口、输出格式和限制哲学与 pi codemode 对齐。
 
 ## 会话与子代理
 
-`.soloua_sess.json` 保存：模型参数、当前工具 schema、完整消息列表（含 assistant `tool_calls`、reasoning 字段、tool 结果）以及 `codemode_store`。每次消息/工具结果/store 提交后都会写盘。它包含完整对话，可能含敏感内容，**不要提交到版本控制**（仓库 `.gitignore` 已排除）。同一目录不要并发跑两个 `soloua`。
+`.soloua_sess.json` 保存：模型参数、当前工具 schema、完整消息列表（含 assistant `tool_calls`、reasoning 字段、tool 结果）、`codemode_store` 以及 `custom_tools` 自定义工具定义。每次消息/工具结果/store/define_tool 提交后都会写盘。它包含完整对话，可能含敏感内容，**不要提交到版本控制**（仓库 `.gitignore` 已排除）。同一目录不要并发跑两个 `soloua`。
 
 内置 system prompt 告诉模型可以把自己拆成子代理：把 `.soloua_sess.json` 复制到 `$SOLOUA_TMPDIR` 下的新目录，在那里运行
 
@@ -174,7 +200,7 @@ SOLOUA_ENDPOINT=... /path/to/soloua '子任务描述'
 make test
 ```
 
-`test.sh` 运行 `tests/soloua_tests.py`：在本地启动 mock OpenAI endpoint，把模型响应脚本化，覆盖 provider 请求 schema、REPL 命令、会话恢复/清空、七个基础工具、LuaJIT codemode（工具桥接、store、发现接口、选项、超时/内存/输出限制、错误格式、沙盒逃逸面、SIGINT）、bash 截断/超时等。无需网络和 API key。
+`test.sh` 运行 `tests/soloua_tests.py`：在本地启动 mock OpenAI endpoint，把模型响应脚本化，覆盖 provider 请求 schema、REPL 命令、会话恢复/清空、基础工具、`define_tool` 自定义工具（直接调用、codemode 调用、schema 更新、持久化、超时、递归保护）、LuaJIT codemode（fork worker 工具桥接、store、发现接口、选项、超时/内存/输出限制、错误格式、沙盒逃逸面、SIGINT）、bash 截断/超时等。无需网络和 API key。
 
 ## 故障排查
 

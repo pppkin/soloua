@@ -64,18 +64,25 @@ static const char CODEMODE_PARAMS[] =
   "{\"type\":\"object\",\"properties\":{"
   "\"code\":{\"type\":\"string\",\"description\":\"Raw LuaJIT source.\"}},"
   "\"required\":[\"code\"]}";
+static const char DEFINE_TOOL_PARAMS[] =
+  "{\"type\":\"object\",\"properties\":{"
+  "\"name\":{\"type\":\"string\",\"description\":\"Unique tool name: letters, digits and underscores, starting with a letter or underscore; cannot shadow a built-in tool.\"},"
+  "\"description\":{\"type\":\"string\",\"description\":\"What the tool does and when to use it.\"},"
+  "\"parameters\":{\"type\":\"object\",\"description\":\"JSON Schema object (type object) describing the tool arguments. Defaults to an empty object schema.\"},"
+  "\"code\":{\"type\":\"string\",\"description\":\"LuaJIT source for the tool. Receives arguments in global table args. Return the result (string as-is, other values JSON), or emit text()/print/console. First-line -- @options can set timeout_ms and max_output_tokens.\"}},"
+  "\"required\":[\"name\",\"description\",\"code\"]}";
 
 static const char CODEMODE_DESC[] =
   "Run LuaJIT in a sandbox: the input is raw Lua source (not JSON, no code fence) executed as a chunk; a top-level `return` returns a value. "
-  "Tools are `tools.<name>(args)`: every tool offered to you except `codemode`. Arguments are one Lua table; calls are synchronous. "
+  "Tools are `tools.<name>(args)`: every tool offered to you except `codemode` (including `define_tool` and custom tools). Arguments are one Lua table; calls are synchronous. "
   "`tools.bash(args)` returns a table `{ output, truncated, full_output_path?, full_output_error?, exit_code, wall_time_seconds }`; the other tools return text strings. "
   "A failed call raises a Lua error, use `pcall` to keep the results of calls that succeed. "
   "Only what you emit with `text()`, `return`, or `print`/`console.*` comes back, so filter, join and count inside the script. "
   "Globals: `tools.<name>(args)`, `text(value)`, `print(...)`, `console.log/info/warn/error/debug(...)`, `exit()`, `store(key, value)`/`load(key)` across calls, "
   "`api(...)`, `ALL_TOOLS`, `searchTools(query, opts)`, `describeTool(name)`, `describeNamespace(name)`. "
   "Libraries: base, string, table, math, bit; no io, os, package, require, debug, ffi or jit. "
-  "An optional first line sets options: `-- @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`. "
-  "See docs/codemode.md for the reference.";
+  "Runs in a forked LuaJIT worker with JIT enabled; an optional first line sets options: `-- @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`. "
+  "timeout_ms kills the worker at the deadline; omit it for no deadline. See docs/codemode.md for the reference.";
 
 static const TOOL_DEF DEFS[] = {
   { "read", "Read the contents of a file. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
@@ -94,6 +101,9 @@ static const TOOL_DEF DEFS[] = {
     NULL, FIND_PARAMS, "string" },
   { "ls", "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever is hit first).",
     NULL, LS_PARAMS, "string" },
+  { "define_tool", "Define or replace a custom LuaJIT tool stored in the session. The new tool is immediately added to your tool list and to codemode's tools.<name>(args) for future calls. Its script runs in the sandbox (no store/load, no codemode) with the call arguments in global table args; return the result (string as-is, other values JSON) or emit text()/print/console. An optional first line -- @options can set timeout_ms and max_output_tokens. parameters is a JSON Schema object.",
+    "Use define_tool to turn a repeated workflow into a reusable named tool; custom tools persist across turns and are available inside codemode scripts.",
+    DEFINE_TOOL_PARAMS, "string" },
   { "codemode", CODEMODE_DESC,
     "Use codemode to batch independent tool calls, chain them, or filter large output, instead of many separate calls.",
     CODEMODE_PARAMS, NULL }
@@ -105,6 +115,62 @@ const TOOL_DEF *tool_find(const char *name) {
   if(!name) return 0;
   for(int i = 0; i < tool_def_count(); i++) if(!strcmp(DEFS[i].name, name)) return &DEFS[i];
   return 0;
+}
+
+json_object *tool_custom_array(int create) {
+  if(!SSN) return 0;
+  json_object *a = G(SSN, "custom_tools");
+  if(a && json_object_get_type(a) == json_type_array) return a;
+  if(!create) return 0;
+  a = json_object_new_array();
+  A(SSN, "custom_tools", a);
+  return a;
+}
+
+json_object *tool_custom_find(const char *name) {
+  if(!name) return 0;
+  json_object *a = tool_custom_array(0);
+  if(!a) return 0;
+  for(size_t i = 0; i < json_object_array_length(a); i++) {
+    json_object *d = json_object_array_get_idx(a, (int)i);
+    if(!d || json_object_get_type(d) != json_type_object) continue;
+    const char *n = GS(d, "name");
+    if(n && !strcmp(n, name)) return d;
+  }
+  return 0;
+}
+
+int tool_custom_count(void) {
+  json_object *a = tool_custom_array(0);
+  return a ? (int)json_object_array_length(a) : 0;
+}
+
+int tool_is_builtin(const char *name) {
+  return name && tool_find(name) != 0;
+}
+
+static int tool_build_schema_append_custom(json_object *arr) {
+  json_object *cust = tool_custom_array(0);
+  int added = 0;
+  if(cust) for(size_t i = 0; i < json_object_array_length(cust); i++) {
+    json_object *d = json_object_array_get_idx(cust, (int)i);
+    if(!d || json_object_get_type(d) != json_type_object) continue;
+    const char *name = GS(d, "name");
+    if(!name || !*name) continue;
+    const char *desc = GS(d, "description");
+    json_object *p = G(d, "parameters");
+    json_object *params = (p && json_object_get_type(p) == json_type_object) ? json_object_get(p) : json_object_new_object();
+    json_object *fn = json_object_new_object();
+    A(fn, "name", S(name));
+    A(fn, "description", S(desc ? desc : ""));
+    A(fn, "parameters", params);
+    json_object *o = json_object_new_object();
+    A(o, "type", S("function"));
+    A(o, "function", fn);
+    json_object_array_add(arr, o);
+    added++;
+  }
+  return added;
 }
 
 json_object *tool_build_schema(void) {
@@ -122,7 +188,52 @@ json_object *tool_build_schema(void) {
     A(o, "function", fn);
     json_object_array_add(arr, o);
   }
+  tool_build_schema_append_custom(arr);
   return arr;
+}
+
+int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out) {
+  *defs_out = 0; *owned_params_out = 0;
+  int nb = 0;
+  for(int i = 0; i < tool_def_count(); i++) if(strcmp(DEFS[i].name, "codemode")) nb++;
+  int nc = tool_custom_count();
+  int total = nb + nc;
+  int alloc = total > 0 ? total : 1;
+  TOOL_DEF *defs = calloc((size_t)alloc, sizeof *defs);
+  char **owned = calloc((size_t)alloc, sizeof *owned);
+  if(!defs || !owned) { free(defs); free(owned); return 0; }
+  int k = 0;
+  for(int i = 0; i < tool_def_count(); i++) {
+    if(!strcmp(DEFS[i].name, "codemode")) continue;
+    defs[k++] = DEFS[i];
+  }
+  json_object *cust = tool_custom_array(0);
+  if(cust) for(size_t i = 0; i < json_object_array_length(cust); i++) {
+    json_object *d = json_object_array_get_idx(cust, (int)i);
+    if(!d || json_object_get_type(d) != json_type_object) continue;
+    const char *name = GS(d, "name");
+    if(!name || !*name) continue;
+    const char *desc = GS(d, "description");
+    json_object *p = G(d, "parameters");
+    const char *pj = (p && json_object_get_type(p) == json_type_object)
+      ? json_object_to_json_string_ext(p, JSON_C_TO_STRING_PLAIN)
+      : "{\"type\":\"object\",\"properties\":{}}";
+    defs[k].name = name;
+    defs[k].description = desc ? desc : "";
+    defs[k].guidelines = 0;
+    owned[k] = xstrdup(pj ? pj : "{}");
+    defs[k].params_json = owned[k];
+    defs[k].output_type = "string";
+    k++;
+  }
+  *defs_out = defs; *owned_params_out = owned;
+  return k;
+}
+
+void tool_free_collected(TOOL_DEF *defs, char **owned, int n) {
+  if(owned) for(int i = 0; i < n; i++) free(owned[i]);
+  free(owned);
+  free(defs);
 }
 
 void toolres_free(TOOLRES *r) {
@@ -1156,7 +1267,7 @@ static void bash_format_output(const char *raw, size_t raw_len, int *exit_code,
   free(saved_path); free(save_err);
 }
 
-static void tool_bash(json_object *args, TOOLRES *res) {
+static void tool_bash(json_object *args, TOOLRES *res, double deadline) {
   const char *cmd = GS(args, "command");
   if(!cmd) { terr(res, "bash: \"command\" is required"); return; }
   const char *q = cmd;
@@ -1171,6 +1282,14 @@ static void tool_bash(json_object *args, TOOLRES *res) {
     timeout_secs = GD(args, "timeout", 0);
     if(!(timeout_secs > 0)) { terr(res, "Invalid timeout: must be a positive number of seconds"); return; }
   }
+  if(deadline > 0) {
+    double rem = deadline - now_mono();
+    if(rem <= 0) {
+      terr(res, "Command timed out after %g seconds", timeout_secs);
+      return;
+    }
+    if(timeout_secs <= 0 || rem < timeout_secs) timeout_secs = rem;
+  }
   char *out = 0; int rc = 1, timed_out = 0, interrupted = 0; double wall = 0;
   tool_run_shell(cmd, timeout_secs, &out, &rc, &timed_out, &wall, &interrupted);
   size_t olen = out ? strlen(out) : 0;
@@ -1179,13 +1298,122 @@ static void tool_bash(json_object *args, TOOLRES *res) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* define_tool                                                               */
+
+static int valid_tool_name(const char *s) {
+  if(!s || !*s || strlen(s) > 64) return 0;
+  unsigned char c0 = (unsigned char)s[0];
+  if(!(isalpha(c0) || c0 == '_')) return 0;
+  for(const char *p = s + 1; *p; p++) {
+    unsigned char c = (unsigned char)*p;
+    if(!(isalnum(c) || c == '_')) return 0;
+  }
+  return 1;
+}
+
+static void normalized_tool_name(const char *s, char *out, size_t n) {
+  size_t j = 0;
+  for(; *s && j + 1 < n; s++) {
+    if(isalnum((unsigned char)*s)) out[j++] = (char)tolower((unsigned char)*s);
+  }
+  out[j] = 0;
+}
+
+static json_object *json_clone_obj(json_object *o) {
+  if(!o) return 0;
+  const char *s = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN);
+  return s ? json_tokener_parse(s) : 0;
+}
+
+static void tool_define_tool(json_object *args, TOOLRES *res) {
+  const char *name = GS(args, "name");
+  const char *desc = GS(args, "description");
+  const char *code = GS(args, "code");
+  if(!name || !*name) { terr(res, "define_tool: \"name\" is required"); return; }
+  if(!valid_tool_name(name)) {
+    terr(res, "define_tool: name must be 1-64 chars: letters, digits, underscores; start with a letter or underscore");
+    return;
+  }
+  if(!desc || !*desc) { terr(res, "define_tool: \"description\" is required"); return; }
+  if(!code) { terr(res, "define_tool: \"code\" is required"); return; }
+  int nonblank = 0;
+  for(const char *p = code; *p; p++) if(!isspace((unsigned char)*p)) { nonblank = 1; break; }
+  if(!nonblank) { terr(res, "define_tool: \"code\" must not be blank"); return; }
+  char norm[128];
+  normalized_tool_name(name, norm, sizeof norm);
+  for(int i = 0; i < tool_def_count(); i++) {
+    char bn[128];
+    normalized_tool_name(DEFS[i].name, bn, sizeof bn);
+    if(!strcmp(norm, bn)) {
+      terr(res, "define_tool: \"%s\" conflicts with built-in tool \"%s\"", name, DEFS[i].name);
+      return;
+    }
+  }
+  json_object *cust = tool_custom_array(0);
+  if(cust) for(size_t i = 0; i < json_object_array_length(cust); i++) {
+    json_object *d = json_object_array_get_idx(cust, (int)i);
+    const char *on = d ? GS(d, "name") : 0;
+    if(!on || !strcmp(on, name)) continue;
+    char cn[128];
+    normalized_tool_name(on, cn, sizeof cn);
+    if(!strcmp(cn, norm)) {
+      terr(res, "define_tool: \"%s\" conflicts with existing tool \"%s\"", name, on);
+      return;
+    }
+  }
+  json_object *params = 0;
+  json_object *pin = G(args, "parameters");
+  if(pin) {
+    if(json_object_get_type(pin) != json_type_object) {
+      terr(res, "define_tool: \"parameters\" must be a JSON Schema object");
+      return;
+    }
+    params = json_clone_obj(pin);
+    if(!params) { terr(res, "define_tool: cannot copy parameters schema"); return; }
+    json_object *tv = G(params, "type");
+    if(tv) {
+      if(json_object_get_type(tv) != json_type_string || strcmp(json_object_get_string(tv), "object")) {
+        json_object_put(params);
+        terr(res, "define_tool: parameters schema must have type \"object\"");
+        return;
+      }
+    } else A(params, "type", S("object"));
+  } else {
+    params = json_tokener_parse("{\"type\":\"object\",\"properties\":{}}");
+    if(!params) params = json_object_new_object();
+  }
+  json_object *existing = tool_custom_find(name);
+  int updated = existing != 0;
+  if(existing) {
+    A(existing, "description", S(desc));
+    A(existing, "parameters", params);
+    A(existing, "code", S(code));
+  } else {
+    json_object *arr = tool_custom_array(1);
+    json_object *def = json_object_new_object();
+    A(def, "name", S(name));
+    A(def, "description", S(desc));
+    A(def, "parameters", params);
+    A(def, "code", S(code));
+    json_object_array_add(arr, def);
+  }
+  session_tools_changed();
+  BUF msg; bg(&msg);
+  int n = tool_custom_count();
+  bf(&msg, "%s custom tool \"%s\" (%d custom tool%s available).", updated ? "Updated" : "Defined", name, n, n == 1 ? "" : "s");
+  res->text = msg.p ? msg.p : xstrdup("");
+  res->is_error = 0;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Dispatch                                                                  */
 
-int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested) {
+int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, double deadline) {
   memset(res, 0, sizeof *res);
   if(!name || !*name) { terr(res, "tool call has no name"); return 0; }
   const TOOL_DEF *def = tool_find(name);
-  if(!def) { terr(res, "Unknown tool: %s", name); return 0; }
+  json_object *custom = def ? 0 : tool_custom_find(name);
+  if(!def && !custom) { terr(res, "Unknown tool: %s", name); return 0; }
   if(nested && !strcmp(name, "codemode")) {
     terr(res, "Scripts cannot call codemode; use the other tools directly.");
     return 0;
@@ -1197,14 +1425,19 @@ int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested) 
   if(!args) args = json_object_new_object();
   else json_object_get(args);
   res->dispatched = 1;
-  if(!strcmp(name, "read")) tool_read(args, res);
-  else if(!strcmp(name, "write")) tool_write(args, res);
-  else if(!strcmp(name, "edit")) tool_edit(args, res);
-  else if(!strcmp(name, "bash")) tool_bash(args, res);
-  else if(!strcmp(name, "grep")) tool_grep(args, res);
-  else if(!strcmp(name, "find")) do_find(args, res);
-  else if(!strcmp(name, "ls")) tool_ls(args, res);
-  else if(!strcmp(name, "codemode")) run_codemode_tool(args, res);
+  if(def) {
+    if(!strcmp(name, "read")) tool_read(args, res);
+    else if(!strcmp(name, "write")) tool_write(args, res);
+    else if(!strcmp(name, "edit")) tool_edit(args, res);
+    else if(!strcmp(name, "bash")) tool_bash(args, res, deadline);
+    else if(!strcmp(name, "grep")) tool_grep(args, res);
+    else if(!strcmp(name, "find")) do_find(args, res);
+    else if(!strcmp(name, "ls")) tool_ls(args, res);
+    else if(!strcmp(name, "define_tool")) tool_define_tool(args, res);
+    else if(!strcmp(name, "codemode")) run_codemode_tool(args, res);
+  } else {
+    run_custom_tool(custom, args, res, deadline);
+  }
   json_object_put(args);
   return res->dispatched;
 }

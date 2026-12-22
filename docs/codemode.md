@@ -23,7 +23,7 @@ return "done"
 ```
 
 - `max_output_tokens`：默认 `10000`，非负安全整数；用于截断脚本输出（按 4 字符 ≈ 1 token 估算）。
-- `timeout_ms`：默认不设置；正整数，最大 `2147483647`。是整个脚本的**硬截止时间**，包括等待中的 `tools.bash` 调用。
+- `timeout_ms`：默认不设置（由模型自己决定是否设置和等多久）；正整数，最大 `2147483647`。是整个脚本的**硬截止时间**，包括等待中的 `tools.bash` 调用；到期时父进程直接 kill 运行脚本的 fork worker。
 - 字段未知、JSON 非法、取值非法、选项行不在第一行或后面没有脚本源码，都会在运行前失败。
 - 也接受 `// @options: ...` 前缀作为兼容别名；标准写法是 Lua 注释 `-- @options:`。
 
@@ -40,14 +40,14 @@ return "done"
 | `store(key, value)` | 保存 JSON 值到持久 store；`value == nil` 删除该 key |
 | `load(key)` | 读取 store 中的值（JSON → Lua）；不存在返回 `nil` |
 | `api(...)` | 查询工具声明：工具名、`{query="...", limit?, namespace?}`、或命名空间（Soloua 没有 namespace） |
-| `ALL_TOOLS` | 所有可从脚本调用的工具数组：`{ {name=..., description=...}, ... }`，不含 `codemode` |
+| `ALL_TOOLS` | 所有可从脚本调用的工具数组：`{ {name=..., description=...}, ... }`，包含 `define_tool` 和自定义工具，不含 `codemode` |
 | `searchTools(query, opts?)` | 按相关性返回工具列表：`{ {name=..., description=...}, ... }`；`opts.limit` 默认 8，`opts.namespace` 在 Soloua 中无匹配时返回空表 |
 | `describeTool(name)` | 返回工具的完整声明字符串；未知工具返回 `nil` |
 | `describeNamespace(name)` | Soloua 无 namespace，始终返回 `nil` |
 
 ### 调用工具
 
-`tools` 中可用的工具：`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`。
+`tools` 中可用的工具：`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`、`define_tool`，以及会话中定义的所有自定义工具。
 **`codemode` 自身不可从脚本调用**（调用会报错）。工具名大小写/标点差异会回退匹配，例如 `tools.Bash` 等价于 `tools.bash`。
 
 参数是一个 Lua table，字段与 OpenAI 工具 schema 相同：
@@ -88,6 +88,21 @@ return {ok = ok, err = value, ls = ls}
 ```
 
 每次工具调用是真实的、即时的，失败不会回滚已经发生的副作用。
+
+### 自定义工具
+
+模型可以直接调用 `define_tool`，也可以在 codemode 里调用 `tools.define_tool(args)`，定义或替换一个会话级 LuaJIT 工具：
+
+```lua
+-- define_tool 的 code 在独立沙盒里执行，参数在全局 args 中
+local s = tools.read({path = args.path})
+return "len=" .. #s
+```
+
+- 定义字段：`name`（合法标识符，不能覆盖内置工具）、`description`、`parameters`（JSON Schema object）、`code`。
+- 定义成功后立即写入 `SSN.custom_tools`、刷新工具 schema 和 system prompt，下一次模型请求就能直接调用；codemode 的 `tools.*` / `ALL_TOOLS` / 发现接口也会包含它（当前正在运行的脚本使用启动时的工具快照，新工具从下一次调用生效）。
+- 自定义工具具备与 codemode 相同的沙盒限制、fork worker、JIT 开关、内存/输出限制和首行 `-- @options`（`timeout_ms` / `max_output_tokens`）；没有 `store`/`load`，不能调 `codemode`，递归深度上限 8。
+- 直接调用自定义工具时，返回文本是脚本的 `return`/`text()` 项按行拼接，console 输出附在 `<console_output>` 块中；未产生输出时为 `(no output)`。失败时返回错误文本、已产生的部分输出和工具调用摘要。
 
 ### 发现接口示例
 
@@ -170,17 +185,17 @@ store("cursor", nil)             -- 删除
 - 单值 ≤ 262144 字符 JSON；全部值合计 ≤ 1048576 字符 JSON。
 - **只有脚本成功时才提交 store 写入**；脚本失败（抛错、语法错误、超时、中断）时，本次 `store()` 修改全部丢弃。
 - 成功提交的 store 保存在会话文件的 `codemode_store` 字段里，下一次 `codemode` 调用（包括重启后的会话）可 `load` 到；该字段不会发送给 chat endpoint。
-- `/clear` 会同时清空 store。
+- `/clear` 会清空 store，但保留 `custom_tools` 自定义工具。
 
 ## 限制与沙盒
 
 - **内存**：每次脚本一个全新 `lua_State`，自定义分配器限制 256MB；超出时抛出 `not enough memory`，脚本失败。
 - **输出**：`text()`、`return` 值和 `console` 调用合计上限 16MiB 字符、100000 项；超过时脚本失败并保留部分输出。
-- **时间**：`timeout_ms` 是硬截止时间，用 count hook 每 1000 条指令检查一次。为了确保循环中的 hook 能触发，沙盒会关闭 LuaJIT JIT 编译（`jit.off()`）；LuaJIT 2.1 解释器仍提供完整 Lua 5.1 语义和 `bit` 库。Ctrl-C 也会通过同一 hook 中断脚本。
-- **沙盒环境**：每次脚本使用独立环境表，`_G` 指向该环境；不暴露 `io`、`os`、`package`、`require`、`debug`、`ffi`、`jit`、`coroutine`、`dofile`、`loadfile`、`loadstring`、`getfenv`、`setfenv`、`collectgarbage`、`newproxy`，并移除 `string.dump`。
+- **时间与进程**：每次脚本在 fork 出的独立 LuaJIT worker 中执行。父进程通过管道同步响应 `tools.*`，流式收集输出；`timeout_ms` 到期或收到 Ctrl-C 时父进程直接 `SIGKILL` worker 并 `waitpid` 回收，不需要指令 hook，也不关闭 JIT（LuaJIT 编译引擎保持开启）。不设 `timeout_ms` 就没有主动截止时间（Ctrl-C 仍可中断）；嵌套的 `tools.*` 调用（包括阻塞的 `bash` 和自定义工具）都会受外层剩余截止时间约束。
+- **沙盒环境**：每次脚本使用独立环境表，`_G` 指向该环境；不暴露 `io`、`os`、`package`、`require`、`debug`、`ffi`、`jit`、`coroutine`、`dofile`、`loadfile`、`loadstring`、`getfenv`、`setfenv`、`collectgarbage`、`newproxy`，并移除 `string.dump`。JIT 引擎开启，但 Lua 全局 `jit` 表不可见。
 - **可用标准库**：安全 base 子集、`string`、`table`、`math`、`bit`。
 - **同步工具 / 无并行原语**：`tools.*` 是同步函数调用；Lua 没有 Promise，所以不提供 `Promise.allSettled` 等价物。可以用 `pcall` 包住每次调用保留成功结果。阻塞的 `tools.bash` 会被剩余脚本超时截断，不会超过 `timeout_ms`。
-- **不能嵌套 codemode**：脚本内没有 `tools.codemode`。
+- **不能嵌套 codemode**：脚本内没有 `tools.codemode`。自定义工具同理；自定义工具之间可互相调用（受 8 层深度限制）。
 
 ## 与 pi codemode 的对应与差异
 
@@ -196,6 +211,6 @@ store("cursor", nil)             -- 删除
 
 - 语言是 LuaJIT（Lua 5.1）而非 QuickJS JavaScript；顶层 `return` 可返回多个值，`print` 作为 `console.log` 的安全别名。
 - `tools.*` 同步调用，没有 JS 的 Promise / `Promise.allSettled` 并行。
-- 沙盒关闭 JIT 编译以换取可靠的 count hook 超时/Ctrl-C。
+- 脚本在 fork worker 中运行并保持 JIT 开启；超时/Ctrl-C 通过父进程 kill worker 实现，而不是 count hook。
 - 没有 `models.*`（Soloua 没有分类/图像模型目录）、没有 `image()`（工具返回文本，provider shim 是纯文本 chat）、没有 MCP namespace；`describeNamespace()` 返回 `nil`。
 - 结果里的工具声明签名采用 Lua/TS 混合风格，说明文字与参数要求与工具 schema 一致。

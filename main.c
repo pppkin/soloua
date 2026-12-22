@@ -157,7 +157,7 @@ static char *request_body(void) {
   json_object *req = json_object_new_object();
   if(SSN) {
     json_object_object_foreach(SSN, k, v) {
-      if(!strcmp(k, "codemode_store")) continue;
+      if(!strcmp(k, "codemode_store") || !strcmp(k, "custom_tools")) continue;
       json_object_object_add(req, k, json_object_get(v));
     }
   }
@@ -210,11 +210,12 @@ static char *build_system_prompt(void) {
   BUF b; bg(&b);
   bf(&b,
     "You are Soloua, a minimal but capable coding agent. Solve the user's task with the tools provided: "
-    "read, write, edit, bash, grep, find, ls, and codemode.\n"
+    "read, write, edit, bash, grep, find, ls, define_tool, codemode, plus any custom tools you define.\n"
     "Work fast. Never fabricate results: report only what your tools actually returned. Inspect, build and verify concretely. "
     "On failure read the error and retry with a fix; never repeat the same failing action. Avoid context overflow: check file length before reading, and filter large outputs inside codemode. "
     "Stop when the goal is met; report results, not process.\n"
     "Prefer read/write/edit/grep/find/ls over shell equivalents for file work; use bash for commands, builds and tests.\n"
+    "Use define_tool to grow your toolkit: turn a repeatable workflow into a custom LuaJIT tool. It persists in the session and becomes a normal tool in your tool list and in codemode's `tools.*`. Custom tools receive their arguments in global `args` and can call `tools.*`, `text()`, `return`, `print`/`console.*`, `api()`; they cannot call codemode or use store/load.\n"
     "Use codemode (LuaJIT) to batch tool calls, chain them, or filter large output instead of many separate tool calls. "
     "Scripts call `tools.<name>(args)` with one Lua table per call, synchronously, and only what they emit with `text()`, `return`, or `print`/`console.*` reaches you. "
     "`return api(\"...\")` shows tool declarations; `tools.bash(args)` resolves to a table with `output`, `truncated`, `full_output_path?`, `full_output_error?`, `exit_code`, `wall_time_seconds`, while the other tools resolve to text strings.\n"
@@ -227,9 +228,9 @@ static char *build_system_prompt(void) {
     "When writing code: two-space indent, no tabs (Makefiles excepted); no space between a keyword and `(` in C-like languages; fewest third-party dependencies; always test; no emojis; respect AGENTS.md.\n"
     "Reply in concise, human-formatted plain text, not Markdown.\n"
     "\n## codemode\n"
-    "LuaJIT scripts can call: read, write, edit, bash, grep, find, ls through `tools.<name>(args)`.\n"
+    "LuaJIT scripts can call every tool in your tool list except `codemode` through `tools.<name>(args)` (including `define_tool` and custom tools).\n"
     "Globals: `text(value)`, `print(...)`, `console.log/info/warn/error/debug(...)`, `exit()`, `store(key, value)`/`load(key)` across calls, `api(...)`, `ALL_TOOLS`, `searchTools(query, opts)`, `describeTool(name)`, `describeNamespace(name)`.\n"
-    "Optional first line: `-- @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`. The sandbox has no io, os, package, require, debug, ffi or jit.",
+    "Optional first line: `-- @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`. The timeout is a hard deadline enforced by killing the forked LuaJIT worker; omit it for no deadline (Ctrl-C still interrupts). The sandbox has no io, os, package, require, debug, ffi or jit.",
     TMP ? TMP : "/tmp/soloua", TMP ? TMP : "/tmp/soloua", EP ? EP : "", SELF ? SELF : "soloua");
   return b.p ? b.p : xstrdup("You are Soloua.");
 }
@@ -254,6 +255,7 @@ static void create_session(void) {
   A(SSN, "tool_choice", S("auto"));
   A(SSN, "tools", tool_build_schema());
   A(SSN, "codemode_store", json_object_new_object());
+  A(SSN, "custom_tools", json_object_new_array());
   ms = json_object_new_array();
   json_object_array_add(ms, make_system_message());
   A(SSN, "messages", ms);
@@ -277,6 +279,13 @@ static void refresh_system_message(void) {
   for(size_t i = 0; i < json_object_array_length(ms); i++)
     json_object_array_add(nm, json_object_get(json_object_array_get_idx(ms, (int)i)));
   A(SSN, "messages", nm);
+}
+
+void session_tools_changed(void) {
+  if(!SSN) return;
+  A(SSN, "tools", tool_build_schema());
+  refresh_system_message();
+  session_save();
 }
 
 static void sync_globals_from_session(void) {
@@ -354,7 +363,7 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
         if(clone) json_object_put(clone);
       }
       fflush(stdout);
-      tool_execute(name, args, &res, 0);
+      tool_execute(name, args, &res, 0, 0);
       if(res.dispatched) ran++;
       out_text = xstrdup(res.text ? res.text : "");
       if(res.is_error) {
@@ -473,7 +482,7 @@ static int ask(const char *in) {
 
 static const char *HELP =
   "Commands:\n  /help                this text\n  /quit                exit\n"
-  "  /clear               reset the session, keep the system prompt\n"
+  "  /clear               reset the conversation and store, keep system prompt and custom tools\n"
   "  /models              list models available at the endpoint\n"
   "  /api_key [key|null]  show or set the key (null clears it)\n"
   "  /endpoint [url]      show or set the API endpoint\n"
@@ -668,6 +677,8 @@ int main(int argc, char **argv) {
   A(SSN, "tools", tool_build_schema());
   if(!G(SSN, "codemode_store") || json_object_get_type(G(SSN, "codemode_store")) != json_type_object)
     A(SSN, "codemode_store", json_object_new_object());
+  if(!G(SSN, "custom_tools") || json_object_get_type(G(SSN, "custom_tools")) != json_type_array)
+    A(SSN, "custom_tools", json_object_new_array());
   A(SSN, "stream", B(0));
   A(SSN, "tool_choice", S("auto"));
   refresh_system_message();
