@@ -1,0 +1,34 @@
+# AGENTS.md — Soloua
+
+**If in doubt, think about what would Rob Pike do.**
+
+Soloua is a tiny coding agent in C99: readline REPL, OpenAI-compatible provider, basic tools, and a LuaJIT codemode. Minimalism is a feature: prefer deleting code to adding layers.
+
+## Build & Test
+
+```sh
+make          # build ./soloua (needs libcurl, json-c, readline, LuaJIT)
+make test     # mock provider, no network/API key required
+```
+
+`make test` runs `tests/soloua_tests.py`. Add a regression test for every bug fix or behavior change.
+
+## Layout
+
+- `main.c` — REPL, provider calls, session, slash commands, system prompt, tool dispatch.
+- `util.c` — buffers, filesystem, temp files, truncation helpers.
+- `tools.c` — built-in tools, custom tool definitions/schema, bash runner.
+- `codemode.c` — LuaJIT sandbox, fork worker IPC, tool bridge, store, discovery, output format.
+- `soloua.h` — shared types/API.
+- `docs/codemode.md` — codemode contract; keep it in sync with behavior.
+- `tests/soloua_tests.py` — end-to-end tests against a scripted mock server.
+
+## Rules
+
+- Keep it minimal and C99-clean (`-Wall -Wextra`). No new dependencies or frameworks without a strong reason; reuse existing helpers.
+- Respect ownership: buffers, JSON objects, and strings must have one clear owner; avoid leaks, double frees, and use-after-free.
+- Preserve the codemode contract: `-- @options` first-line parsing, globals, discovery APIs, output/error formats, store rollback-on-failure and commit-on-success, limits, and hidden globals (`io`, `os`, `package`, `require`, `debug`, `ffi`, `jit`, `coroutine`, `dofile`, `loadfile`, `loadstring`, `getfenv`, `setfenv`).
+- Tools run in a fork worker with JIT enabled. Timeout and Ctrl-C kill/reap the worker; never rely on Lua hooks. Tools execute in the parent and may have real side effects; only codemode store writes roll back on failure.
+- Custom tools are session state: persist them in `.soloua_sess.json` (`custom_tools`), never send definitions to the provider, refresh schema/system prompt on change, and keep them across `/clear`.
+- Update `README.md`, `docs/codemode.md`, and tests together with user-visible behavior changes.
+- Never commit `.soloua_sess.json` or generated artifacts; leave the build/test result verifiable.
