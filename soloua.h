@@ -1,0 +1,113 @@
+/*
+  Soloua: a tiny coding agent with a LuaJIT codemode.
+  Dependencies: json-c, libreadline, libcurl, LuaJIT.
+  Public domain, like Solo-C.
+*/
+#ifndef SOLOUA_H
+#define SOLOUA_H
+
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <signal.h>
+#include <time.h>
+#include <json-c/json.h>
+
+/* Owned by main.c */
+extern char *TMP;
+extern int TO;
+extern int CLR;
+extern volatile sig_atomic_t IN;
+extern json_object *SSN;
+extern char SH[256];
+
+/* Compact JSON helpers. A steals v, as json_object_object_add does. */
+#define A(o, k, v) json_object_object_add(o, k, v)
+#define S(v) json_object_new_string(v)
+#define N(v) json_object_new_int(v)
+#define D(v) json_object_new_double(v)
+#define B(v) json_object_new_boolean(v)
+json_object *G(json_object *o, const char *k);
+const char *GS(json_object *o, const char *k);
+int GN(json_object *o, const char *k, int d);
+double GD(json_object *o, const char *k, double d);
+int GB(json_object *o, const char *k, int d);
+
+/* Growable byte buffer, always NUL-terminated once bytes are appended. */
+typedef struct { char *p; size_t n, c; } BUF;
+void bg(BUF *b);
+void ba(BUF *b, const char *s, size_t l);
+void bs(BUF *b, const char *s);
+void bf(BUF *b, const char *fmt, ...);
+void bfree(BUF *b);
+
+double now_mono(void);
+char *xstrdup(const char *s);
+char *xstrndup(const char *s, size_t n);
+
+/* Filesystem helpers */
+int mkdir_p(const char *path);
+char *read_file_all(const char *path, size_t *len_out, int *err_out);
+int write_file_all(const char *path, const char *data, size_t len, int mkparents);
+int path_exists(const char *path);
+int path_is_dir(const char *path);
+char *path_join(const char *a, const char *b);
+char *path_dirname(const char *path);
+char *path_basename(const char *path);
+char *save_temp_file(const char *prefix, const char *ext, const void *data, size_t len, char **err_out);
+char *format_size(size_t bytes, char *buf, size_t n);
+
+/* Truncation helpers, modeled on pi's tools/truncate */
+#define DEFAULT_MAX_LINES 2000
+#define DEFAULT_MAX_BYTES (50 * 1024)
+#define GREP_MAX_LINE_LENGTH 500
+#define STRUCTURED_OUTPUT_MAX_BYTES (1024 * 1024)
+typedef struct {
+  char *content; size_t len;
+  int truncated;      /* something was dropped */
+  int by_lines;       /* 1 lines, 0 bytes */
+  int total_lines, output_lines;
+  size_t total_bytes, output_bytes;
+  int first_line_exceeds;
+  size_t first_line_bytes;
+  int last_line_partial;
+  int start_line;     /* 1-based line number of first kept line */
+} TRUNC;
+void truncate_head(const char *s, size_t len, int max_lines, size_t max_bytes, TRUNC *t);
+void truncate_tail(const char *s, size_t len, int max_lines, size_t max_bytes, TRUNC *t);
+void trunc_free(TRUNC *t);
+char *truncate_line(const char *line, size_t max_chars, int *was_truncated);
+
+/* Basic tools */
+typedef struct {
+  const char *name;
+  const char *description;
+  const char *guidelines; /* newline separated bullet texts, or NULL */
+  const char *params_json;
+  const char *output_type; /* compact type for codemode api()/declarations */
+} TOOL_DEF;
+typedef struct {
+  char *text;             /* model-facing text; owned */
+  json_object *structured; /* optional structured value; owned */
+  int is_error;
+  int dispatched;
+} TOOLRES;
+void toolres_free(TOOLRES *r);
+int tool_def_count(void);
+const TOOL_DEF *tool_def_at(int i);
+const TOOL_DEF *tool_find(const char *name);
+json_object *tool_build_schema(void); /* new array of OpenAI tool objects */
+int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested);
+int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
+                   int *timed_out, double *wall, int *was_interrupted);
+
+/* Codemode (LuaJIT) */
+int run_codemode_tool(json_object *args, TOOLRES *res);
+char *codemode_declaration(const TOOL_DEF *d);
+
+/* Session save (main.c) */
+void session_save(void);
+
+#endif

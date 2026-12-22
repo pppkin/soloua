@@ -1,0 +1,34 @@
+# Build artifacts
+/soloua
+/soloua.new
+*.o
+*.a
+*.so
+*.so.*
+
+# Live session state: may contain secrets and transcript data.
+.soloua_sess.json
+*.soloua_sess.json
+.soloua_history
+.history
+
+# Scratch space.
+/soloua-tmp/
+/tmp/
+
+# Editors and tooling droppings.
+*~
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+.*.sw?
+.DS_Store
+Thumbs.db
+
+# Secrets and local overrides.
+.env
+.env.local
+SOLOUA_API_KEY
+SOLOUA_SYSPROMPT.local
