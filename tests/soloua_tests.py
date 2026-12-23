@@ -4,6 +4,7 @@
 Usage: python3 tests/soloua_tests.py [path-to-soloua]
 """
 import atexit
+import base64
 import json
 import os
 import pty
@@ -1024,6 +1025,99 @@ def test_read_edges():
             check(data == b"\xef\xbb\xbfa\r\nBEE\r\nc\r\n", "BOM and CRLF preserved by edit", repr(data))
 
 
+def test_image_read_attachments():
+    png_b64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+               "+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+    png = base64.b64decode(png_b64)
+    jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"
+    webp = b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0e\x00\x00\x00\x2f\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00"
+    bmp = bytearray(54)
+    bmp[0:2] = b"BM"
+    bmp[10:14] = (54).to_bytes(4, "little")
+    bmp[14:18] = (40).to_bytes(4, "little")
+    bmp[26:28] = (1).to_bytes(2, "little")
+    bmp[28:30] = (24).to_bytes(2, "little")
+    files = {"pic.png": png, "pic.jpg": jpg, "pic.gif": gif, "pic.webp": webp,
+             "pic.bmp": bytes(bmp)}
+    calls = [
+        ("read", {"path": "pic.png"}),
+        ("read", {"path": "pic.jpg"}),
+        ("read", {"path": "pic.gif"}),
+        ("read", {"path": "pic.webp"}),
+        ("read", {"path": "pic.bmp"}),
+    ]
+    r = run([multiple_tool_calls(calls), {"role": "assistant", "content": "seen"}], files=files)
+    msgs = last_request_messages(r)
+    tools = [m for m in msgs if m.get("role") == "tool"]
+    check([m.get("content") for m in tools] == [
+        "Read image file [image/png]", "Read image file [image/jpeg]",
+        "Read image file [image/gif]", "Read image file [image/webp]",
+        "Read image file [image/bmp]"], "read detects image types by content",
+        str([m.get("content") for m in tools]))
+    check(all("images" not in m for m in msgs), "image storage field is stripped from requests")
+    check(msgs[-1].get("role") == "user", "tool images follow the tool block as a user message",
+          str(msgs[-1])[:200])
+    content = msgs[-1].get("content")
+    check(isinstance(content, list) and content[0].get("type") == "text" and
+          content[0].get("text") == "Attached image(s) from tool result:",
+          "image attachment message starts with text note", str(content)[:200])
+    urls = [p["image_url"]["url"] for p in content if p.get("type") == "image_url"]
+    check(urls == [
+        "data:image/png;base64," + png_b64,
+        "data:image/jpeg;base64," + base64.b64encode(jpg).decode(),
+        "data:image/gif;base64," + base64.b64encode(gif).decode(),
+        "data:image/webp;base64," + base64.b64encode(webp).decode(),
+        "data:image/bmp;base64," + base64.b64encode(bytes(bmp)).decode(),
+    ], "image data URLs preserve mime and base64 bytes", str(urls)[:300])
+    stored = [m for m in session(r)["messages"] if m.get("role") == "tool" and m.get("images")]
+    check(len(stored) == 5 and stored[0]["images"][0]["mime_type"] == "image/png" and
+          stored[0]["images"][0]["data"] == png_b64, "image attachments persist in the session")
+    # A new process resumes the session and still sends the stored image.
+    srv2 = Server([{"role": "assistant", "content": "resumed"}])
+    r2 = run(None, server=srv2, workdir=r["dir"])
+    srv2.close()
+    resumed = last_request_messages(r2)
+    check(any(p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/png;base64,")
+              for m in resumed if isinstance(m.get("content"), list) for p in m["content"]),
+          "resumed session resends stored image attachment", str(resumed)[:300])
+
+
+def test_image_read_edges_and_codemode():
+    png_b64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+               "+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+    png = base64.b64decode(png_b64)
+    # Animated PNG (acTL before IDAT) is rejected like pi does.
+    def chunk(t, d):
+        return len(d).to_bytes(4, "big") + t + d + (0).to_bytes(4, "big")
+    apng = png[:33] + chunk(b"acTL", b"\x00" * 8) + png[33:]
+    ra = cm('local s = tools.read({path = "anim.png"})\nreturn s:sub(1, 8) == "Read ima"',
+            files={"anim.png": apng})
+    contains(ra["result"], "false", "animated PNG is not attached as an image")
+    check(not any(isinstance(m.get("content"), list) and any(
+                  p.get("type") == "image_url" for p in m["content"])
+              for m in last_request_messages(ra)),
+          "rejected animated PNG sends no image attachment")
+    # Too large to attach once base64-expanded past the 4.5 MiB limit.
+    huge = png[:33] + b"\x00" * 3539000
+    r = run([tool_call("read", {"path": "huge.png"}), {"role": "assistant", "content": "ok"}],
+            files={"huge.png": huge})
+    msgs = last_request_messages(r)
+    tools = [m.get("content", "") for m in msgs if m.get("role") == "tool"]
+    contains(tools[-1], "Read image file [image/png]", "oversized PNG still identifies mime")
+    contains(tools[-1], "attachment exceeds", "oversized PNG omits attachment with a note")
+    check(not any(isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+                  for m in msgs), "no image attachment is sent for oversized file")
+    # Images read through codemode return text to Lua and bubble up as attachments.
+    rc = cm('local s = tools.read({path = "pic.png"})\nreturn s', files={"pic.png": png})
+    contains(rc["result"], "Read image file [image/png]", "codemode read returns image text note")
+    cmsgs = last_request_messages(rc)
+    check(any(isinstance(m.get("content"), list) and any(
+                  p.get("type") == "image_url" and p["image_url"]["url"] == "data:image/png;base64," + png_b64
+                  for p in m["content"]) for m in cmsgs),
+          "codemode read image attachment reaches the model request")
+
+
 def test_find_grep_ls():
     files = {
         "src/a.c": "int foo;\nint bar;\n",
@@ -1715,6 +1809,8 @@ def main():
         test_session_persistence_and_clear,
         test_basic_tools_direct,
         test_read_edges,
+        test_image_read_attachments,
+        test_image_read_edges_and_codemode,
         test_find_grep_ls,
         test_bash_edges,
         test_codemode_core,

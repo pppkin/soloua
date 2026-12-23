@@ -91,7 +91,7 @@ static const char CODEMODE_DESC[] =
   "timeout_ms kills the worker at the deadline; omit it for no deadline. See docs/codemode.md for the reference.";
 
 static const TOOL_DEF DEFS[] = {
-  { "read", "Read the contents of a file. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+  { "read", "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp); images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
     "Use read to examine files instead of cat or sed.", READ_PARAMS, "string" },
   { "write", "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
     "Use write only for new files or complete rewrites.", WRITE_PARAMS, "string" },
@@ -271,6 +271,7 @@ void toolres_free(TOOLRES *r) {
   free(r->text);
   r->text = 0;
   if(r->structured) { json_object_put(r->structured); r->structured = 0; }
+  if(r->images) { json_object_put(r->images); r->images = 0; }
   r->is_error = 0;
   r->dispatched = 0;
 }
@@ -463,6 +464,106 @@ static char *make_read_output(const char *path, const char *data, size_t len,
   return out.p ? out.p : xstrdup("");
 }
 
+/* Supported image types are detected by content, matching pi's read tool. */
+#define IMAGE_MAX_B64 (4718592) /* 4.5 MiB encoded; providers cap attached images */
+
+static unsigned int rd_be32(const unsigned char *p) {
+  return ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) |
+         ((unsigned int)p[2] << 8) | (unsigned int)p[3];
+}
+static unsigned int rd_le16(const unsigned char *p) {
+  return (unsigned int)p[0] | ((unsigned int)p[1] << 8);
+}
+static unsigned int rd_le32(const unsigned char *p) {
+  return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+         ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+static int has_ascii(const unsigned char *b, size_t n, size_t off, const char *s) {
+  size_t l = strlen(s);
+  return n >= off + l && memcmp(b + off, s, l) == 0;
+}
+static int png_animated(const unsigned char *b, size_t n) {
+  static const unsigned char sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+  size_t off = sizeof sig;
+  while(off + 8 <= n) {
+    unsigned int clen = rd_be32(b + off);
+    if(has_ascii(b, n, off + 4, "acTL")) return 1;
+    if(has_ascii(b, n, off + 4, "IDAT")) return 0;
+    size_t next = off + 8 + (size_t)clen + 4;
+    if(next <= off || next > n) return 0;
+    off = next;
+  }
+  return 0;
+}
+static int png_valid(const unsigned char *b, size_t n) {
+  static const unsigned char sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+  return n >= 16 && memcmp(b, sig, 8) == 0 && rd_be32(b + 8) == 13 &&
+         memcmp(b + 12, "IHDR", 4) == 0;
+}
+static int bmp_valid(const unsigned char *b, size_t n) {
+  if(n < 26 || b[0] != 'B' || b[1] != 'M') return 0;
+  unsigned int fsize = rd_le32(b + 2), pxoff = rd_le32(b + 10), dib = rd_le32(b + 14);
+  if((fsize != 0 && fsize < 26) || pxoff < 14 + dib) return 0;
+  if(fsize != 0 && pxoff >= fsize) return 0;
+  unsigned int planes, bpp;
+  if(dib == 12) {
+    planes = rd_le16(b + 22); bpp = rd_le16(b + 24);
+  } else if(dib >= 40 && dib <= 124) {
+    if(n < 30) return 0;
+    planes = rd_le16(b + 26); bpp = rd_le16(b + 28);
+  } else return 0;
+  return planes == 1 && (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32);
+}
+static const char *detect_image_mime(const unsigned char *b, size_t n) {
+  if(n >= 4 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF)
+    return b[3] == 0xF7 ? 0 : "image/jpeg";
+  if(png_valid(b, n)) return png_animated(b, n) ? 0 : "image/png";
+  if(has_ascii(b, n, 0, "GIF87a") || has_ascii(b, n, 0, "GIF89a")) return "image/gif";
+  if(has_ascii(b, n, 0, "RIFF") && has_ascii(b, n, 8, "WEBP")) return "image/webp";
+  if(bmp_valid(b, n)) return "image/bmp";
+  return 0;
+}
+
+static char *base64_encode(const unsigned char *src, size_t n) {
+  static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t outlen = ((n + 2) / 3) * 4;
+  char *out = malloc(outlen + 1);
+  if(!out) return 0;
+  size_t i = 0, o = 0;
+  while(i + 2 < n) {
+    unsigned int v = ((unsigned int)src[i] << 16) | ((unsigned int)src[i + 1] << 8) | src[i + 2];
+    out[o++] = tab[(v >> 18) & 63];
+    out[o++] = tab[(v >> 12) & 63];
+    out[o++] = tab[(v >> 6) & 63];
+    out[o++] = tab[v & 63];
+    i += 3;
+  }
+  if(i < n) {
+    unsigned int v = (unsigned int)src[i] << 16;
+    if(i + 1 < n) v |= (unsigned int)src[i + 1] << 8;
+    out[o++] = tab[(v >> 18) & 63];
+    out[o++] = tab[(v >> 12) & 63];
+    out[o++] = i + 1 < n ? tab[(v >> 6) & 63] : '=';
+    out[o++] = '=';
+  }
+  out[o] = 0;
+  return out;
+}
+
+static int attach_image(TOOLRES *res, const char *mime, const unsigned char *data, size_t len) {
+  size_t b64len = ((len + 2) / 3) * 4;
+  if(b64len > IMAGE_MAX_B64) return 0;
+  char *b64 = base64_encode(data, len);
+  if(!b64) return 0;
+  json_object *im = json_object_new_object();
+  A(im, "mime_type", S(mime));
+  A(im, "data", S(b64));
+  free(b64);
+  if(!res->images) res->images = json_object_new_array();
+  json_object_array_add(res->images, im);
+  return 1;
+}
+
 static void tool_read(json_object *args, TOOLRES *res) {
   const char *path = GS(args, "path");
   if(!path || !*path) { terr(res, "read: \"path\" is required"); return; }
@@ -479,6 +580,20 @@ static void tool_read(json_object *args, TOOLRES *res) {
   size_t len = 0; int e = 0;
   char *data = read_file_all(path, &len, &e);
   if(!data) { terr(res, "Could not read file: %s: %s", path, strerror(e)); return; }
+  const char *mime = detect_image_mime((const unsigned char *)data, len);
+  if(mime) {
+    BUF note; bg(&note);
+    bf(&note, "Read image file [%s]", mime);
+    if(!attach_image(res, mime, (const unsigned char *)data, len)) {
+      char sz[32], lim[32];
+      format_size(len, sz, sizeof sz);
+      format_size(IMAGE_MAX_B64, lim, sizeof lim);
+      bf(&note, "\n[Image file is %s raw; base64 attachment exceeds %s limit]", sz, lim);
+    }
+    free(data);
+    tok(res, note.p ? note.p : xstrdup(""));
+    return;
+  }
   char *out = make_read_output(path, data, len, has_offset, offset, has_limit, limit, res);
   free(data);
   if(!out) return;

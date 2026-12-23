@@ -15,7 +15,7 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 - Single C99 binary linked against `libcurl`, `json-c`, `readline`, and `LuaJIT`; no framework, runtime dependency management, or daemon.
 - readline REPL with slash commands and Tab completion; a prompt argument runs once and exits (non-interactive).
 - OpenAI-compatible chat-completions provider; sessions live in `.soloua_sess.json` in the working directory.
-- Basic tools: `read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`.
+- Basic tools: `read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`. `read` supports text files and image attachments (JPEG, non-animated PNG, GIF, WebP, BMP detected by content).
 - Agent Skills support (`SKILL.md` discovery, name/description/path injected into the system prompt, `/<skill>` invocation) and MCP servers over stdio or Streamable HTTP (`mcp.json` configuration; tools exposed to the model and codemode as `mcp__<server>__<tool>`).
 - `define_tool`: the model can define/update its own LuaJIT tools during a session. New tools immediately appear in the tool schema and codemode's `tools.*`, persist in the session, and expand the toolkit over time.
 - `codemode`: an embedded LuaJIT sandbox providing `tools.*`, `text()`, `return`, `print`/`console.*`, `exit()`, `store()`/`load()`, `api()`, `ALL_TOOLS`, `searchTools()`, `describeTool()`, output truncation, timeouts, memory limits, and commit-on-success store writes.
@@ -185,7 +185,7 @@ The model can directly call 9 built-in tools (plus any custom tools defined via 
 
 | Tool | Parameters | Behavior |
 | --- | --- | --- |
-| `read` | `path`, `offset?`, `limit?` | Read a text file; 1-indexed line offset; output truncated to 2000 lines or 50KB with a continuation offset hint |
+| `read` | `path`, `offset?`, `limit?` | Read a text file (1-indexed line offset; output truncated to 2000 lines or 50KB with a continuation offset hint) or an image (JPEG/PNG/GIF/WebP/BMP attached as an OpenAI-compatible image part; up to 4.5 MiB base64) |
 | `write` | `path`, `content` | Overwrite/create a file, creating parent directories |
 | `edit` | `path`, `edits:[{oldText,newText}]` | Exact replacement on the original file; each `oldText` must be unique and edits non-overlapping; preserves BOM and CRLF; also accepts a top-level single `oldText/newText` |
 | `bash` | `command`, `timeout?` | `$SHELL -c`, merged stdout/stderr, separate process group killed on timeout; model sees the last 2000 lines/50KB and full output is saved to a temp file; subprocess environment drops names containing `KEY`, `SECRET`, `TOKEN`, `PASSWORD` (case-insensitive) |
@@ -277,11 +277,11 @@ Core contract (see [`docs/codemode.md`](docs/codemode.md) for details):
 - **Sandbox**: fresh Lua state per run; available base functions (`assert/error/ipairs/next/pairs/pcall/rawequal/rawget/rawset/select/setmetatable/getmetatable/tonumber/tostring/type/unpack/xpcall`), `string`, `table`, `math`, `bit`; **no** `io`, `os`, `package`, `require`, `debug`, `ffi`, `jit`, `coroutine`, `dofile/loadfile/loadstring/getfenv/setfenv`. The outside world is reachable only through tools. `print` is safe and goes only to `<console_output>`.
 - **Limits**: 256MB memory (custom allocator); up to 16MiB / 100000 output items; store value ≤ 256KiB JSON and total ≤ 1MiB; a crash/timeout in a nested script cannot take down the main process.
 - **Fork worker + JIT enabled**: each script runs in a forked process; the parent handles `tools.*` over a pipe and collects streamed output. `timeout_ms` or Ctrl-C makes the parent `SIGKILL` the worker (the Lua sandbox hides `jit`, but the LuaJIT compiler stays enabled). Without `timeout_ms` no active deadline is imposed (Ctrl-C still interrupts).
-- **Synchronous tools**: `tools.*` calls are synchronous; use `pcall` to keep successful results when one call fails. Soloua has a text-only chat provider; there is no image tool, no model directory, and no namespace object for MCP. MCP server tools appear individually as `mcp__<server>__<tool>` in `tools.*`, `ALL_TOOLS`, and the discovery APIs, while `describeNamespace()` always returns `nil`.
+- **Synchronous tools**: `tools.*` calls are synchronous; use `pcall` to keep successful results when one call fails. Soloua sends images only as attachments produced by `read` (nested codemode reads forward attachments on the outer tool result); there is no standalone image tool, no model directory, and no namespace object for MCP. MCP server tools appear individually as `mcp__<server>__<tool>` in `tools.*`, `ALL_TOOLS`, and the discovery APIs, while `describeNamespace()` always returns `nil`.
 
 ## Sessions and subagents
 
-`.soloua_sess.json` stores the current session: `session_id` (for the `x-opencode-session` header, rotated by `/new` and `/clear`), `name`, model parameters, full message list (including assistant `tool_calls`, reasoning fields, tool results), `usage` token totals, `compaction` state, `codemode_store`, and `custom_tools`. It is written after every message, tool result, store change, `define_tool`, compaction, or usage update, and mirrored to `.soloua_sessions/<session_id>.json` for `/resume` and `/fork`. It contains the full conversation and may include secrets; **do not commit it** (the repo `.gitignore` excludes `.soloua_sess.json` and `.soloua_sessions/`). Do not run two `soloua` processes in the same directory concurrently.
+`.soloua_sess.json` stores the current session: `session_id` (for the `x-opencode-session` header, rotated by `/new` and `/clear`), `name`, model parameters, full message list (including assistant `tool_calls`, reasoning fields, tool results and image attachments), `usage` token totals, `compaction` state, `codemode_store`, and `custom_tools`. It is written after every message, tool result, store change, `define_tool`, compaction, or usage update, and mirrored to `.soloua_sessions/<session_id>.json` for `/resume` and `/fork`. It contains the full conversation and may include secrets; **do not commit it** (the repo `.gitignore` excludes `.soloua_sess.json` and `.soloua_sessions/`). Do not run two `soloua` processes in the same directory concurrently.
 
 The built-in system prompt tells the model it can split work into subagents: copy `.soloua_sess.json` into a fresh directory under `$SOLOUA_TMPDIR` and run soloua there:
 

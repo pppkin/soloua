@@ -174,6 +174,9 @@ static long msg_tokens(json_object *m) {
     const char *js = json_object_to_json_string_ext(tc, JSON_C_TO_STRING_PLAIN);
     t += tok_chars(js);
   }
+  json_object *imgs = G(m, "images");
+  if(imgs && json_object_get_type(imgs) == json_type_array)
+    t += (long)json_object_array_length(imgs) * 1500;
   return t;
 }
 

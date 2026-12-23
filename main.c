@@ -429,6 +429,75 @@ int provider_check(json_object *r, const char *method, const char *path) {
   return 0;
 }
 
+static json_object *copy_message_without_images(json_object *m) {
+  if(!m || json_object_get_type(m) != json_type_object) return json_object_get(m);
+  json_object *out = json_object_new_object();
+  json_object_object_foreach(m, k, v) {
+    if(strcmp(k, "images") != 0) A(out, k, json_object_get(v));
+  }
+  return out;
+}
+
+/* Tool messages stay text-only; queued images follow after the tool block as a
+   user message, matching pi's OpenAI-compatible image tool result handling. */
+static void flush_image_attachments(json_object *out, json_object **pending) {
+  if(!pending || !*pending) return;
+  json_object *imgs = *pending;
+  *pending = 0;
+  json_object *content = json_object_new_array();
+  json_object *tp = json_object_new_object();
+  A(tp, "type", S("text"));
+  A(tp, "text", S("Attached image(s) from tool result:"));
+  json_object_array_add(content, tp);
+  for(size_t i = 0; i < json_object_array_length(imgs); i++) {
+    json_object *im = json_object_array_get_idx(imgs, (int)i);
+    const char *mime = im ? GS(im, "mime_type") : 0;
+    const char *data = im ? GS(im, "data") : 0;
+    if(!mime || !*mime || !data) continue;
+    BUF u; bg(&u);
+    bf(&u, "data:%s;base64,%s", mime, data);
+    json_object *part = json_object_new_object();
+    A(part, "type", S("image_url"));
+    json_object *iu = json_object_new_object();
+    A(iu, "url", S(u.p ? u.p : ""));
+    A(part, "image_url", iu);
+    bfree(&u);
+    json_object_array_add(content, part);
+  }
+  if(json_object_array_length(content) > 1) {
+    json_object *um = json_object_new_object();
+    A(um, "role", S("user"));
+    A(um, "content", content);
+    json_object_array_add(out, um);
+  } else json_object_put(content);
+  json_object_put(imgs);
+}
+
+static json_object *request_messages_with_images(json_object *ms) {
+  if(!ms || json_object_get_type(ms) != json_type_array) return 0;
+  json_object *out = json_object_new_array();
+  json_object *pending = 0;
+  for(size_t i = 0; i < json_object_array_length(ms); i++) {
+    json_object *m = json_object_array_get_idx(ms, (int)i);
+    const char *role = m && json_object_get_type(m) == json_type_object ? GS(m, "role") : 0;
+    json_object *imgs = m && json_object_get_type(m) == json_type_object ? G(m, "images") : 0;
+    int is_tool = role && !strcmp(role, "tool");
+    int has_imgs = imgs && json_object_get_type(imgs) == json_type_array &&
+                   json_object_array_length(imgs) > 0;
+    if(is_tool && has_imgs) {
+      json_object_array_add(out, copy_message_without_images(m));
+      if(!pending) pending = json_object_new_array();
+      for(size_t j = 0; j < json_object_array_length(imgs); j++)
+        json_object_array_add(pending, json_object_get(json_object_array_get_idx(imgs, (int)j)));
+    } else {
+      flush_image_attachments(out, &pending);
+      json_object_array_add(out, copy_message_without_images(m));
+    }
+  }
+  flush_image_attachments(out, &pending);
+  return out;
+}
+
 static char *request_body(void) {
   json_object *req = json_object_new_object();
   if(SSN) {
@@ -439,7 +508,10 @@ static char *request_body(void) {
     }
   }
   json_object *pm = tuck_request_messages();
-  if(pm) A(req, "messages", pm);
+  json_object *msgs = pm ? pm : (SSN ? G(SSN, "messages") : 0);
+  json_object *outmsgs = request_messages_with_images(msgs);
+  if(outmsgs) A(req, "messages", outmsgs);
+  if(pm) json_object_put(pm);
   const char *s = json_object_to_json_string_ext(req, JSON_C_TO_STRING_PLAIN);
   char *body = xstrdup(s ? s : "{}");
   json_object_put(req);
@@ -796,7 +868,6 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
         printf("%s--- %s error: %s%s\n", CLR ? GRY : "", name ? name : "tool", prev, CLR ? OF : "");
         fflush(stdout);
       }
-      toolres_free(&res);
     }
     if(args) json_object_put(args);
     if(ms) {
@@ -804,9 +875,13 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
       A(tm, "role", S("tool"));
       A(tm, "tool_call_id", S(id ? id : ""));
       A(tm, "content", S(out_text ? out_text : ""));
+      if(res.images && json_object_get_type(res.images) == json_type_array &&
+         json_object_array_length(res.images) > 0)
+        A(tm, "images", json_object_get(res.images));
       json_object_array_add(ms, tm);
       session_save();
     }
+    toolres_free(&res);
     free(out_text);
     if(IN) { IN = 0; puts("interrupted"); *ran_out = ran; return 130; }
   }

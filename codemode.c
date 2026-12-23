@@ -68,6 +68,7 @@ typedef struct {
   CALL_REC *calls;
   size_t ncalls, cap_calls;
   json_object *store;
+  json_object *images;
   int max_tokens;
   double wall;
 } SB_RESULT;
@@ -1290,6 +1291,7 @@ static void sb_free(SB_RESULT *sb) {
   for(size_t i = 0; i < sb->ncalls; i++) free(sb->calls[i].name);
   free(sb->calls);
   if(sb->store) json_object_put(sb->store);
+  if(sb->images) json_object_put(sb->images);
   memset(sb, 0, sizeof *sb);
 }
 
@@ -1482,6 +1484,14 @@ static int run_sandbox(const char *code_input, json_object *args, const char *ch
       memset(&res, 0, sizeof res);
       tool_execute(name, a, &res, 1, deadline);
       pc_record_call(sb, name, res.is_error ? 0 : 1);
+      if(res.images && json_object_get_type(res.images) == json_type_array) {
+        size_t nimg = json_object_array_length(res.images);
+        if(nimg) {
+          if(!sb->images) sb->images = json_object_new_array();
+          for(size_t ii = 0; ii < nimg; ii++)
+            json_object_array_add(sb->images, json_object_get(json_object_array_get_idx(res.images, (int)ii)));
+        }
+      }
       if(deadline > 0 && now_mono() >= deadline) {
         sb->timed_out = 1;
         toolres_free(&res);
@@ -1581,6 +1591,7 @@ int run_codemode_tool(json_object *args, TOOLRES *res) {
   if(truncated.n) ba(&result, truncated.p, truncated.n);
   res->text = result.p ? result.p : xstrdup("");
   res->is_error = sb.ok ? 0 : 1;
+  if(sb.images) { res->images = sb.images; sb.images = 0; }
   bfree(&truncated);
   bfree(&body);
   sb_free(&sb);
@@ -1624,6 +1635,7 @@ int run_custom_tool(json_object *def, json_object *args, TOOLRES *res, double de
   res->text = truncated.p ? truncated.p : xstrdup("");
   truncated.p = 0;
   res->is_error = sb.ok ? 0 : 1;
+  if(sb.images) { res->images = sb.images; sb.images = 0; }
   bfree(&truncated);
   bfree(&body);
   sb_free(&sb);

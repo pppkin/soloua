@@ -91,7 +91,7 @@ Return rules:
   }
   ```
   When `output` exceeds 1MiB, the first and last 512KiB are kept with `[... N bytes omitted ...]` in the middle. A bash timeout or Ctrl-C interrupt is a tool execution failure and raises a Lua error (no structured value).
-- Other tools (`read`/`write`/`edit`/`grep`/`find`/`ls`, plus post-cut `recall`) return text strings.
+- Other tools (`read`/`write`/`edit`/`grep`/`find`/`ls`, plus post-cut `recall`) return text strings. Reading an image returns `Read image file [mime]` in Lua, and the image attachment is forwarded on the outer codemode/custom tool result.
 - Tool validation failures, missing files, invalid regexes, tool timeouts, etc. raise a Lua error whose message is the tool error text. Use `pcall` to catch and continue:
 
 ```lua
@@ -228,5 +228,5 @@ store("cursor", nil)             -- delete
 - Scripts are LuaJIT (Lua 5.1); top-level `return` can return multiple values, and `print` is a safe alias for `console.log`.
 - `tools.*` calls are synchronous; use `pcall` to keep successful results. A blocking `tools.bash` is truncated by the remaining script timeout and never exceeds `timeout_ms`.
 - Scripts run in a forked worker with JIT enabled; timeout/Ctrl-C kill the worker from the parent process.
-- There is no `models.*` directory, no `image()` tool, and no namespace object for MCP; MCP server tools appear individually as `mcp__<server>__<tool>` in `tools.*` and `ALL_TOOLS`, and `describeNamespace()` returns `nil`.
+- There is no `models.*` directory, no standalone `image()` tool, and no namespace object for MCP (`read` on an image file returns its text note and forwards the attachment with the outer tool result); MCP server tools appear individually as `mcp__<server>__<tool>` in `tools.*` and `ALL_TOOLS`, and `describeNamespace()` returns `nil`.
 - Tool declaration signatures in results use a Lua/TS hybrid style; descriptions and parameter requirements match the tool schema.

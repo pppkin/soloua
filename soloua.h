@@ -97,6 +97,7 @@ typedef struct {
 typedef struct {
   char *text;             /* model-facing text; owned */
   json_object *structured; /* optional structured value; owned */
+  json_object *images;    /* optional array of {mime_type,data(base64)}; owned */
   int is_error;
   int dispatched;
 } TOOLRES;

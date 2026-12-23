@@ -15,7 +15,7 @@
 - 单个 C99 二进制，链接 `libcurl`、`json-c`、`readline`、`LuaJIT`；没有框架、运行时依赖管理或守护进程。
 - readline REPL，支持斜杠命令和 Tab 补全；也可把一个任务作为参数传入，跑完一次就退出（非交互）。
 - OpenAI-compatible chat-completions provider；会话保存在工作目录的 `.soloua_sess.json`。
-- 基础工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`。
+- 基础工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`。`read` 同时支持文本文件和图片附件（按内容识别 JPEG、非动图 PNG、GIF、WebP、BMP）。
 - 支持 Agent Skills（`SKILL.md` 自动发现、system prompt 注入名称/描述/路径、`/<skill>` 调用）和基于 stdio 或 Streamable HTTP 的 MCP servers（`mcp.json` 配置，工具以 `mcp__<server>__<tool>` 暴露给模型与 codemode）。
 - `define_tool`：模型可以在会话中定义/更新自己的 LuaJIT 工具；新工具立即出现在工具 schema 和 codemode 的 `tools.*` 中，持久化在会话里，让工具集不断扩展。
 - `codemode`：嵌入 LuaJIT 的沙盒，提供 `tools.*`、`text()`、`return`、`print`/`console.*`、`exit()`、`store()`/`load()`、`api()`、`ALL_TOOLS`、`searchTools()`、`describeTool()`、结果截断、超时、内存限制，以及成功才提交的 store。
@@ -185,7 +185,7 @@ Soloua 内置 minimal MCP client，支持 stdio 和 Streamable HTTP server。配
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
-| `read` | `path`, `offset?`, `limit?` | 读文本文件，1-indexed 行偏移；输出截断到 2000 行或 50KB，并给出继续读取的 offset 提示 |
+| `read` | `path`, `offset?`, `limit?` | 读文本文件（1-indexed 行偏移；输出截断到 2000 行或 50KB，并给出继续读取的 offset 提示）或图片（JPEG/PNG/GIF/WebP/BMP 作为 OpenAI-compatible image part 附件发送，base64 上限 4.5 MiB） |
 | `write` | `path`, `content` | 覆盖/创建文件，自动建父目录 |
 | `edit` | `path`, `edits:[{oldText,newText}]` | 在原始文件上做精确替换；每个 `oldText` 必须唯一且各替换不重叠；保留 BOM 和 CRLF；兼容顶层单个 `oldText/newText` 写法 |
 | `bash` | `command`, `timeout?` | `$SHELL -c`，合并 stdout/stderr，独立进程组，超时杀组；模型看到最后 2000 行/50KB，完整输出存临时文件；子进程环境会剔除名称含 `KEY`、`SECRET`、`TOKEN`、`PASSWORD` 的变量（不区分大小写） |
@@ -277,11 +277,11 @@ console.log("next page", page + 5, "missing?", not ok)
 - **沙盒**：每次执行全新 Lua state；可用 base（`assert/error/ipairs/next/pairs/pcall/rawequal/rawget/rawset/select/setmetatable/getmetatable/tonumber/tostring/type/unpack/xpcall`）、`string`、`table`、`math`、`bit`；**没有** `io`、`os`、`package`、`require`、`debug`、`ffi`、`jit`、`coroutine`、`dofile/loadfile/loadstring/getfenv/setfenv`。外部世界只能通过工具访问。`print` 是安全的，只进入 `<console_output>`，不会直接污染终端。
 - **限制**：256MB 内存（自定义分配器）；最多 16MiB / 100000 个输出项；store 单值 ≤ 256KiB JSON、总量 ≤ 1MiB；嵌套调用的脚本崩溃/超时不会带走主进程。
 - **fork worker + JIT 开启**：每次脚本在 fork 出的独立进程中运行，父进程通过管道处理 `tools.*` 和流式输出；`timeout_ms` 或 Ctrl-C 由父进程直接 `SIGKILL` worker（Lua 沙盒内隐藏 `jit` 全局，但 LuaJIT 编译引擎保持开启）。不设 `timeout_ms` 时不主动杀 worker；模型自己决定截止时间。
-- **同步工具**：`tools.*` 是同步函数调用；可以用 `pcall` 收集成功的调用。Soloua 只有文本 chat provider，没有图片工具、没有模型目录，也没有 MCP 的 namespace 对象；MCP 工具会以单个 `mcp__<server>__<tool>` 名称出现在 `tools.*`、`ALL_TOOLS` 和发现接口中，`describeNamespace()` 始终返回 `nil`。
+- **同步工具**：`tools.*` 是同步函数调用；可以用 `pcall` 收集成功的调用。Soloua 的图片只来自 `read` 生成的附件（codemode 内嵌套 read 的附件会随外层工具结果转发）；没有独立图片工具、没有模型目录，也没有 MCP 的 namespace 对象；MCP 工具会以单个 `mcp__<server>__<tool>` 名称出现在 `tools.*`、`ALL_TOOLS` 和发现接口中，`describeNamespace()` 始终返回 `nil`。
 
 ## 会话与子代理
 
-`.soloua_sess.json` 保存当前 session：`session_id` 会话标识（用于 `x-opencode-session` 请求头，`/new`、`/clear` 时轮换）、`name` 显示名称、模型参数、完整消息列表（含 assistant `tool_calls`、reasoning 字段、tool 结果）、`usage` token 累计、`compaction` 压缩状态、`codemode_store` 以及 `custom_tools` 自定义工具定义。每次消息/工具结果/store/define_tool/压缩/usage 更新后都会写盘，并镜像到 `.soloua_sessions/<session_id>.json` 供 `/resume`、`/fork` 使用。它包含完整对话，可能含敏感内容，**不要提交到版本控制**（仓库 `.gitignore` 已排除 `.soloua_sess.json` 和 `.soloua_sessions/`）。同一目录不要并发跑两个 `soloua`。
+`.soloua_sess.json` 保存当前 session：`session_id` 会话标识（用于 `x-opencode-session` 请求头，`/new`、`/clear` 时轮换）、`name` 显示名称、模型参数、完整消息列表（含 assistant `tool_calls`、reasoning 字段、tool 结果和图片附件）、`usage` token 累计、`compaction` 压缩状态、`codemode_store` 以及 `custom_tools` 自定义工具定义。每次消息/工具结果/store/define_tool/压缩/usage 更新后都会写盘，并镜像到 `.soloua_sessions/<session_id>.json` 供 `/resume`、`/fork` 使用。它包含完整对话，可能含敏感内容，**不要提交到版本控制**（仓库 `.gitignore` 已排除 `.soloua_sess.json` 和 `.soloua_sessions/`）。同一目录不要并发跑两个 `soloua`。
 
 内置 system prompt 告诉模型可以把自己拆成子代理：把 `.soloua_sess.json` 复制到 `$SOLOUA_TMPDIR` 下的新目录，在那里运行
 
