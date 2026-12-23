@@ -6,9 +6,12 @@
 #include <unistd.h>
 #include <errno.h>
 #include <ctype.h>
+#include <limits.h>
+#include <strings.h>
+#include <dirent.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
-#include <sys/select.h>
 #include <curl/curl.h>
 #include <readline/readline.h>
 #include <readline/history.h>
@@ -22,13 +25,34 @@ json_object *SSN = 0;
 char SH[256] = "/bin/sh";
 
 static char *EP = 0, *KEY = 0, *MOD = 0, *RSN = 0, *SF = 0, *SYS = 0, *SELF = 0;
+static char *UA = 0, *SESS_HDR = 0, *SDIR = 0;
+typedef struct { char *name, *desc, *body; } UCMD;
+static UCMD *UCMDS = 0;
+static int NUCMD = 0, CUCMD = 0;
 static int QUIT = 0;
 static double TEMP = 0.7;
+
+#define SOLOUA_VERSION "1.0"
+#define DEFAULT_USER_AGENT "soloua/" SOLOUA_VERSION
+#define DEFAULT_SESSION_HEADER "x-opencode-session"
+#define DEFAULT_ENDPOINT "https://example.com"
+#define DEFAULT_MODEL "model-id"
+#define DEFAULT_REASON "high"
+#define DEFAULT_TIMEOUT 120
+#define DEFAULT_TEMP 0.7
+#define DEFAULT_RESERVE_TOKENS 16384L
+#define DEFAULT_CUT_AT 1.0
+
+long CFG_CONTEXT_WINDOW = 0; /* 0 = auto (fetch from /models, fallback 128000) */
+long CFG_RESERVE_TOKENS = DEFAULT_RESERVE_TOKENS;
+double CFG_CUT_AT = DEFAULT_CUT_AT;
+static int CFG_SET_MODEL = 0, CFG_SET_TEMP = 0, CFG_SET_REASON = 0, CFG_NO_COLOR = 0;
 
 #define ER (CLR ? "\r\e[K" : "")
 #define DIM "\e[2m"
 #define GRY "\e[90m"
 #define YEL "\e[33m"
+#define RED "\e[31m"
 #define BLD "\e[1;37m"
 #define OF "\e[0m"
 
@@ -38,8 +62,221 @@ static int ci_hook(void) {
   return 0;
 }
 
+static long long jll(json_object *o, const char *k);
+static void record_usage(json_object *u);
 static void setstr(char **slot, const char *v) { free(*slot); *slot = xstrdup(v); }
 static void rtrim(char *s) { size_t n = strlen(s); while(n && isspace((unsigned char)s[n - 1])) s[--n] = 0; }
+static void oneline(char *dst, size_t n, const char *s, size_t max) {
+  if(max >= n) max = n - 1;
+  snprintf(dst, max + 1, "%s", s ? s : "");
+  for(char *p = dst; *p; p++) if(*p == '\n' || *p == '\r') *p = ' ';
+}
+static int header_text_ok(const char *s) {
+  size_t n = strlen(s);
+  if(n == 0 || n >= 1024) return 0;
+  for(; *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if((c < 0x20 && c != '\t') || c == 0x7f) return 0;
+  }
+  return 1;
+}
+static int header_name_ok(const char *s) {
+  size_t n = strlen(s);
+  if(n == 0 || n >= 128) return 0;
+  for(; *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if(!isalnum(c) && c != '-' && c != '_' && c != '.') return 0;
+  }
+  return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Configuration (line-oriented key = value; environment overrides file)     */
+
+static int parse_size_value(const char *s, long *out) {
+  if(!s || !*s) return -1;
+  char *end = 0;
+  errno = 0;
+  long long v = strtoll(s, &end, 10);
+  if(end == s || errno || v < 0) return -1;
+  while(*end == ' ' || *end == '\t') end++;
+  long long mul = 1;
+  if(*end == 'k' || *end == 'K') { mul = 1024; end++; }
+  else if(*end == 'm' || *end == 'M') { mul = 1024 * 1024; end++; }
+  while(*end == ' ' || *end == '\t') end++;
+  if(*end) return -1;
+  if(v > (LLONG_MAX / mul)) return -1;
+  *out = (long)(v * mul);
+  return 0;
+}
+
+static int parse_bool_value(const char *s, int *out) {
+  if(!strcasecmp(s, "true") || !strcasecmp(s, "yes") || !strcasecmp(s, "on") || !strcmp(s, "1")) {
+    *out = 1;
+    return 1;
+  }
+  if(!strcasecmp(s, "false") || !strcasecmp(s, "no") || !strcasecmp(s, "off") || !strcmp(s, "0")) {
+    *out = 0;
+    return 1;
+  }
+  return 0;
+}
+
+static void apply_setting(const char *where, const char *key, const char *val) {
+  if(!strcmp(key, "endpoint")) {
+    if(*val) setstr(&EP, val);
+  } else if(!strcmp(key, "api_key")) {
+    if(*val) setstr(&KEY, val);
+  } else if(!strcmp(key, "model")) {
+    if(*val) { setstr(&MOD, val); CFG_SET_MODEL = 1; }
+  } else if(!strcmp(key, "reasoning_effort")) {
+    if(*val) { setstr(&RSN, val); CFG_SET_REASON = 1; }
+  } else if(!strcmp(key, "temperature")) {
+    char *end = 0;
+    errno = 0;
+    double d = strtod(val, &end);
+    while(end && (*end == ' ' || *end == '\t')) end++;
+    if(end == val || errno || (end && *end)) {
+      fprintf(stderr, "soloua: %s: invalid temperature \"%s\"\n", where, val);
+      return;
+    }
+    TEMP = d;
+    CFG_SET_TEMP = 1;
+  } else if(!strcmp(key, "timeout")) {
+    char *end = 0;
+    errno = 0;
+    long v = strtol(val, &end, 10);
+    while(end && (*end == ' ' || *end == '\t')) end++;
+    if(end == val || errno || (end && *end) || v < INT_MIN || v > INT_MAX) {
+      fprintf(stderr, "soloua: %s: invalid timeout \"%s\"\n", where, val);
+      return;
+    }
+    TO = (int)v;
+  } else if(!strcmp(key, "system_prompt")) {
+    if(*val) setstr(&SYS, val);
+  } else if(!strcmp(key, "tmpdir")) {
+    if(*val) setstr(&TMP, val);
+  } else if(!strcmp(key, "user_agent")) {
+    if(*val) {
+      if(header_text_ok(val)) setstr(&UA, val);
+      else fprintf(stderr, "soloua: %s: invalid user_agent\n", where);
+    }
+  } else if(!strcmp(key, "session_header")) {
+    if(!*val) setstr(&SESS_HDR, "");
+    else if(header_name_ok(val)) setstr(&SESS_HDR, val);
+    else fprintf(stderr, "soloua: %s: invalid session_header\n", where);
+  } else if(!strcmp(key, "shell")) {
+    if(*val) {
+      if(strlen(val) >= sizeof SH) fprintf(stderr, "soloua: %s: shell path too long\n", where);
+      else if(access(val, X_OK)) fprintf(stderr, "soloua: %s: shell not executable \"%s\"\n", where, val);
+      else snprintf(SH, sizeof SH, "%s", val);
+    }
+  } else if(!strcmp(key, "no_color")) {
+    int b = 0;
+    if(parse_bool_value(val, &b)) CFG_NO_COLOR = b;
+    else fprintf(stderr, "soloua: %s: invalid no_color \"%s\"\n", where, val);
+  } else if(!strcmp(key, "context_window")) {
+    if(!strcasecmp(val, "auto")) { CFG_CONTEXT_WINDOW = 0; return; }
+    long v = 0;
+    if(parse_size_value(val, &v) != 0 || v <= 0) {
+      fprintf(stderr, "soloua: %s: invalid context_window \"%s\"\n", where, val);
+      return;
+    }
+    CFG_CONTEXT_WINDOW = v;
+  } else if(!strcmp(key, "reserve_tokens")) {
+    long v = 0;
+    if(parse_size_value(val, &v) != 0) {
+      fprintf(stderr, "soloua: %s: invalid reserve_tokens \"%s\"\n", where, val);
+      return;
+    }
+    CFG_RESERVE_TOKENS = v;
+  } else if(!strcmp(key, "cut_at")) {
+    char *end = 0;
+    errno = 0;
+    double d = strtod(val, &end);
+    while(end && (*end == ' ' || *end == '\t')) end++;
+    if(end == val || errno || (end && *end) || !(d > 0.0 && d <= 1.0)) {
+      fprintf(stderr, "soloua: %s: invalid cut_at \"%s\" (must be > 0 and <= 1)\n", where, val);
+      return;
+    }
+    CFG_CUT_AT = d;
+  } else {
+    fprintf(stderr, "soloua: %s: unknown config key \"%s\"\n", where, key);
+  }
+}
+
+static void load_config_file(void) {
+  const char *path = getenv("SOLOUA_CONFIG");
+  char *built = 0;
+  if(!path || !*path) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    if(xdg && *xdg) {
+      built = path_join(xdg, "soloua/config");
+    } else if(home && *home) {
+      char *base = path_join(home, ".config");
+      built = path_join(base, "soloua/config");
+      free(base);
+    }
+    path = built;
+  }
+  if(!path || !*path) { free(built); return; }
+  size_t len = 0; int err = 0;
+  char *data = read_file_all(path, &len, &err);
+  if(!data) { free(built); return; }
+  char *p = data;
+  char *end = data + len;
+  while(p < end) {
+    char *nl = memchr(p, '\n', (size_t)(end - p));
+    size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+    if(ll && p[ll - 1] == '\r') ll--;
+    char *line = xstrndup(p, ll);
+    char *hash = strchr(line, '#');
+    if(hash) *hash = 0;
+    char *s = line;
+    while(*s && isspace((unsigned char)*s)) s++;
+    char *e = s + strlen(s);
+    while(e > s && isspace((unsigned char)e[-1])) *--e = 0;
+    if(*s) {
+      char *eq = strchr(s, '=');
+      if(!eq) {
+        fprintf(stderr, "soloua: %s: expected key = value, got \"%s\"\n", path, s);
+      } else {
+        *eq = 0;
+        char *k = s;
+        char *ke = k + strlen(k);
+        while(ke > k && isspace((unsigned char)ke[-1])) *--ke = 0;
+        char *v = eq + 1;
+        while(*v && isspace((unsigned char)*v)) v++;
+        apply_setting(path, k, v);
+      }
+    }
+    free(line);
+    if(!nl) break;
+    p = nl + 1;
+  }
+  free(data);
+  free(built);
+}
+
+static void load_env_overrides(void) {
+  const char *v;
+  if((v = getenv("SOLOUA_ENDPOINT")) && *v) apply_setting("SOLOUA_ENDPOINT", "endpoint", v);
+  if((v = getenv("SOLOUA_API_KEY")) && *v) apply_setting("SOLOUA_API_KEY", "api_key", v);
+  if((v = getenv("SOLOUA_MODEL")) && *v) apply_setting("SOLOUA_MODEL", "model", v);
+  if((v = getenv("SOLOUA_REASON")) && *v) apply_setting("SOLOUA_REASON", "reasoning_effort", v);
+  if((v = getenv("SOLOUA_TEMP")) && *v) apply_setting("SOLOUA_TEMP", "temperature", v);
+  if((v = getenv("SOLOUA_TIMEOUT")) && *v) apply_setting("SOLOUA_TIMEOUT", "timeout", v);
+  if((v = getenv("SOLOUA_SYSPROMPT")) && *v) apply_setting("SOLOUA_SYSPROMPT", "system_prompt", v);
+  if((v = getenv("SOLOUA_TMPDIR")) && *v) apply_setting("SOLOUA_TMPDIR", "tmpdir", v);
+  if((v = getenv("SOLOUA_USER_AGENT")) && *v) apply_setting("SOLOUA_USER_AGENT", "user_agent", v);
+  if((v = getenv("SOLOUA_SESSION_HEADER"))) apply_setting("SOLOUA_SESSION_HEADER", "session_header", v);
+  if((v = getenv("SOLOUA_SHELL")) && *v) apply_setting("SOLOUA_SHELL", "shell", v);
+  if(getenv("NO_COLOR")) CFG_NO_COLOR = 1;
+  if((v = getenv("SOLOUA_CONTEXT_WINDOW")) && *v) apply_setting("SOLOUA_CONTEXT_WINDOW", "context_window", v);
+  if((v = getenv("SOLOUA_RESERVE_TOKENS")) && *v) apply_setting("SOLOUA_RESERVE_TOKENS", "reserve_tokens", v);
+  if((v = getenv("SOLOUA_CUT_AT")) && *v) apply_setting("SOLOUA_CUT_AT", "cut_at", v);
+}
 
 /* ------------------------------------------------------------------------- */
 /* HTTP provider shim (OpenAI-compatible /chat/completions and /models)      */
@@ -60,6 +297,19 @@ static void hc(const char *m, const char *p, const char *body, int w) {
   snprintf(url, sizeof url, "%s%s", EP, p);
   h = curl_slist_append(h, "Content-Type: application/json");
   h = curl_slist_append(h, "Accept: application/json");
+  {
+    char a[1088];
+    snprintf(a, sizeof a, "User-Agent: %s", (UA && *UA) ? UA : DEFAULT_USER_AGENT);
+    h = curl_slist_append(h, a);
+  }
+  if(SESS_HDR && *SESS_HDR && SSN) {
+    const char *sid = GS(SSN, "session_id");
+    if(sid && *sid) {
+      char a[1280];
+      snprintf(a, sizeof a, "%s: %s", SESS_HDR, sid);
+      h = curl_slist_append(h, a);
+    }
+  }
   if(KEY && *KEY) {
     char a[4096];
     snprintf(a, sizeof a, "Authorization: Bearer %s", KEY);
@@ -85,6 +335,7 @@ static void hc(const char *m, const char *p, const char *body, int w) {
   A(r, "status", N(e == CURLE_OK ? (int)sc : 599));
   A(r, "success", B(e == CURLE_OK && sc >= 200 && sc < 300));
   A(r, "content", S(e == CURLE_OK && b.p ? b.p : ""));
+  if(e != CURLE_OK) A(r, "error", S(curl_easy_strerror(e)));
   j = json_object_to_json_string_ext(r, JSON_C_TO_STRING_PLAIN);
   {
     size_t l = strlen(j), o = 0;
@@ -105,25 +356,12 @@ static void hc(const char *m, const char *p, const char *body, int w) {
 
 static int http_read(int fd, char **out, double dl, int *st) {
   BUF b; bg(&b);
-  char buf[65536];
-  *st = 0;
-  for(;;) {
-    if(IN) { *st = 1; break; }
-    if(dl > 0 && now_mono() >= dl) { *st = 2; break; }
-    fd_set fs; FD_ZERO(&fs); FD_SET(fd, &fs);
-    struct timeval tv = { 0, 100000 };
-    int r = select(fd + 1, &fs, 0, 0, &tv);
-    if(r > 0 && FD_ISSET(fd, &fs)) {
-      ssize_t n = read(fd, buf, sizeof buf);
-      if(n <= 0) break;
-      ba(&b, buf, (size_t)n);
-    } else if(r < 0 && errno != EINTR) break;
-  }
+  read_fd_until(fd, &b, dl, st);
   *out = b.p;
   return (int)b.n;
 }
 
-static json_object *hq(const char *m, const char *p, const char *body) {
+static json_object *hq_to(const char *m, const char *p, const char *body, int timeout_secs) {
   int f[2], st = 0;
   pid_t k;
   char *buf = 0;
@@ -139,28 +377,70 @@ static json_object *hq(const char *m, const char *p, const char *body) {
     _exit(1);
   }
   close(f[1]);
-  n = http_read(f[0], &buf, 0, &st);
+  double dl = timeout_secs > 0 ? now_mono() + timeout_secs : 0;
+  n = http_read(f[0], &buf, dl, &st);
   close(f[0]);
-  if(st == 1 || IN) kill(k, SIGKILL);
+  if(st == 1 || st == 2 || IN) kill(k, SIGKILL);
   waitpid(k, 0, 0);
   r = n > 0 && buf ? json_tokener_parse(buf) : 0;
   free(buf);
   if(!r || json_object_get_type(r) != json_type_object) {
     if(r) json_object_put(r);
     r = json_object_new_object();
+    A(r, "status", N(599));
+    A(r, "success", B(0));
+    A(r, "error", S(st == 2 ? "request timed out" : (st == 1 || IN) ? "request interrupted" : "no response"));
     A(r, "content", S(""));
   }
   return r;
+}
+
+static json_object *hq(const char *m, const char *p, const char *body) {
+  return hq_to(m, p, body, 0);
+}
+
+json_object *provider_get(const char *path) { return hq_to("GET", path, 0, 10); }
+const char *provider_model_id(void) { return MOD; }
+const char *provider_endpoint(void) { return EP; }
+
+static void provider_error_msg(const char *method, const char *path, const char *msg, const char *body) {
+  char snip[300];
+  oneline(snip, sizeof snip, body ? body : "", 260);
+  printf("%s--- provider error: %s %s%s -> %s%s%s%s\n", CLR ? RED : "", method,
+         EP ? EP : "", path ? path : "", msg ? msg : "request failed",
+         snip[0] ? ": " : "", snip, CLR ? OF : "");
+  fflush(stdout);
+}
+
+/* Print one uniform diagnostic for a failed provider request. Returns 1 on success. */
+int provider_check(json_object *r, const char *method, const char *path) {
+  const char *err, *body;
+  char head[64];
+  int st;
+  if(r && GB(r, "success", 0)) return 1;
+  st = r ? GN(r, "status", 0) : 0;
+  err = r ? GS(r, "error") : 0;
+  body = r ? GS(r, "content") : 0;
+  if(err && *err) provider_error_msg(method, path, err, body);
+  else if(st >= 200 && st < 300) provider_error_msg(method, path, "invalid response", body);
+  else if(st) {
+    snprintf(head, sizeof head, "HTTP %d", st);
+    provider_error_msg(method, path, head, body);
+  } else provider_error_msg(method, path, "no response", body);
+  return 0;
 }
 
 static char *request_body(void) {
   json_object *req = json_object_new_object();
   if(SSN) {
     json_object_object_foreach(SSN, k, v) {
-      if(!strcmp(k, "codemode_store") || !strcmp(k, "custom_tools")) continue;
+      if(!strcmp(k, "codemode_store") || !strcmp(k, "custom_tools") || !strcmp(k, "compaction") ||
+         !strcmp(k, "session_id") || !strcmp(k, "name") || !strcmp(k, "usage")) continue;
       json_object_object_add(req, k, json_object_get(v));
     }
   }
+  json_object *pm = tuck_request_messages();
+  if(pm) A(req, "messages", pm);
   const char *s = json_object_to_json_string_ext(req, JSON_C_TO_STRING_PLAIN);
   char *body = xstrdup(s ? s : "{}");
   json_object_put(req);
@@ -172,25 +452,35 @@ static char *request_body(void) {
 
 void session_save(void) {
   FILE *f;
-  const char *j;
-  if(!SSN || !SF || !(f = fopen(SF, "w"))) return;
+  const char *j, *sid;
+  if(!SSN || !SF) return;
   j = json_object_to_json_string_ext(SSN, JSON_C_TO_STRING_PRETTY);
-  if(j) fputs(j, f);
-  fclose(f);
+  if(!j) return;
+  if((f = fopen(SF, "w"))) { fputs(j, f); fclose(f); }
+  sid = GS(SSN, "session_id");
+  if(SDIR && *SDIR && sid && *sid) {
+    char *mp = malloc(strlen(SDIR) + strlen(sid) + 8);
+    if(mp) {
+      sprintf(mp, "%s/%s.json", SDIR, sid);
+      mkdir_p(SDIR);
+      write_file_all(mp, j, strlen(j), 1);
+      free(mp);
+    }
+  }
 }
 
-static void session_load(void) {
-  FILE *f = fopen(SF, "r");
+static int session_load_file(const char *path) {
+  FILE *f = path ? fopen(path, "r") : 0;
   long n;
   char *b;
   json_object *o, *m;
-  if(!f) return;
+  if(!f) return 0;
   fseek(f, 0, SEEK_END);
   n = ftell(f);
   fseek(f, 0, SEEK_SET);
-  if(n < 1) { fclose(f); return; }
+  if(n < 1) { fclose(f); return 0; }
   b = malloc((size_t)n + 1);
-  if(!b) { fclose(f); return; }
+  if(!b) { fclose(f); return 0; }
   size_t got = fread(b, 1, (size_t)n, f);
   b[got] = 0;
   fclose(f);
@@ -199,10 +489,136 @@ static void session_load(void) {
   m = o ? G(o, "messages") : 0;
   if(!m || json_object_get_type(m) != json_type_array) {
     if(o) json_object_put(o);
-    return;
+    return 0;
   }
   if(SSN) json_object_put(SSN);
   SSN = o;
+  return 1;
+}
+
+static void session_load(void) { session_load_file(SF); }
+
+static char *config_dir(void) {
+  const char *cfg = getenv("SOLOUA_CONFIG");
+  if(cfg && *cfg) return path_dirname(cfg);
+  const char *xdg = getenv("XDG_CONFIG_HOME");
+  const char *home = getenv("HOME");
+  if(xdg && *xdg) return path_join(xdg, "soloua");
+  if(home && *home) {
+    char *base = path_join(home, ".config");
+    char *d = path_join(base, "soloua");
+    free(base);
+    return d;
+  }
+  return 0;
+}
+
+static char *find_git_root(const char *cwd) {
+  char *dir = xstrdup(cwd && *cwd ? cwd : ".");
+  for(;;) {
+    char *g = path_join(dir, ".git");
+    int found = path_exists(g);
+    free(g);
+    if(found) return dir;
+    if(!strcmp(dir, "/") || !strcmp(dir, ".")) break;
+    char *parent = path_dirname(dir);
+    if(!parent || !strcmp(parent, dir)) { free(parent); break; }
+    free(dir);
+    dir = parent;
+  }
+  free(dir);
+  return 0;
+}
+
+static void append_agents_file(BUF *b, const char *dir, size_t *budget) {
+  if(!b || !dir || !budget || !*budget) return;
+  char *path = path_join(dir, "AGENTS.md");
+  if(!path_exists(path)) {
+    free(path);
+    path = path_join(dir, "CLAUDE.md");
+  }
+  if(path_exists(path)) {
+    size_t len = 0;
+    int err = 0;
+    char *data = read_file_all(path, &len, &err);
+    if(data) {
+      size_t take = len;
+      if(take > 32768) take = 32768;
+      if(take > *budget) take = *budget;
+      bf(b, "\n### %s\n", path);
+      ba(b, data, take);
+      if(take && data[take - 1] != '\n') ba(b, "\n", 1);
+      if(take < len) ba(b, "[truncated]\n", 12);
+      *budget -= take;
+      free(data);
+    }
+  }
+  free(path);
+}
+
+static void append_context_block(BUF *b) {
+  char cwd[4096] = "", os[256] = "unknown", date[64] = "";
+  const char *shell = SH[0] ? SH : "bash";
+  if(!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, ".");
+  struct utsname un;
+  if(!uname(&un)) snprintf(os, sizeof os, "%s %s (%s)", un.sysname, un.release, un.machine);
+  time_t t = time(0);
+  struct tm tmv;
+  if(localtime_r(&t, &tmv)) strftime(date, sizeof date, "%Y-%m-%d", &tmv);
+  char *root = find_git_root(cwd);
+  bf(b, "\n## Environment\n- cwd: %s\n- OS: %s\n- shell: %s\n- date: %s\n- git root: %s\n",
+     cwd, os, shell, date, root ? root : "none");
+
+  size_t budget = 65536;
+  char *cdir = config_dir();
+  if(cdir) {
+    char *gp = path_join(cdir, "AGENTS.md");
+    if(path_exists(gp)) {
+      size_t len = 0; int err = 0;
+      char *data = read_file_all(gp, &len, &err);
+      if(data) {
+        size_t take = len > 32768 ? 32768 : len;
+        if(take > budget) take = budget;
+        bf(b, "\n## Global instructions (%s)\n", gp);
+        ba(b, data, take);
+        if(take && data[take - 1] != '\n') ba(b, "\n", 1);
+        if(take < len) ba(b, "[truncated]\n", 12);
+        budget -= take;
+        free(data);
+      }
+    }
+    free(gp);
+    free(cdir);
+  }
+  BUF ab; bg(&ab);
+  if(root && !strncmp(cwd, root, strlen(root))) {
+    const char *rel = cwd + strlen(root);
+    while(*rel == '/') rel++;
+    char *cur = xstrdup(root);
+    append_agents_file(&ab, cur, &budget);
+    const char *p = rel;
+    while(*p) {
+      const char *slash = strchr(p, '/');
+      size_t n = slash ? (size_t)(slash - p) : strlen(p);
+      char *comp = xstrndup(p, n);
+      char *next = path_join(cur, comp);
+      free(comp);
+      free(cur);
+      cur = next;
+      append_agents_file(&ab, cur, &budget);
+      if(!slash) break;
+      p = slash + 1;
+    }
+    free(cur);
+  } else {
+    append_agents_file(&ab, cwd, &budget);
+  }
+  if(ab.n) {
+    bs(b, "\n## Project instructions\n");
+    ba(b, ab.p, ab.n);
+  }
+  bfree(&ab);
+  free(root);
 }
 
 static char *build_system_prompt(void) {
@@ -214,6 +630,7 @@ static char *build_system_prompt(void) {
     "Work fast. Never fabricate results: report only what your tools actually returned. Inspect, build and verify concretely. "
     "On failure read the error and retry with a fix; never repeat the same failing action. Avoid context overflow: check file length before reading, and filter large outputs inside codemode. "
     "Stop when the goal is met; report results, not process.\n"
+    "If the conversation was compacted, use the recall tool with a query or #index to read original messages and tool outputs.\n"
     "Prefer read/write/edit/grep/find/ls over shell equivalents for file work; use bash for commands, builds and tests.\n"
     "Use define_tool to grow your toolkit: turn a repeatable workflow into a custom LuaJIT tool. It persists in the session and becomes a normal tool in your tool list and in codemode's `tools.*`. Custom tools receive their arguments in global `args` and can call `tools.*`, `text()`, `return`, `print`/`console.*`, `api()`; they cannot call codemode or use store/load.\n"
     "Use codemode (LuaJIT) to batch tool calls, chain them, or filter large output instead of many separate tool calls. "
@@ -232,6 +649,7 @@ static char *build_system_prompt(void) {
     "Globals: `text(value)`, `print(...)`, `console.log/info/warn/error/debug(...)`, `exit()`, `store(key, value)`/`load(key)` across calls, `api(...)`, `ALL_TOOLS`, `searchTools(query, opts)`, `describeTool(name)`, `describeNamespace(name)`.\n"
     "Optional first line: `-- @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`. The timeout is a hard deadline enforced by killing the forked LuaJIT worker; omit it for no deadline (Ctrl-C still interrupts). The sandbox has no io, os, package, require, debug, ffi or jit.",
     TMP ? TMP : "/tmp/soloua", TMP ? TMP : "/tmp/soloua", EP ? EP : "", SELF ? SELF : "soloua");
+  append_context_block(&b);
   return b.p ? b.p : xstrdup("You are Soloua.");
 }
 
@@ -242,6 +660,38 @@ static json_object *make_system_message(void) {
   A(sy, "content", S(sp));
   free(sp);
   return sy;
+}
+
+static void gen_session_id(char *out, size_t n) {
+  unsigned char b[16];
+  size_t got = 0;
+  FILE *f = fopen("/dev/urandom", "rb");
+  if(f) {
+    got = fread(b, 1, sizeof b, f);
+    fclose(f);
+  }
+  if(got != sizeof b) {
+    unsigned long long seed = (unsigned long long)time(0) ^ ((unsigned long long)getpid() << 16);
+    for(size_t i = 0; i < sizeof b; i++) {
+      seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+      b[i] = (unsigned char)(seed >> 33);
+    }
+  }
+  b[6] = (unsigned char)((b[6] & 0x0f) | 0x40);
+  b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
+  snprintf(out, n,
+           "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+           b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+           b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+static void ensure_session_id(int force) {
+  if(!SSN) return;
+  const char *cur = GS(SSN, "session_id");
+  if(!force && cur && *cur) return;
+  char id[37];
+  gen_session_id(id, sizeof id);
+  A(SSN, "session_id", S(id));
 }
 
 static void create_session(void) {
@@ -256,6 +706,7 @@ static void create_session(void) {
   A(SSN, "tools", tool_build_schema());
   A(SSN, "codemode_store", json_object_new_object());
   A(SSN, "custom_tools", json_object_new_array());
+  ensure_session_id(1);
   ms = json_object_new_array();
   json_object_array_add(ms, make_system_message());
   A(SSN, "messages", ms);
@@ -347,8 +798,7 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
         const char *cmd = GS(args, "command");
         if(cmd) {
           char prev[300];
-          snprintf(prev, sizeof prev, "%s", cmd);
-          for(char *p = prev; *p; p++) if(*p == '\n' || *p == '\r') *p = ' ';
+          oneline(prev, sizeof prev, cmd, sizeof prev - 1);
           printf("%s--- tool %s: $ %s%s\n", CLR ? YEL : "", id ? id : "", prev, CLR ? OF : "");
         } else printf("%s--- tool %s: bash%s\n", CLR ? YEL : "", id ? id : "", CLR ? OF : "");
       } else if(!strcmp(name, "codemode")) {
@@ -358,7 +808,7 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
         json_object *clone = json_object_get(args);
         const char *js = clone ? json_object_to_json_string_ext(clone, JSON_C_TO_STRING_PLAIN) : "";
         char prev[300];
-        snprintf(prev, sizeof prev, "%.260s", js ? js : "");
+        oneline(prev, sizeof prev, js, 260);
         printf("%s--- tool %s: %s %s%s\n", CLR ? YEL : "", id ? id : "", name, prev, CLR ? OF : "");
         if(clone) json_object_put(clone);
       }
@@ -368,8 +818,7 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
       out_text = xstrdup(res.text ? res.text : "");
       if(res.is_error) {
         char prev[300];
-        snprintf(prev, sizeof prev, "%.260s", out_text);
-        for(char *p = prev; *p; p++) if(*p == '\n' || *p == '\r') *p = ' ';
+        oneline(prev, sizeof prev, out_text, 260);
         printf("%s--- tool %s error: %s%s\n", CLR ? GRY : "", id ? id : "", prev, CLR ? OF : "");
         fflush(stdout);
       }
@@ -408,6 +857,7 @@ static int ask(const char *in) {
     IN = 0;
     printf("%s%s...requesting...%s", CLR ? BLD : "", CLR ? GRY : "", CLR ? OF : "");
     fflush(stdout);
+    tuck_maybe_compact();
     char *body = request_body();
     d = hq("POST", "/chat/completions", body);
     free(body);
@@ -425,13 +875,19 @@ static int ask(const char *in) {
       if(d) json_object_put(d);
       return 130;
     }
-    if(!p || json_object_get_type(p) != json_type_object || !m || json_object_get_type(m) != json_type_object) {
-      puts("request failed");
-      if(raw && *raw) printf("%s\n", raw);
+    if(!provider_check(d, "POST", "/chat/completions")) {
       if(p) json_object_put(p);
       if(d) json_object_put(d);
       return 1;
     }
+    if(!p || json_object_get_type(p) != json_type_object || !m || json_object_get_type(m) != json_type_object) {
+      provider_error_msg("POST", "/chat/completions", "invalid response", raw);
+      if(p) json_object_put(p);
+      if(d) json_object_put(d);
+      return 1;
+    }
+    u = G(p, "usage");
+    if(u && json_object_get_type(u) == json_type_object) record_usage(u);
     rs = GS(m, "reasoning");
     if(!rs) rs = GS(m, "reasoning_content");
     if(rs && *rs)
@@ -464,11 +920,10 @@ static int ask(const char *in) {
       }
       continue;
     }
-    u = G(p, "usage");
     mn = GS(p, "model");
     if(u && json_object_get_type(u) == json_type_object)
-      printf("%s--- [%s] tokens: %d (prompt %d, completion %d)%s\n", CLR ? GRY : "", mn ? mn : "?",
-             GN(u, "total_tokens", 0), GN(u, "prompt_tokens", 0), GN(u, "completion_tokens", 0), CLR ? OF : "");
+      printf("%s--- [%s] tokens: %lld (prompt %lld, completion %lld)%s\n", CLR ? GRY : "", mn ? mn : "?",
+             jll(u, "total_tokens"), jll(u, "prompt_tokens"), jll(u, "completion_tokens"), CLR ? OF : "");
     else printf("%s--- [%s]%s\n", CLR ? GRY : "", mn ? mn : "?", CLR ? OF : "");
     fflush(stdout);
     if(p) json_object_put(p);
@@ -480,17 +935,577 @@ static int ask(const char *in) {
 /* ------------------------------------------------------------------------- */
 /* REPL commands                                                             */
 
-static const char *HELP =
-  "Commands:\n  /help                this text\n  /quit                exit\n"
+static const char *USAGE =
+  "Soloua " SOLOUA_VERSION ": a minimal coding agent with a LuaJIT codemode.\n"
+  "Usage: soloua [options] [prompt]\n"
+  "  --help, -h      show this help and exit\n"
+  "  --version, -V   show version and exit\n"
+  "\n"
+  "With a prompt argument Soloua asks once and exits (non-interactive);\n"
+  "with no arguments it starts the interactive REPL.\n\n"
+  "REPL commands:\n"
+  "  /help                this text\n  /quit                exit\n"
   "  /clear               reset the conversation and store, keep system prompt and custom tools\n"
+  "  /new [name]          start a fresh session (optional display name)\n"
+  "  /resume [id|name]    list sessions or resume one\n"
+  "  /fork [name]         continue in a copy of the current session\n"
+  "  /export [path]       export session as HTML (default), Markdown, or JSON\n"
+  "  /usage               show accumulated token usage for this session\n"
+  "  /compact             compact older conversation history now (deterministic, no model call)\n"
+  "  /context             show context window, budget, estimate and compaction state\n"
   "  /models              list models available at the endpoint\n"
+  "  /model [id]          show or switch the model for the rest of this session\n"
+  "  /reasoning [level]   show or set reasoning_effort (e.g. minimal, low, medium, high)\n"
+  "  /temperature [value] show or set the sampling temperature\n"
+  "  /name [name]         show or set the session display name\n"
   "  /api_key [key|null]  show or set the key (null clears it)\n"
   "  /endpoint [url]      show or set the API endpoint\n"
   "  !cmd                 run a shell command directly, no agent\n"
-  "  /name [value]        set any model parameter, e.g. /model x, /temperature 0.5,\n"
-  "                       /reasoning_effort low; with no value it prints the current one\n"
+  "Anything not starting with / or ! is sent to the agent as a task.\n"
+  "\n"
+  "Environment: SOLOUA_API_KEY, SOLOUA_ENDPOINT, SOLOUA_MODEL, SOLOUA_REASON,\n"
+  "  SOLOUA_TEMP, SOLOUA_TIMEOUT, SOLOUA_SYSPROMPT, SOLOUA_TMPDIR, NO_COLOR,\n"
+  "  SOLOUA_CONFIG, SOLOUA_CONTEXT_WINDOW, SOLOUA_RESERVE_TOKENS, SOLOUA_CUT_AT\n"
+  "See README.md for details.\n";
+
+static const char *HELP =
+  "Commands:\n  /help                this text\n  /quit                exit\n"
+  "  /clear               reset the conversation and store, keep system prompt and custom tools\n"
+  "  /new [name]          start a fresh session (optional display name)\n"
+  "  /resume [id|name]    list sessions or resume one\n"
+  "  /fork [name]         continue in a copy of the current session\n"
+  "  /export [path]       export session as HTML (default), Markdown, or JSON\n"
+  "  /usage               show accumulated token usage for this session\n"
+  "  /compact             compact older conversation history now (deterministic, no model call)\n"
+  "  /context             show context window, budget, estimate and compaction state\n"
+  "  /models              list models available at the endpoint\n"
+  "  /model [id]          show or switch the model for the rest of this session\n"
+  "  /reasoning [level]   show or set reasoning_effort (e.g. minimal, low, medium, high)\n"
+  "  /temperature [value] show or set the sampling temperature\n"
+  "  /name [name]         show or set the session display name\n"
+  "  /api_key [key|null]  show or set the key (null clears it)\n"
+  "  /endpoint [url]      show or set the API endpoint\n"
+  "  !cmd                 run a shell command directly, no agent\n"
   "Anything not starting with / or ! is sent to the agent as a task.\n"
   "A prompt as an argument skips the REPL: ask once, then exit, for scripts and pipes.";
+
+static const char *const COMPLETION_COMMANDS[] = {
+  "/help", "/quit", "/clear", "/new", "/resume", "/fork", "/export", "/compact",
+  "/context", "/usage", "/models", "/model", "/reasoning", "/temperature", "/name",
+  "/api_key", "/endpoint", 0
+};
+
+static char *command_generator(const char *text, int state) {
+  static int idx;
+  size_t n = strlen(text);
+  int nb = 0;
+  while(COMPLETION_COMMANDS[nb]) nb++;
+  if(!state) idx = 0;
+  for(; idx < nb + NUCMD; idx++) {
+    char tmp[96];
+    const char *c;
+    if(idx < nb) c = COMPLETION_COMMANDS[idx];
+    else { snprintf(tmp, sizeof tmp, "/%s", UCMDS[idx - nb].name); c = tmp; }
+    if(!strncmp(c, text, n)) { idx++; return xstrdup(c); }
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* User-defined slash commands (~/.config/soloua/commands/NAME.md, .soloua/commands) */
+
+static int command_name_reserved(const char *name) {
+  for(int i = 0; COMPLETION_COMMANDS[i]; i++)
+    if(!strcmp(COMPLETION_COMMANDS[i] + 1, name)) return 1;
+  return !strcmp(name, "reasoning_effort");
+}
+
+static int ucmd_cmp(const void *a, const void *b) {
+  return strcmp(((const UCMD *)a)->name, ((const UCMD *)b)->name);
+}
+
+static void load_command_file(const char *path, const char *name) {
+  size_t len = 0;
+  int err = 0;
+  char *data = read_file_all(path, &len, &err);
+  if(!data) return;
+  if(!len) { free(data); return; }
+  char *body = data;
+  size_t blen = len;
+  char *desc = 0;
+  if(len >= 3 && !strncmp(data, "---", 3) && (len == 3 || data[3] == '\n' || data[3] == '\r')) {
+    char *nl = memchr(data, '\n', len);
+    if(nl) {
+      char *p = nl + 1;
+      char *end = data + len;
+      while(p < end) {
+        char *ln = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = ln ? (size_t)(ln - p) : (size_t)(end - p);
+        size_t l2 = ll;
+        if(l2 && p[l2 - 1] == '\r') l2--;
+        if(l2 == 3 && !strncmp(p, "---", 3)) {
+          body = ln ? ln + 1 : end;
+          blen = (size_t)(end - body);
+          break;
+        }
+        if(ll >= 12 && !strncmp(p, "description:", 12)) {
+          size_t st = 12;
+          while(st < l2 && isspace((unsigned char)p[st])) st++;
+          size_t en = l2;
+          while(en > st && isspace((unsigned char)p[en - 1])) en--;
+          free(desc);
+          desc = xstrndup(p + st, en - st);
+        }
+        if(!ln) break;
+        p = ln + 1;
+      }
+    }
+  }
+  if(!desc) {
+    const char *p = body, *end = body + blen;
+    while(p < end) {
+      const char *ln = memchr(p, '\n', (size_t)(end - p));
+      size_t ll = ln ? (size_t)(ln - p) : (size_t)(end - p);
+      while(ll && (p[ll - 1] == '\r' || p[ll - 1] == ' ' || p[ll - 1] == '\t')) ll--;
+      size_t st = 0;
+      while(st < ll && isspace((unsigned char)p[st])) st++;
+      if(ll > st) {
+        size_t take = ll - st;
+        if(take > 200) take = 200;
+        desc = xstrndup(p + st, take);
+        break;
+      }
+      if(!ln) break;
+      p = ln + 1;
+    }
+  }
+  if(!desc) desc = xstrdup("");
+  if(blen > 65536) blen = 65536;
+  char *bodydup = xstrndup(body, blen);
+  for(int i = 0; i < NUCMD; i++) {
+    if(!strcmp(UCMDS[i].name, name)) {
+      free(UCMDS[i].desc);
+      free(UCMDS[i].body);
+      UCMDS[i].desc = desc;
+      UCMDS[i].body = bodydup;
+      free(data);
+      return;
+    }
+  }
+  if(NUCMD == CUCMD) {
+    CUCMD = CUCMD ? CUCMD * 2 : 8;
+    UCMDS = realloc(UCMDS, (size_t)CUCMD * sizeof *UCMDS);
+  }
+  UCMDS[NUCMD].name = xstrdup(name);
+  UCMDS[NUCMD].desc = desc;
+  UCMDS[NUCMD].body = bodydup;
+  NUCMD++;
+  free(data);
+}
+
+static void load_commands_from_dir(const char *dir) {
+  if(!dir || !*dir) return;
+  DIR *d = opendir(dir);
+  if(!d) return;
+  struct dirent *e;
+  while((e = readdir(d))) {
+    size_t n = strlen(e->d_name);
+    if(n < 4 || strcmp(e->d_name + n - 3, ".md")) continue;
+    char *name = xstrndup(e->d_name, n - 3);
+    if(!*name || strlen(name) > 63) { free(name); continue; }
+    int ok = 1;
+    for(char *q = name; *q; q++)
+      if(!isalnum((unsigned char)*q) && *q != '_' && *q != '-') { ok = 0; break; }
+    if(!ok || command_name_reserved(name)) { free(name); continue; }
+    char *path = path_join(dir, e->d_name);
+    struct stat st;
+    if(!stat(path, &st) && S_ISREG(st.st_mode)) load_command_file(path, name);
+    free(path);
+    free(name);
+  }
+  closedir(d);
+}
+
+static void load_user_commands(void) {
+  char *cdir = config_dir();
+  if(cdir) {
+    char *d = path_join(cdir, "commands");
+    load_commands_from_dir(d);
+    free(d);
+    free(cdir);
+  }
+  char cwd[4096];
+  if(getcwd(cwd, sizeof cwd)) {
+    char *root = find_git_root(cwd);
+    if(root) {
+      if(strcmp(root, cwd)) {
+        char *d = path_join(root, ".soloua/commands");
+        load_commands_from_dir(d);
+        free(d);
+      }
+      free(root);
+    }
+    char *d = path_join(cwd, ".soloua/commands");
+    load_commands_from_dir(d);
+    free(d);
+  }
+  if(NUCMD > 1) qsort(UCMDS, (size_t)NUCMD, sizeof *UCMDS, ucmd_cmp);
+}
+
+static UCMD *find_user_command_n(const char *name, size_t n) {
+  for(int i = 0; i < NUCMD; i++)
+    if(strlen(UCMDS[i].name) == n && !strncmp(UCMDS[i].name, name, n)) return &UCMDS[i];
+  return 0;
+}
+
+static void free_user_commands(void) {
+  for(int i = 0; i < NUCMD; i++) {
+    free(UCMDS[i].name);
+    free(UCMDS[i].desc);
+    free(UCMDS[i].body);
+  }
+  free(UCMDS);
+  UCMDS = 0;
+  NUCMD = CUCMD = 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Session commands and usage                                                */
+
+static long long jll(json_object *o, const char *k) {
+  json_object *v = G(o, k);
+  if(!v) return 0;
+  if(json_object_get_type(v) == json_type_int) return (long long)json_object_get_int64(v);
+  if(json_object_get_type(v) == json_type_double) return (long long)json_object_get_double(v);
+  return 0;
+}
+
+static void record_usage(json_object *u) {
+  if(!SSN || !u || json_object_get_type(u) != json_type_object) return;
+  json_object *us = G(SSN, "usage");
+  if(!us || json_object_get_type(us) != json_type_object) {
+    us = json_object_new_object();
+    A(SSN, "usage", us);
+  }
+  long long pt = jll(u, "prompt_tokens"), ct = jll(u, "completion_tokens"), tt = jll(u, "total_tokens");
+  if(!tt) tt = pt + ct;
+  long long cached = 0;
+  json_object *det = G(u, "prompt_tokens_details");
+  if(det && json_object_get_type(det) == json_type_object) cached = jll(det, "cached_tokens");
+  if(!cached) cached = jll(u, "cached_tokens");
+  A(us, "requests", json_object_new_int64(jll(us, "requests") + 1));
+  A(us, "prompt_tokens", json_object_new_int64(jll(us, "prompt_tokens") + pt));
+  A(us, "completion_tokens", json_object_new_int64(jll(us, "completion_tokens") + ct));
+  A(us, "total_tokens", json_object_new_int64(jll(us, "total_tokens") + tt));
+  A(us, "cached_tokens", json_object_new_int64(jll(us, "cached_tokens") + cached));
+  session_save();
+}
+
+static void usage_info(void) {
+  json_object *us = G(SSN, "usage");
+  if(!us || json_object_get_type(us) != json_type_object) {
+    puts("usage: no requests yet");
+    return;
+  }
+  printf("requests = %lld\n", jll(us, "requests"));
+  printf("prompt_tokens = %lld\n", jll(us, "prompt_tokens"));
+  printf("completion_tokens = %lld\n", jll(us, "completion_tokens"));
+  printf("total_tokens = %lld\n", jll(us, "total_tokens"));
+  printf("cached_tokens = %lld\n", jll(us, "cached_tokens"));
+}
+
+static void sync_session_defaults(void) {
+  if(!SSN) return;
+  A(SSN, "tools", tool_build_schema());
+  if(!G(SSN, "codemode_store") || json_object_get_type(G(SSN, "codemode_store")) != json_type_object)
+    A(SSN, "codemode_store", json_object_new_object());
+  if(!G(SSN, "custom_tools") || json_object_get_type(G(SSN, "custom_tools")) != json_type_array)
+    A(SSN, "custom_tools", json_object_new_array());
+  A(SSN, "stream", B(0));
+  A(SSN, "tool_choice", S("auto"));
+  refresh_system_message();
+  tuck_init();
+  session_save();
+}
+
+static void reset_current_session(const char *name) {
+  json_object *ms = G(SSN, "messages");
+  json_object *nm = json_object_new_array();
+  if(ms && json_object_get_type(ms) == json_type_array && json_object_array_length(ms))
+    json_object_array_add(nm, json_object_get(json_object_array_get_idx(ms, 0)));
+  else
+    json_object_array_add(nm, make_system_message());
+  A(SSN, "messages", nm);
+  A(SSN, "codemode_store", json_object_new_object());
+  json_object_object_del(SSN, "compaction");
+  json_object_object_del(SSN, "usage");
+  if(name && *name) A(SSN, "name", S(name));
+  else json_object_object_del(SSN, "name");
+  ensure_session_id(1);
+  A(SSN, "tools", tool_build_schema());
+  refresh_system_message();
+  session_save();
+}
+
+static int str_cmp_ptr(const void *a, const void *b) {
+  return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void list_sessions(void) {
+  if(!SDIR) { puts("(no sessions)"); return; }
+  DIR *d = opendir(SDIR);
+  if(!d) { puts("(no sessions)"); return; }
+  char **names = 0;
+  int n = 0, c = 0;
+  struct dirent *e;
+  while((e = readdir(d))) {
+    size_t l = strlen(e->d_name);
+    if(l < 6 || strcmp(e->d_name + l - 5, ".json")) continue;
+    if(n == c) { c = c ? c * 2 : 16; names = realloc(names, (size_t)c * sizeof *names); }
+    names[n++] = xstrdup(e->d_name);
+  }
+  closedir(d);
+  if(n > 1) qsort(names, (size_t)n, sizeof *names, str_cmp_ptr);
+  int shown = 0;
+  for(int i = 0; i < n; i++) {
+    char *path = path_join(SDIR, names[i]);
+    size_t len = 0; int err = 0;
+    char *data = read_file_all(path, &len, &err);
+    if(data) {
+      json_object *o = json_tokener_parse(data);
+      json_object *ms = o ? G(o, "messages") : 0;
+      if(o && ms && json_object_get_type(ms) == json_type_array) {
+        const char *sid = GS(o, "session_id");
+        const char *nm = GS(o, "name");
+        if(!sid || !*sid) {
+          size_t bl = strlen(names[i]);
+          char *tmp = xstrndup(names[i], bl - 5);
+          printf("%s\t%s\t%d messages\n", tmp, (nm && *nm) ? nm : "-", (int)json_object_array_length(ms));
+          free(tmp);
+        } else {
+          printf("%s\t%s\t%d messages\n", sid, (nm && *nm) ? nm : "-", (int)json_object_array_length(ms));
+        }
+        shown++;
+      }
+      if(o) json_object_put(o);
+      free(data);
+    }
+    free(path);
+    free(names[i]);
+  }
+  free(names);
+  if(!shown) puts("(no sessions)");
+}
+
+static char *find_session_file(const char *arg) {
+  if(!SDIR || !arg || !*arg) return 0;
+  DIR *d = opendir(SDIR);
+  if(!d) return 0;
+  struct dirent *e;
+  char *found = 0;
+  size_t al = strlen(arg);
+  while(!found && (e = readdir(d))) {
+    size_t l = strlen(e->d_name);
+    if(l < 6 || strcmp(e->d_name + l - 5, ".json")) continue;
+    char *base = xstrndup(e->d_name, l - 5);
+    char *path = path_join(SDIR, e->d_name);
+    int match = !strcmp(base, arg);
+    if(!match) {
+      size_t len = 0; int err = 0;
+      char *data = read_file_all(path, &len, &err);
+      if(data) {
+        json_object *o = json_tokener_parse(data);
+        if(o) {
+          const char *sid = GS(o, "session_id");
+          const char *nm = GS(o, "name");
+          if(nm && !strcmp(nm, arg)) match = 1;
+          if(!match && sid && !strcmp(sid, arg)) match = 1;
+          if(!match && sid && al >= 4 && !strncmp(sid, arg, al)) match = 1;
+          json_object_put(o);
+        }
+        free(data);
+      }
+    }
+    if(match) found = path;
+    else free(path);
+    free(base);
+  }
+  closedir(d);
+  return found;
+}
+
+static int resume_session(const char *arg) {
+  char *path = find_session_file(arg);
+  if(!path) return 0;
+  session_save();
+  int ok = session_load_file(path);
+  free(path);
+  if(!ok) return 0;
+  ensure_session_id(0);
+  sync_globals_from_session();
+  sync_session_defaults();
+  return 1;
+}
+
+static void print_tail_block(const char *label, const char *text, int max_lines, size_t max_chars) {
+  if(!text || !*text) return;
+  size_t len = strlen(text);
+  while(len && (text[len - 1] == '\n' || text[len - 1] == '\r')) len--;
+  if(!len) return;
+  size_t start = len;
+  int lines = 0;
+  while(start > 0 && lines < max_lines) {
+    size_t e = start;
+    while(e > 0 && (text[e - 1] == '\n' || text[e - 1] == '\r')) e--;
+    if(e == 0) { start = 0; break; }
+    size_t p = e;
+    while(p > 0 && text[p - 1] != '\n') p--;
+    start = p;
+    lines++;
+  }
+  if(len - start > max_chars) start = len - max_chars;
+  printf("%s:\n", label);
+  if(start > 0) puts("...");
+  fwrite(text + start, 1, len - start, stdout);
+  if(text[len - 1] != '\n') putchar('\n');
+}
+
+static void print_resume_summary(void) {
+  const char *sid = GS(SSN, "session_id");
+  const char *name = GS(SSN, "name");
+  if(name && *name) printf("session: %s (%s)\n", sid ? sid : "", name);
+  else printf("session: %s\n", sid ? sid : "");
+  json_object *ms = G(SSN, "messages");
+  const char *last_user = 0, *last_assistant = 0;
+  if(ms && json_object_get_type(ms) == json_type_array) {
+    for(size_t i = 0; i < json_object_array_length(ms); i++) {
+      json_object *m = json_object_array_get_idx(ms, (int)i);
+      if(!m || json_object_get_type(m) != json_type_object) continue;
+      const char *role = GS(m, "role");
+      const char *content = GS(m, "content");
+      if(!role || !content || !*content) continue;
+      if(!strcmp(role, "user")) last_user = content;
+      else if(!strcmp(role, "assistant")) last_assistant = content;
+    }
+  }
+  if(!last_user && !last_assistant) {
+    puts("(no conversation yet)");
+    return;
+  }
+  if(last_user) print_tail_block("last user", last_user, 3, 800);
+  if(last_assistant) print_tail_block("last assistant", last_assistant, 5, 1200);
+}
+
+static void fork_session(const char *name) {
+  session_save();
+  ensure_session_id(1);
+  if(name && *name) A(SSN, "name", S(name));
+  session_save();
+}
+
+static void html_escape_append(BUF *b, const char *s) {
+  if(!s) return;
+  for(; *s; s++) {
+    switch(*s) {
+      case '&': bs(b, "&amp;"); break;
+      case '<': bs(b, "&lt;"); break;
+      case '>': bs(b, "&gt;"); break;
+      case '"': bs(b, "&quot;"); break;
+      default: ba(b, s, 1); break;
+    }
+  }
+}
+
+static void export_block(BUF *b, int html, const char *title, const char *text) {
+  if(!text) return;
+  if(html) {
+    bs(b, "<h2>");
+    html_escape_append(b, title ? title : "");
+    bs(b, "</h2><pre>");
+    html_escape_append(b, text);
+    bs(b, "</pre>\n");
+  } else {
+    bf(b, "## %s\n\n", title ? title : "");
+    bs(b, text);
+    if(*text && text[strlen(text) - 1] != '\n') ba(b, "\n", 1);
+    ba(b, "\n", 1);
+  }
+}
+
+static int export_session(const char *path) {
+  if(!SSN || !path || !*path) return -1;
+  const char *dot = strrchr(path, '.');
+  int isjson = dot && !strcasecmp(dot, ".json");
+  int ismd = dot && !strcasecmp(dot, ".md");
+  BUF b; bg(&b);
+  if(isjson) {
+    const char *j = json_object_to_json_string_ext(SSN, JSON_C_TO_STRING_PRETTY);
+    bs(&b, j ? j : "{}");
+    ba(&b, "\n", 1);
+  } else {
+    int html = !ismd;
+    const char *sid = GS(SSN, "session_id");
+    const char *name = GS(SSN, "name");
+    const char *model = GS(SSN, "model");
+    time_t t = time(0);
+    struct tm tmv;
+    char date[64] = "";
+    if(localtime_r(&t, &tmv)) strftime(date, sizeof date, "%Y-%m-%d %H:%M:%S", &tmv);
+    if(html) {
+      bs(&b, "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Soloua session</title>"
+             "<style>body{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em;}"
+             "pre{white-space:pre-wrap;background:#f6f6f6;padding:.7em;border-radius:6px;}"
+             "h2{margin-top:1.5em;}</style></head><body>\n<h1>Soloua session</h1>\n<ul>\n");
+      bs(&b, "<li>session_id: "); html_escape_append(&b, sid ? sid : ""); bs(&b, "</li>\n");
+      bs(&b, "<li>name: "); html_escape_append(&b, name ? name : "-"); bs(&b, "</li>\n");
+      bs(&b, "<li>model: "); html_escape_append(&b, model ? model : "-"); bs(&b, "</li>\n");
+      bs(&b, "<li>exported: "); html_escape_append(&b, date); bs(&b, "</li>\n</ul>\n");
+    } else {
+      bf(&b, "# Soloua session\n\n- session_id: %s\n- name: %s\n- model: %s\n- exported: %s\n\n",
+         sid ? sid : "", name ? name : "-", model ? model : "-", date);
+    }
+    json_object *ms = G(SSN, "messages");
+    if(ms && json_object_get_type(ms) == json_type_array) {
+      for(size_t i = 0; i < json_object_array_length(ms); i++) {
+        json_object *m = json_object_array_get_idx(ms, (int)i);
+        if(!m || json_object_get_type(m) != json_type_object) continue;
+        const char *role = GS(m, "role");
+        const char *content = GS(m, "content");
+        const char *reasoning = GS(m, "reasoning");
+        if(!reasoning) reasoning = GS(m, "reasoning_content");
+        if(content && *content) export_block(&b, html, role ? role : "message", content);
+        if(reasoning && *reasoning) export_block(&b, html, "reasoning", reasoning);
+        json_object *tc = G(m, "tool_calls");
+        if(tc && json_object_get_type(tc) == json_type_array) {
+          const char *js = json_object_to_json_string_ext(tc, JSON_C_TO_STRING_PRETTY);
+          export_block(&b, html, "tool_calls", js ? js : "");
+        }
+      }
+    }
+    if(html) bs(&b, "</body></html>\n");
+  }
+  int rc = write_file_all(path, b.p ? b.p : "", b.n, 1);
+  bfree(&b);
+  return rc == 0 ? 0 : -1;
+}
+
+static char **command_completion(const char *text, int start, int end) {
+  (void)end;
+  if(start != 0 || text[0] != '/') return 0;
+  rl_attempted_completion_over = 1;
+  return rl_completion_matches(text, command_generator);
+}
+
+static int is_cmd(const char *l, const char *name) {
+  size_t n = strlen(name);
+  return !strncmp(l, name, n) && (l[n] == 0 || l[n] == ' ');
+}
+
+static char *arg_of(const char *l, size_t n) {
+  char *v = (char *)l + n;
+  while(*v == ' ') v++;
+  return v;
+}
 
 static void marker_str(char *mk, size_t n, int rc, int timed_out, int interrupted) {
   if(timed_out) snprintf(mk, n, "[exit 124: still running after %ds, so it was killed]", TO);
@@ -499,44 +1514,82 @@ static void marker_str(char *mk, size_t n, int rc, int timed_out, int interrupte
 }
 
 static int command(char *l) {
-  char *k, *v;
+  char *v;
   const char *s;
-  json_object *ms, *nm;
   int rc;
-  if(!strcmp(l, "/help")) { puts(HELP); return 0; }
+  if(!strcmp(l, "/help")) {
+    puts(HELP);
+    if(NUCMD) {
+      puts("\nCustom commands:");
+      for(int i = 0; i < NUCMD; i++)
+        printf("  /%-18s %s\n", UCMDS[i].name, UCMDS[i].desc);
+    }
+    return 0;
+  }
   if(!strcmp(l, "/quit")) { QUIT = 1; return 0; }
+  if(is_cmd(l, "/new")) {
+    v = arg_of(l, 4);
+    reset_current_session(*v ? v : 0);
+    puts("New session started.");
+    return 0;
+  }
   if(!strcmp(l, "/clear")) {
-    ms = G(SSN, "messages");
-    nm = json_object_new_array();
-    if(ms && json_object_get_type(ms) == json_type_array && json_object_array_length(ms))
-      json_object_array_add(nm, json_object_get(json_object_array_get_idx(ms, 0)));
-    A(SSN, "messages", nm);
-    A(SSN, "codemode_store", json_object_new_object());
-    session_save();
+    reset_current_session(0);
     puts("Session cleared.");
     return 0;
   }
+  if(is_cmd(l, "/resume")) {
+    v = arg_of(l, 7);
+    if(!*v) list_sessions();
+    else if(resume_session(v)) { puts("Session resumed."); print_resume_summary(); }
+    else printf("no session: %s\n", v);
+    return 0;
+  }
+  if(is_cmd(l, "/fork")) {
+    v = arg_of(l, 5);
+    fork_session(*v ? v : 0);
+    s = GS(SSN, "session_id");
+    printf("Forked session: %s\n", s ? s : "");
+    return 0;
+  }
+  if(is_cmd(l, "/export")) {
+    v = arg_of(l, 7);
+    const char *path = *v ? v : "soloua-session.html";
+    if(export_session(path) == 0) printf("exported to %s\n", path);
+    else printf("export failed: %s\n", path);
+    return 0;
+  }
+  if(is_cmd(l, "/usage")) { usage_info(); return 0; }
+  if(!strcmp(l, "/compact")) {
+    if(!tuck_compact(1)) puts("Nothing to compact.");
+    return 0;
+  }
+  if(!strcmp(l, "/context")) { tuck_context_info(); return 0; }
   if(!strcmp(l, "/models")) {
     json_object *r = hq("GET", "/models", 0);
-    if(r) {
+    if(provider_check(r, "GET", "/models")) {
       json_object *d = 0, *arr;
       s = GS(r, "content");
       if(s) d = json_tokener_parse(s);
       arr = d ? G(d, "data") : 0;
-      if(arr && json_object_get_type(arr) == json_type_array)
-        for(size_t i = 0; i < json_object_array_length(arr); i++) {
+      if(arr && json_object_get_type(arr) == json_type_array) {
+        size_t n = json_object_array_length(arr);
+        if(!n) puts("(no models)");
+        for(size_t i = 0; i < n; i++) {
           s = GS(json_object_array_get_idx(arr, (int)i), "id");
           if(s) puts(s);
         }
+      } else provider_error_msg("GET", "/models", "invalid response", s);
       if(d) json_object_put(d);
-      json_object_put(r);
     }
+    if(r) json_object_put(r);
     return 0;
   }
   if(!strncmp(l, "/api_key", 8)) {
     for(v = l + 8; *v == ' '; v++);
     if(*v && (!strcmp(v, "null") || !strcmp(v, "none") || !strcmp(v, "off") || !strcmp(v, "-"))) { free(KEY); KEY = 0; }
     else if(*v) setstr(&KEY, v);
+    if(*v) tuck_reset_cache();
     if(KEY) printf("api_key = set, %d chars\n", (int)strlen(KEY));
     else puts("api_key = unset");
     return 0;
@@ -546,6 +1599,7 @@ static int command(char *l) {
     if(*v) {
       setstr(&EP, v);
       for(char *e = EP + strlen(EP); e > EP && e[-1] == '/'; e--) *e = 0;
+      tuck_reset_cache();
     }
     printf("endpoint = %s\n", EP);
     return 0;
@@ -564,42 +1618,75 @@ static int command(char *l) {
     free(out);
     return rc;
   }
-  if(*l == '/') {
-    k = xstrdup(l + 1);
-    if((v = strchr(k, ' '))) {
-      *v++ = 0;
-      while(*v == ' ') v++;
-      if(!strcmp(k, "model")) { setstr(&MOD, v); A(SSN, "model", S(MOD)); }
-      else if(!strcmp(k, "reasoning_effort")) { setstr(&RSN, v); A(SSN, "reasoning_effort", S(RSN)); }
-      else if(!strcmp(k, "temperature")) { TEMP = atof(v); A(SSN, "temperature", D(TEMP)); }
-      else {
-        json_object *old;
-        double d;
-        json_object_object_get_ex(SSN, k, &old);
-        if(old) json_object_object_del(SSN, k);
-        if(!strcmp(v, "true")) A(SSN, k, B(1));
-        else if(!strcmp(v, "false")) A(SSN, k, B(0));
-        else if(strcmp(v, "null")) {
-          char *e;
-          d = strtod(v, &e);
-          if(e == v || *e) A(SSN, k, S(v));
-          else if(strpbrk(v, ".eE")) A(SSN, k, D(d));
-          else A(SSN, k, N((int)strtol(v, 0, 10)));
-        }
-      }
+  if(is_cmd(l, "/name")) {
+    v = arg_of(l, 5);
+    if(*v) {
+      A(SSN, "name", S(v));
       session_save();
-      printf("%s = %s\n", k, v);
+      printf("name = %s\n", v);
     } else {
-      s = GS(SSN, k);
-      if(s) puts(s);
-      else {
-        json_object *o = G(SSN, k);
-        if(o && json_object_get_type(o) == json_type_double) printf("%g\n", json_object_get_double(o));
-        else if(o && json_object_get_type(o) == json_type_int) printf("%d\n", json_object_get_int(o));
-        else puts(o ? json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN) : "unset");
-      }
+      s = GS(SSN, "name");
+      puts(s && *s ? s : "unset");
     }
-    free(k);
+    return 0;
+  }
+  if(is_cmd(l, "/model")) {
+    v = arg_of(l, 6);
+    if(*v) {
+      setstr(&MOD, v);
+      A(SSN, "model", S(MOD));
+      tuck_reset_cache();
+      session_save();
+      printf("model = %s\n", MOD);
+    } else puts(MOD && *MOD ? MOD : "unset");
+    return 0;
+  }
+  if(is_cmd(l, "/reasoning") || is_cmd(l, "/reasoning_effort")) {
+    v = arg_of(l, is_cmd(l, "/reasoning") ? 10 : 17);
+    if(*v) {
+      setstr(&RSN, v);
+      A(SSN, "reasoning_effort", S(RSN));
+      session_save();
+      printf("reasoning_effort = %s\n", RSN);
+    } else puts(RSN && *RSN ? RSN : "unset");
+    return 0;
+  }
+  if(is_cmd(l, "/temperature")) {
+    v = arg_of(l, 12);
+    if(*v) {
+      TEMP = atof(v);
+      A(SSN, "temperature", D(TEMP));
+      session_save();
+      printf("temperature = %s\n", v);
+    } else printf("%g\n", TEMP);
+    return 0;
+  }
+  if(*l == '/') {
+    const char *cn = l + 1;
+    const char *sp = strchr(cn, ' ');
+    size_t n = sp ? (size_t)(sp - cn) : strlen(cn);
+    UCMD *uc = find_user_command_n(cn, n);
+    if(uc) {
+      v = arg_of(l, 1 + n);
+      BUF b; bg(&b);
+      const char *p = uc->body, *q;
+      int used = 0;
+      while((q = strstr(p, "$ARGUMENTS"))) {
+        ba(&b, p, (size_t)(q - p));
+        bs(&b, v);
+        p = q + 10;
+        used = 1;
+      }
+      bs(&b, p);
+      if(!used && *v) {
+        if(b.n) ba(&b, "\n\n", 2);
+        bs(&b, v);
+      }
+      int r = ask(b.p ? b.p : "");
+      bfree(&b);
+      return r;
+    }
+    printf("unknown command: %s\n", l);
     return 0;
   }
   return 0;
@@ -628,6 +1715,16 @@ int main(int argc, char **argv) {
   ssize_t sl;
   int i, one = 0, rc;
   setvbuf(stdout, 0, _IOLBF, 0);
+  if(argc > 1) {
+    if(!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
+      printf("%s", USAGE);
+      return 0;
+    }
+    if(!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V")) {
+      printf("soloua %s\n", SOLOUA_VERSION);
+      return 0;
+    }
+  }
   for(i = 1; i < argc; i++) jl += strlen(argv[i]) + 1;
   task = malloc(jl + 1);
   task[0] = 0;
@@ -637,43 +1734,57 @@ int main(int argc, char **argv) {
   if(sl > 0) { sp[sl] = 0; SELF = xstrdup(sp); }
   else SELF = (argc > 0 && argv[0]) ? realpath(argv[0], 0) : 0;
   if(!SELF) SELF = xstrdup((argc > 0 && argv[0]) ? argv[0] : "soloua");
-  if(!(e = getenv("SOLOUA_TMPDIR"))) {
+
+  TO = DEFAULT_TIMEOUT;
+  TEMP = DEFAULT_TEMP;
+  EP = xstrdup(DEFAULT_ENDPOINT);
+  MOD = xstrdup(DEFAULT_MODEL);
+  RSN = xstrdup(DEFAULT_REASON);
+  UA = xstrdup(DEFAULT_USER_AGENT);
+  SESS_HDR = xstrdup(DEFAULT_SESSION_HEADER);
+  SH[0] = 0;
+  load_config_file();
+  load_env_overrides();
+  for(char *z = EP + strlen(EP); z > EP && z[-1] == '/'; z--) *z = 0;
+  if(!TMP) {
     e = getenv("TMPDIR");
     e = e ? e : "/tmp";
     BUF tb; bg(&tb);
     bf(&tb, "%s/soloua", e);
     TMP = tb.p;
-  } else TMP = xstrdup(e);
-  if(!(e = getenv("SOLOUA_ENDPOINT"))) EP = xstrdup("https://api.kilo.ai/api/openrouter");
-  else EP = xstrdup(e);
-  for(char *z = EP + strlen(EP); z > EP && z[-1] == '/'; z--) *z = 0;
-  if((e = getenv("SOLOUA_TIMEOUT")) && *e) TO = atoi(e);
-  if(!(e = getenv("SOLOUA_MODEL"))) MOD = xstrdup("kilo-auto/free");
-  else MOD = xstrdup(e);
-  if((e = getenv("SOLOUA_TEMP")) && *e) TEMP = atof(e);
-  if(!(e = getenv("SOLOUA_REASON")) || !*e) RSN = xstrdup("high");
-  else RSN = xstrdup(e);
-  if((e = getenv("SOLOUA_API_KEY")) && *e) KEY = xstrdup(e);
+  }
+  if(!SH[0]) {
+    if(!access("/bin/bash", X_OK)) snprintf(SH, sizeof SH, "/bin/bash");
+    else if((e = getenv("SHELL")) && *e && !access(e, X_OK) && strlen(e) < sizeof SH)
+      snprintf(SH, sizeof SH, "%s", e);
+    else snprintf(SH, sizeof SH, "/bin/sh");
+  }
   if(getcwd(cwd, sizeof cwd)) {
     size_t n = strlen(cwd) + 32;
     SF = malloc(n);
     snprintf(SF, n, "%s/.soloua_sess.json", cwd);
+    SDIR = path_join(cwd, ".soloua_sessions");
   }
-  SYS = getenv("SOLOUA_SYSPROMPT");
   if(stat(TMP, &st)) mkdir_p(TMP);
-  if(!(e = getenv("SHELL")) || access(e, X_OK)) e = access("/bin/bash", X_OK) ? "/bin/sh" : "/bin/bash";
-  snprintf(SH, sizeof SH, "%s", e);
+  load_user_commands();
   signal(SIGINT, onint);
   signal(SIGPIPE, SIG_IGN);
   rl_signal_event_hook = ci_hook;
+  rl_attempted_completion_function = command_completion;
 
+  char *ov_model = CFG_SET_MODEL ? xstrdup(MOD) : 0;
+  char *ov_reason = CFG_SET_REASON ? xstrdup(RSN) : 0;
+  int ov_temp = CFG_SET_TEMP;
+  double ov_temp_val = TEMP;
   create_session();
   session_load();
+  ensure_session_id(0);
   sync_globals_from_session();
-  /* Environment overrides saved settings when explicitly present at startup, as in Solo-C. */
-  if((e = getenv("SOLOUA_MODEL")) && *e) { setstr(&MOD, e); A(SSN, "model", S(e)); }
-  if((e = getenv("SOLOUA_TEMP")) && *e) { TEMP = atof(e); A(SSN, "temperature", D(TEMP)); }
-  if((e = getenv("SOLOUA_REASON")) && *e) { setstr(&RSN, e); A(SSN, "reasoning_effort", S(e)); }
+  /* Config/env overrides saved settings when explicitly present at startup, as in Solo-C. */
+  if(ov_model) { setstr(&MOD, ov_model); A(SSN, "model", S(ov_model)); free(ov_model); }
+  if(ov_temp) { TEMP = ov_temp_val; A(SSN, "temperature", D(TEMP)); }
+  if(ov_reason) { setstr(&RSN, ov_reason); A(SSN, "reasoning_effort", S(ov_reason)); free(ov_reason); }
+  tuck_init();
   A(SSN, "tools", tool_build_schema());
   if(!G(SSN, "codemode_store") || json_object_get_type(G(SSN, "codemode_store")) != json_type_object)
     A(SSN, "codemode_store", json_object_new_object());
@@ -684,10 +1795,16 @@ int main(int argc, char **argv) {
   refresh_system_message();
   session_save();
 
-  if(!isatty(1) || getenv("NO_COLOR")) CLR = 0;
+  if(!isatty(1) || CFG_NO_COLOR) CLR = 0;
   BN = one ? stderr : stdout;
   fprintf(BN, "%sAgent Soloua ready%s%s [%s | %s | %s]%s\n", CLR ? BLD : "", CLR ? OF : "", CLR ? GRY : "", EP, MOD, RSN, CLR ? OF : "");
-  fflush(BN);
+  if(!one) {
+    fprintf(BN, "%sCommands: /help  /quit  /clear  /new  /resume  /fork  /export  /usage  /compact  /context  /models  /model  /reasoning  /api_key  /endpoint  /name%s\n",
+            CLR ? GRY : "", CLR ? OF : "");
+    fprintf(BN, "%s  !cmd   run a shell command directly%s\n", CLR ? GRY : "", CLR ? OF : "");
+    fprintf(BN, "%sAnything else is sent to the agent as a task.%s\n", CLR ? GRY : "", CLR ? OF : "");
+    fflush(BN);
+  }
   if(one) { IN = 0; rc = dispatch(task); free(task); return rc; }
   free(task);
   while(!QUIT) {
@@ -717,7 +1834,8 @@ int main(int argc, char **argv) {
     (void)dispatch(ac);
     free(ac);
   }
-  free(EP); free(KEY); free(MOD); free(RSN); free(SF); free(TMP); free(SELF);
+  free_user_commands();
+  free(EP); free(KEY); free(MOD); free(RSN); free(SF); free(SDIR); free(TMP); free(SELF); free(UA); free(SESS_HDR); free(SYS);
   if(SSN) json_object_put(SSN);
   return 0;
 }

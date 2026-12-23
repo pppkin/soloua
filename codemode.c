@@ -23,7 +23,6 @@
 typedef struct {
   size_t used, limit;
   int failed;
-  void *cm;
 } LUA_MEM;
 
 typedef struct {
@@ -70,7 +69,6 @@ typedef struct {
   size_t ncalls, cap_calls;
   json_object *store;
   int max_tokens;
-  int timeout_ms;
   double wall;
 } SB_RESULT;
 
@@ -278,22 +276,11 @@ static json_object *lua2json(L2J *st, int idx) {
         } else {
           l2j_err(st, "object keys must be strings or numbers");
           lua_pop(L, 1);
-          lua_settop(L, base);
-          for(size_t i = 0; i < nkv; i++) { free(kvs[i].key); json_object_put(kvs[i].val); }
-          free(kvs);
-          st->depth--;
-          return NULL;
+          goto obj_fail;
         }
         json_object *v = lua2json(st, -1);
         lua_pop(L, 1);
-        if(!v) {
-          free(ks);
-          lua_settop(L, base);
-          for(size_t i = 0; i < nkv; i++) { free(kvs[i].key); json_object_put(kvs[i].val); }
-          free(kvs);
-          st->depth--;
-          return NULL;
-        }
+        if(!v) { free(ks); goto obj_fail; }
         if(nkv == cap) { cap = cap ? cap * 2 : 8; kvs = realloc(kvs, cap * sizeof *kvs); }
         kvs[nkv].key = ks;
         kvs[nkv].val = v;
@@ -308,6 +295,12 @@ static json_object *lua2json(L2J *st, int idx) {
       free(kvs);
       st->depth--;
       return obj;
+    obj_fail:
+      lua_settop(L, base);
+      for(size_t i = 0; i < nkv; i++) { free(kvs[i].key); json_object_put(kvs[i].val); }
+      free(kvs);
+      st->depth--;
+      return NULL;
     }
     default:
       l2j_err(st, "cannot serialize %s to JSON", lua_typename(L, type));
@@ -362,7 +355,7 @@ static int lua_json_string_safe(lua_State *L, int idx, char **out, char **err) {
   return 0;
 }
 
-static char *lua_value_to_json_string(lua_State *L, int idx, CM *cm) {
+static char *lua_value_to_json_string(lua_State *L, int idx) {
   char *out = 0, *err = 0;
   if(lua_json_string_safe(L, idx, &out, &err) != 0) {
     lua_pushstring(L, err ? err : "cannot serialize value");
@@ -370,32 +363,22 @@ static char *lua_value_to_json_string(lua_State *L, int idx, CM *cm) {
     lua_error(L);
     return 0;
   }
-  (void)cm;
   return out;
 }
 
 /* ------------------------------------------------------------------------- */
 /* Child output helpers (stream events to the parent)                        */
 
-static int cm_send_text_event(CM *cm, const char *s, size_t n) {
+static int cm_send_event(CM *cm, const char *type, const char *s, size_t n) {
   json_object *ev = json_object_new_object();
-  A(ev, "t", S("text"));
+  A(ev, "t", S(type));
   A(ev, "s", json_object_new_string_len(s, (int)n));
   int rc = ipc_send_json(cm->fd_out, ev);
   json_object_put(ev);
   return rc;
 }
 
-static int cm_send_console_event(CM *cm, const char *s, size_t n) {
-  json_object *ev = json_object_new_object();
-  A(ev, "t", S("console"));
-  A(ev, "s", json_object_new_string_len(s, (int)n));
-  int rc = ipc_send_json(cm->fd_out, ev);
-  json_object_put(ev);
-  return rc;
-}
-
-static int cm_add_item_raw(CM *cm, const char *s, size_t n) {
+static int cm_emit(CM *cm, const char *type, const char *s, size_t n) {
   if(cm->out_calls >= CM_MAX_OUTPUT_ITEMS) {
     cm->error_kind = CM_ERR_OUTPUT;
     snprintf(cm->out_err, sizeof cm->out_err, "Output limit exceeded: more than %d output items", CM_MAX_OUTPUT_ITEMS);
@@ -406,7 +389,7 @@ static int cm_add_item_raw(CM *cm, const char *s, size_t n) {
     snprintf(cm->out_err, sizeof cm->out_err, "Output limit exceeded: more than %u characters of output", CM_MAX_OUTPUT_CHARS);
     return -1;
   }
-  if(cm_send_text_event(cm, s, n) != 0) {
+  if(cm_send_event(cm, type, s, n) != 0) {
     cm->error_kind = CM_ERR_IPC;
     snprintf(cm->out_err, sizeof cm->out_err, "codemode host disconnected");
     return -1;
@@ -415,25 +398,15 @@ static int cm_add_item_raw(CM *cm, const char *s, size_t n) {
   cm->out_calls++;
   return 0;
 }
+static int cm_add_item_raw(CM *cm, const char *s, size_t n) {
+  return cm_emit(cm, "text", s, n);
+}
 static void cm_add_item(lua_State *L, CM *cm, const char *s, size_t n) {
-  if(cm_add_item_raw(cm, s, n) != 0) luaL_error(L, "%s", cm->out_err);
+  if(cm_emit(cm, "text", s, n) != 0) luaL_error(L, "%s", cm->out_err);
 }
 
 static void cm_add_console(lua_State *L, CM *cm, const char *s, size_t n) {
-  if(cm->out_calls >= CM_MAX_OUTPUT_ITEMS) {
-    cm->error_kind = CM_ERR_OUTPUT;
-    luaL_error(L, "Output limit exceeded: more than %d output items", CM_MAX_OUTPUT_ITEMS);
-  }
-  if(cm->out_chars + n > CM_MAX_OUTPUT_CHARS) {
-    cm->error_kind = CM_ERR_OUTPUT;
-    luaL_error(L, "Output limit exceeded: more than %u characters of output", CM_MAX_OUTPUT_CHARS);
-  }
-  if(cm_send_console_event(cm, s, n) != 0) {
-    cm->error_kind = CM_ERR_IPC;
-    luaL_error(L, "codemode host disconnected");
-  }
-  cm->out_chars += n;
-  cm->out_calls++;
+  if(cm_emit(cm, "console", s, n) != 0) luaL_error(L, "%s", cm->out_err);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -447,7 +420,7 @@ static int l_text(lua_State *L) {
     size_t n = 0; const char *s = lua_tolstring(L, 1, &n);
     cm_add_item(L, cm, s, n);
   } else {
-    char *js = lua_value_to_json_string(L, 1, cm);
+    char *js = lua_value_to_json_string(L, 1);
     cm_add_item(L, cm, js, strlen(js));
     free(js);
   }
@@ -559,8 +532,6 @@ static int l_load_store(lua_State *L) {
 /* ------------------------------------------------------------------------- */
 /* Tool declarations and discovery                                           */
 
-static void schema_type(json_object *sch, int depth, BUF *out);
-
 static int schema_required(json_object *sch, const char *name) {
   json_object *req = G(sch, "required");
   if(!req || json_object_get_type(req) != json_type_array) return 0;
@@ -637,26 +608,18 @@ char *codemode_declaration(const TOOL_DEF *d) {
   return b.p ? b.p : xstrdup("");
 }
 
-static void comparable_name(const char *s, char *out, size_t n) {
-  size_t j = 0;
-  for(; *s && j + 1 < n; s++) {
-    if(isalnum((unsigned char)*s)) out[j++] = (char)tolower((unsigned char)*s);
-  }
-  out[j] = 0;
-}
-
 static const TOOL_DEF *callable_find_loose(CM *cm, const char *name) {
   if(!name || !cm) return NULL;
   if(!strncmp(name, "tools.", 6)) name += 6;
   for(int i = 0; i < cm->ndefs; i++) {
     if(!strcmp(cm->defs[i].name, name)) return &cm->defs[i];
   }
-  char want[128]; comparable_name(name, want, sizeof want);
+  char want[128]; normalize_name(name, want, sizeof want);
   if(!*want) return NULL;
   const TOOL_DEF *found = NULL;
   int count = 0;
   for(int i = 0; i < cm->ndefs; i++) {
-    char c[128]; comparable_name(cm->defs[i].name, c, sizeof c);
+    char c[128]; normalize_name(cm->defs[i].name, c, sizeof c);
     if(!strcmp(c, want)) { found = &cm->defs[i]; count++; }
   }
   return count == 1 ? found : NULL;
@@ -1195,7 +1158,6 @@ static void sandbox_child(const char *code, json_object *args, const char *chunk
   cm.fd_out = fd_out;
   cm.allow_store = allow_store;
   cm.mem.limit = CM_MEMORY_LIMIT;
-  cm.mem.cm = &cm;
   if(allow_store) {
     json_object *ss = SSN ? G(SSN, "codemode_store") : 0;
     if(ss && json_object_get_type(ss) == json_type_object) {
@@ -1412,12 +1374,10 @@ static int run_sandbox(const char *code_input, json_object *args, const char *ch
     sb->ok = 0;
     sb->error = perr ? perr : xstrdup("invalid source");
     sb->max_tokens = max_tokens;
-    sb->timeout_ms = timeout_ms;
     sb->wall = now_mono() - started;
     return 0;
   }
   sb->max_tokens = max_tokens;
-  sb->timeout_ms = timeout_ms;
   double deadline = timeout_ms > 0 ? started + (double)timeout_ms / 1000.0 : 0;
   if(caller_deadline > 0 && (deadline == 0 || caller_deadline < deadline)) deadline = caller_deadline;
   if(deadline > 0 && now_mono() >= deadline) {
@@ -1647,31 +1607,22 @@ int run_custom_tool(json_object *def, json_object *args, TOOLRES *res, double de
   run_sandbox(code, args, cn.p ? cn.p : "=tool", 0, deadline, &sb);
   custom_depth--;
   bfree(&cn);
-  if(sb.ok) {
-    BUF body; bg(&body);
-    build_body(&sb, 0, &body);
-    if(body.n == 0) bs(&body, "(no output)");
-    BUF truncated; bg(&truncated);
-    truncate_combined(body.p ? body.p : "", body.n, sb.max_tokens, &truncated);
-    res->text = truncated.p ? truncated.p : xstrdup("");
-    truncated.p = 0;
-    res->is_error = 0;
-    bfree(&truncated);
-    bfree(&body);
-  } else {
-    BUF body; bg(&body);
-    build_body(&sb, 0, &body);
+  BUF body; bg(&body);
+  build_body(&sb, 0, &body);
+  if(!sb.ok) {
     char *et = sb_error_text(&sb);
     append_error_and_summary(&body, &sb, et, 1);
     free(et);
-    BUF truncated; bg(&truncated);
-    truncate_combined(body.p ? body.p : "", body.n, sb.max_tokens, &truncated);
-    res->text = truncated.p ? truncated.p : xstrdup("");
-    truncated.p = 0;
-    res->is_error = 1;
-    bfree(&truncated);
-    bfree(&body);
+  } else if(body.n == 0) {
+    bs(&body, "(no output)");
   }
+  BUF truncated; bg(&truncated);
+  truncate_combined(body.p ? body.p : "", body.n, sb.max_tokens, &truncated);
+  res->text = truncated.p ? truncated.p : xstrdup("");
+  truncated.p = 0;
+  res->is_error = sb.ok ? 0 : 1;
+  bfree(&truncated);
+  bfree(&body);
   sb_free(&sb);
   return 1;
 }

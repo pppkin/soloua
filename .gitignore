@@ -9,6 +9,7 @@
 # Live session state: may contain secrets and transcript data.
 .soloua_sess.json
 *.soloua_sess.json
+.soloua_sessions/
 .soloua_history
 .history
 

@@ -40,14 +40,14 @@ return "done"
 | `store(key, value)` | 保存 JSON 值到持久 store；`value == nil` 删除该 key |
 | `load(key)` | 读取 store 中的值（JSON → Lua）；不存在返回 `nil` |
 | `api(...)` | 查询工具声明：工具名、`{query="...", limit?, namespace?}`、或命名空间（Soloua 没有 namespace） |
-| `ALL_TOOLS` | 所有可从脚本调用的工具数组：`{ {name=..., description=...}, ... }`，包含 `define_tool` 和自定义工具，不含 `codemode` |
+| `ALL_TOOLS` | 所有可从脚本调用的工具数组：`{ {name=..., description=...}, ... }`，包含 `define_tool`、自定义工具和 cut 后的 `recall`，不含 `codemode` |
 | `searchTools(query, opts?)` | 按相关性返回工具列表：`{ {name=..., description=...}, ... }`；`opts.limit` 默认 8，`opts.namespace` 在 Soloua 中无匹配时返回空表 |
 | `describeTool(name)` | 返回工具的完整声明字符串；未知工具返回 `nil` |
 | `describeNamespace(name)` | Soloua 无 namespace，始终返回 `nil` |
 
 ### 调用工具
 
-`tools` 中可用的工具：`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`、`define_tool`，以及会话中定义的所有自定义工具。
+`tools` 中可用的工具：`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`、`define_tool`，以及会话中定义的所有自定义工具；上下文压缩（cut）之后还会加入 `recall`。
 **`codemode` 自身不可从脚本调用**（调用会报错）。工具名大小写/标点差异会回退匹配，例如 `tools.Bash` 等价于 `tools.bash`。
 
 参数是一个 Lua table，字段与 OpenAI 工具 schema 相同：
@@ -78,7 +78,7 @@ local out = tools.bash({command = "make test", timeout = 30})
   }
   ```
   `output` 超过 1MiB 时保留首尾各 512KiB，中间插入 `[... N bytes omitted ...]`。bash 超时或被 Ctrl-C 中断属于工具执行失败，会抛 Lua error（没有结构化返回值）。
-- 其他工具（`read`/`write`/`edit`/`grep`/`find`/`ls`）返回文本字符串。
+- 其他工具（`read`/`write`/`edit`/`grep`/`find`/`ls`，以及 cut 后的 `recall`）返回文本字符串。
 - 工具验证失败、文件不存在、正则非法、工具超时等会抛出 Lua error，错误文本就是工具错误文本。可以用 `pcall` 捕获并继续：
 
 ```lua
@@ -88,6 +88,19 @@ return {ok = ok, err = value, ls = ls}
 ```
 
 每次工具调用是真实的、即时的，失败不会回滚已经发生的副作用。
+
+### 压缩后的 recall
+
+上下文压缩后，模型工具列表和 codemode 的 `tools.*` / `ALL_TOOLS` 会多出原生工具 `recall`（未压缩时不存在，调用会报错）：
+
+```lua
+local hit = tools.recall({query = "retry token refresh"})
+local raw = tools.recall({index = 12, offset = 0, limit = 2000})
+```
+
+- `query`：大小写不敏感的关键词，在完整原始历史（user/assistant 文本、assistant 工具调用参数、tool 输出）里搜索；排除 recall 自身的调用和结果。最多返回 20 条匹配片段，默认 8000 字符、上限 16000 字符。
+- `index`：完整 `messages` 数组的 0-based 下标（摘要/台账里的 `#N`；`#0` 是 system，可读范围从 `#1` 开始）；`offset` / `limit` 按字符分页，超出时返回继续读取的 offset 提示。
+- 返回文本中的 `#N` 可以直接再传给 `recall({index=N})`。
 
 ### 自定义工具
 

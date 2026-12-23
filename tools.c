@@ -5,10 +5,10 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <sys/select.h>
 #include <sys/types.h>
 #include <regex.h>
 #include <ctype.h>
+#include <strings.h>
 #include <math.h>
 #include <limits.h>
 
@@ -64,6 +64,12 @@ static const char CODEMODE_PARAMS[] =
   "{\"type\":\"object\",\"properties\":{"
   "\"code\":{\"type\":\"string\",\"description\":\"Raw LuaJIT source.\"}},"
   "\"required\":[\"code\"]}";
+static const char RECALL_PARAMS[] =
+  "{\"type\":\"object\",\"properties\":{"
+  "\"query\":{\"type\":\"string\",\"description\":\"Case-insensitive keyword to search in original messages and tool output\"},"
+  "\"index\":{\"type\":\"number\",\"description\":\"Message index (#N) to read from the full history\"},"
+  "\"offset\":{\"type\":\"number\",\"description\":\"Character offset for an index read\"},"
+  "\"limit\":{\"type\":\"number\",\"description\":\"Maximum characters to return (default 8000, max 16000)\"}}}";
 static const char DEFINE_TOOL_PARAMS[] =
   "{\"type\":\"object\",\"properties\":{"
   "\"name\":{\"type\":\"string\",\"description\":\"Unique tool name: letters, digits and underscores, starting with a letter or underscore; cannot shadow a built-in tool.\"},"
@@ -106,11 +112,12 @@ static const TOOL_DEF DEFS[] = {
     DEFINE_TOOL_PARAMS, "string" },
   { "codemode", CODEMODE_DESC,
     "Use codemode to batch independent tool calls, chain them, or filter large output, instead of many separate calls.",
-    CODEMODE_PARAMS, NULL }
+    CODEMODE_PARAMS, NULL },
+  { "recall", "Read the original conversation history that was compacted out of the current context. Search with query, or read one message by index (#N from the summary/ledger); offset/limit page through a message. Only available after context compaction.",
+    NULL, RECALL_PARAMS, "string" }
 };
 
 int tool_def_count(void) { return (int)(sizeof DEFS / sizeof DEFS[0]); }
-const TOOL_DEF *tool_def_at(int i) { return (i >= 0 && i < tool_def_count()) ? &DEFS[i] : 0; }
 const TOOL_DEF *tool_find(const char *name) {
   if(!name) return 0;
   for(int i = 0; i < tool_def_count(); i++) if(!strcmp(DEFS[i].name, name)) return &DEFS[i];
@@ -145,10 +152,6 @@ int tool_custom_count(void) {
   return a ? (int)json_object_array_length(a) : 0;
 }
 
-int tool_is_builtin(const char *name) {
-  return name && tool_find(name) != 0;
-}
-
 static int tool_build_schema_append_custom(json_object *arr) {
   json_object *cust = tool_custom_array(0);
   int added = 0;
@@ -177,6 +180,7 @@ json_object *tool_build_schema(void) {
   json_object *arr = json_object_new_array();
   for(int i = 0; i < tool_def_count(); i++) {
     const TOOL_DEF *d = &DEFS[i];
+    if(!strcmp(d->name, "recall") && !tuck_has_compaction()) continue;
     json_object *params = json_tokener_parse(d->params_json);
     if(!params) params = json_object_new_object();
     json_object *fn = json_object_new_object();
@@ -195,7 +199,11 @@ json_object *tool_build_schema(void) {
 int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out) {
   *defs_out = 0; *owned_params_out = 0;
   int nb = 0;
-  for(int i = 0; i < tool_def_count(); i++) if(strcmp(DEFS[i].name, "codemode")) nb++;
+  for(int i = 0; i < tool_def_count(); i++) {
+    if(!strcmp(DEFS[i].name, "codemode")) continue;
+    if(!strcmp(DEFS[i].name, "recall") && !tuck_has_compaction()) continue;
+    nb++;
+  }
   int nc = tool_custom_count();
   int total = nb + nc;
   int alloc = total > 0 ? total : 1;
@@ -205,6 +213,7 @@ int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out) {
   int k = 0;
   for(int i = 0; i < tool_def_count(); i++) {
     if(!strcmp(DEFS[i].name, "codemode")) continue;
+    if(!strcmp(DEFS[i].name, "recall") && !tuck_has_compaction()) continue;
     defs[k++] = DEFS[i];
   }
   json_object *cust = tool_custom_array(0);
@@ -265,21 +274,16 @@ static void tok(TOOLRES *r, char *text) {
 /* ------------------------------------------------------------------------- */
 /* Shell execution (used by bash tool and REPL !cmd)                         */
 
-static int read_until(int fd, BUF *b, double deadline, int *status) {
-  char buf[65536];
-  *status = 0;
-  for(;;) {
-    if(IN) { *status = 1; return 0; }
-    if(deadline > 0 && now_mono() >= deadline) { *status = 2; return 0; }
-    fd_set fs; FD_ZERO(&fs); FD_SET(fd, &fs);
-    struct timeval tv = { 0, 100000 };
-    int r = select(fd + 1, &fs, 0, 0, &tv);
-    if(r > 0 && FD_ISSET(fd, &fs)) {
-      ssize_t n = read(fd, buf, sizeof buf);
-      if(n <= 0) return 0;
-      ba(b, buf, (size_t)n);
-    } else if(r < 0 && errno != EINTR) return 0;
+static int env_name_sensitive(const char *entry) {
+  const char *eq = strchr(entry, '=');
+  size_t n = eq ? (size_t)(eq - entry) : strlen(entry);
+  static const char *const pats[] = { "KEY", "SECRET", "TOKEN", "PASSWORD", 0 };
+  for(int i = 0; pats[i]; i++) {
+    size_t l = strlen(pats[i]);
+    for(size_t j = 0; j + l <= n; j++)
+      if(!strncasecmp(entry + j, pats[i], l)) return 1;
   }
+  return 0;
 }
 
 int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
@@ -300,14 +304,29 @@ int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
     dup2(f[1], 1);
     dup2(f[1], 2);
     close(f[1]);
-    execl(SH, SH, "-c", cmd, (char *)0);
+    extern char **environ;
+    char **envp = 0;
+    if(environ) {
+      size_t n = 0;
+      while(environ[n]) n++;
+      envp = malloc((n + 1) * sizeof *envp);
+      if(envp) {
+        size_t j = 0;
+        for(size_t i = 0; i < n; i++)
+          if(!env_name_sensitive(environ[i])) envp[j++] = environ[i];
+        envp[j] = 0;
+      }
+    }
+    char *const argv[] = { SH, "-c", (char *)cmd, 0 };
+    if(envp) execve(SH, argv, envp);
+    else execl(SH, SH, "-c", cmd, (char *)0);
     _exit(127);
   }
   setpgid(k, k);
   close(f[1]);
   double deadline = timeout_secs > 0 ? started + timeout_secs : 0;
   int st = 0;
-  read_until(f[0], &b, deadline, &st);
+  read_fd_until(f[0], &b, deadline, &st);
   close(f[0]);
   if(st == 1) {
     if(was_interrupted) *was_interrupted = 1;
@@ -472,7 +491,7 @@ static int count_occurrences(const char *hay, size_t hlen, const char *needle, s
   return count;
 }
 
-typedef struct { size_t start, oldlen, newlen; char *newtext; int idx; } EDIT_ITEM;
+typedef struct { const char *oldtext; size_t start, oldlen, newlen; char *newtext; int idx; } EDIT_ITEM;
 static int edit_cmp(const void *a, const void *b) {
   const EDIT_ITEM *x = a, *y = b;
   if(x->start < y->start) return -1;
@@ -489,83 +508,71 @@ static void tool_edit(json_object *args, TOOLRES *res) {
     json_object *p = json_tokener_parse(json_object_get_string(edits));
     if(p) { owned_edits = p; edits = p; }
   }
-  if(edits && json_object_get_type(edits) == json_type_object) {
-    if(G(edits, "oldText") && G(edits, "newText")) {
-      json_object *arr = json_object_new_array();
-      json_object_array_add(arr, json_object_get(edits));
-      owned_edits = arr;
-      edits = arr;
-    }
+  if(edits && json_object_get_type(edits) == json_type_object &&
+     G(edits, "oldText") && G(edits, "newText")) {
+    json_object *arr = json_object_new_array();
+    json_object_array_add(arr, json_object_get(edits));
+    if(owned_edits) json_object_put(owned_edits);
+    owned_edits = arr;
+    edits = arr;
   }
   /* Legacy single-edit form: path + oldText + newText. */
-  json_object *legacy_arr = 0;
   if((!edits || json_object_get_type(edits) != json_type_array) && GS(args, "oldText") && GS(args, "newText")) {
-    legacy_arr = json_object_new_array();
     json_object *e = json_object_new_object();
     A(e, "oldText", S(GS(args, "oldText")));
     A(e, "newText", S(GS(args, "newText")));
-    json_object_array_add(legacy_arr, e);
-    edits = legacy_arr;
+    if(owned_edits) json_object_put(owned_edits);
+    owned_edits = json_object_new_array();
+    json_object_array_add(owned_edits, e);
+    edits = owned_edits;
   }
   if(!edits || json_object_get_type(edits) != json_type_array || json_object_array_length(edits) == 0) {
     terr(res, "Edit tool input is invalid. edits must contain at least one replacement.");
     if(owned_edits) json_object_put(owned_edits);
-    if(legacy_arr) json_object_put(legacy_arr);
     return;
   }
   size_t n_edits = json_object_array_length(edits);
   EDIT_ITEM *items = calloc(n_edits, sizeof *items);
+  BUF norm; bg(&norm);
+  char *raw = 0;
   int fail = 0;
   for(size_t i = 0; i < n_edits; i++) {
     json_object *e = json_object_array_get_idx(edits, (int)i);
     const char *ot = GS(e, "oldText"), *nt = GS(e, "newText");
     if(!ot || !nt) { terr(res, "edit: edits[%zu] must have string oldText and newText", i); fail = 1; break; }
     if(!*ot) { terr(res, "edit: edits[%zu].oldText must not be empty", i); fail = 1; break; }
+    items[i].oldtext = ot;
     items[i].newtext = xstrdup(nt);
     items[i].oldlen = strlen(ot);
     items[i].newlen = strlen(nt);
     items[i].idx = (int)i;
-    items[i].start = 0;
-    /* stash oldText pointer via a temporary field? store in newtext? Better re-fetch during match. */
-  }
-  if(fail) {
-    for(size_t i = 0; i < n_edits; i++) free(items[i].newtext);
-    free(items);
-    if(owned_edits) json_object_put(owned_edits);
-    if(legacy_arr) json_object_put(legacy_arr);
-    return;
   }
   size_t raw_len = 0; int e = 0;
-  char *raw = read_file_all(path, &raw_len, &e);
-  if(!raw) {
-    terr(res, "Could not edit file: %s: %s", path, strerror(e));
-    for(size_t i = 0; i < n_edits; i++) free(items[i].newtext);
-    free(items);
-    if(owned_edits) json_object_put(owned_edits);
-    if(legacy_arr) json_object_put(legacy_arr);
-    return;
+  if(!fail) {
+    raw = read_file_all(path, &raw_len, &e);
+    if(!raw) { terr(res, "Could not edit file: %s: %s", path, strerror(e)); fail = 1; }
   }
-  int has_bom = raw_len >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF;
-  const char *content = raw + (has_bom ? 3 : 0);
-  size_t clen = raw_len - (has_bom ? 3 : 0);
-  int had_crlf = 0;
-  for(size_t i = 0; i + 1 < clen; i++) if(content[i] == '\r' && content[i + 1] == '\n') { had_crlf = 1; break; }
-  BUF norm; bg(&norm);
-  for(size_t i = 0; i < clen; i++) {
-    if(content[i] == '\r' && i + 1 < clen && content[i + 1] == '\n') continue;
-    ba(&norm, content + i, 1);
-  }
-  const char *ncontent = norm.p ? norm.p : "";
-  size_t nlen = norm.n;
-  for(size_t i = 0; i < n_edits; i++) {
-    json_object *eobj = json_object_array_get_idx(edits, (int)i);
-    const char *ot = GS(eobj, "oldText");
-    size_t olen = strlen(ot), first = 0;
-    int cnt = count_occurrences(ncontent, nlen, ot, olen, &first);
-    if(cnt == 0) { terr(res, "edit: edits[%zu].oldText not found in %s", i, path); fail = 1; break; }
-    if(cnt > 1) { terr(res, "edit: edits[%zu].oldText matches %d places in %s; make it unique", i, cnt, path); fail = 1; break; }
-    items[i].start = first;
-    items[i].oldlen = olen;
+  int has_bom = 0, had_crlf = 0;
+  const char *ncontent = "";
+  size_t nlen = 0;
+  if(!fail) {
+    has_bom = raw_len >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF;
+    const char *content = raw + (has_bom ? 3 : 0);
+    size_t clen = raw_len - (has_bom ? 3 : 0);
+    for(size_t i = 0; i + 1 < clen; i++) if(content[i] == '\r' && content[i + 1] == '\n') { had_crlf = 1; break; }
+    for(size_t i = 0; i < clen; i++) {
+      if(content[i] == '\r' && i + 1 < clen && content[i + 1] == '\n') continue;
+      ba(&norm, content + i, 1);
+    }
+    ncontent = norm.p ? norm.p : "";
+    nlen = norm.n;
+    for(size_t i = 0; i < n_edits; i++) {
+      size_t first = 0;
+      int cnt = count_occurrences(ncontent, nlen, items[i].oldtext, items[i].oldlen, &first);
+      if(cnt == 0) { terr(res, "edit: edits[%zu].oldText not found in %s", i, path); fail = 1; break; }
+      if(cnt > 1) { terr(res, "edit: edits[%zu].oldText matches %d places in %s; make it unique", i, cnt, path); fail = 1; break; }
+      items[i].start = first;
+    }
   }
   if(!fail) {
     qsort(items, n_edits, sizeof *items, edit_cmp);
@@ -597,7 +604,6 @@ static void tool_edit(json_object *args, TOOLRES *res) {
     bfree(&out);
     if(write_file_all(path, final.p ? final.p : "", final.n, 0) != 0) {
       terr(res, "Could not edit file: %s: %s", path, strerror(errno));
-      fail = 1;
     } else {
       BUF msg; bg(&msg);
       bf(&msg, "Successfully replaced %zu block(s) in %s.", n_edits, path);
@@ -610,7 +616,6 @@ static void tool_edit(json_object *args, TOOLRES *res) {
   for(size_t i = 0; i < n_edits; i++) free(items[i].newtext);
   free(items);
   if(owned_edits) json_object_put(owned_edits);
-  if(legacy_arr) json_object_put(legacy_arr);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -634,29 +639,28 @@ static int has_upper(const char *s) {
 }
 static int smart_icase(const char *pat) { return !has_upper(pat); }
 
-static int glob_match(const char *pat, const char *str, int icase);
-static int glob_match_impl(const char *pat, const char *str, int icase) {
+static int glob_match(const char *pat, const char *str, int icase) {
   while(*pat) {
     if(pat[0] == '*' && pat[1] == '*') {
       while(*pat == '*') pat++;
       if(*pat == '/') {
         pat++;
-        if(glob_match_impl(pat, str, icase)) return 1;
+        if(glob_match(pat, str, icase)) return 1;
         for(const char *p = str; *p; p++) {
-          if(*p == '/' && glob_match_impl(pat, p + 1, icase)) return 1;
+          if(*p == '/' && glob_match(pat, p + 1, icase)) return 1;
         }
         return 0;
       }
       if(!*pat) return 1;
       for(const char *p = str;; p++) {
-        if(glob_match_impl(pat, p, icase)) return 1;
+        if(glob_match(pat, p, icase)) return 1;
         if(!*p) break;
       }
       return 0;
     } else if(pat[0] == '*') {
       pat++;
       for(const char *p = str;; p++) {
-        if(glob_match_impl(pat, p, icase)) return 1;
+        if(glob_match(pat, p, icase)) return 1;
         if(!*p || *p == '/') break;
       }
       return 0;
@@ -693,10 +697,6 @@ static int glob_match_impl(const char *pat, const char *str, int icase) {
   }
   return *str == 0;
 }
-static int glob_match(const char *pat, const char *str, int icase) {
-  return glob_match_impl(pat, str, icase);
-}
-
 static void ignore_load(IGNORE_STACK *st, const char *dir_full, const char *dir_rel) {
   char *gp = path_join(dir_full, ".gitignore");
   size_t len = 0; int e = 0;
@@ -770,13 +770,13 @@ static int ignore_match(const IGNORE_STACK *st, const char *rel, int is_dir) {
   return ignored;
 }
 
-typedef struct { char *name; int is_dir; } ENTRY;
+typedef struct { char *name; int is_dir; int ok; } ENTRY;
 static int entry_cmp(const void *a, const void *b) {
   const ENTRY *x = a, *y = b;
   int c = strcasecmp(x->name, y->name);
   return c ? c : strcmp(x->name, y->name);
 }
-static int list_dir_sorted(const char *path, ENTRY **out, size_t *count) {
+static int list_dir_sorted(const char *path, int follow, ENTRY **out, size_t *count) {
   DIR *d = opendir(path);
   if(!d) return -1;
   ENTRY *v = 0; size_t n = 0, cap = 0;
@@ -786,14 +786,17 @@ static int list_dir_sorted(const char *path, ENTRY **out, size_t *count) {
     if(n == cap) { cap = cap ? cap * 2 : 32; v = realloc(v, cap * sizeof *v); }
     v[n].name = xstrdup(de->d_name);
     v[n].is_dir = 0;
+    v[n].ok = 0;
     n++;
   }
   closedir(d);
   for(size_t i = 0; i < n; i++) {
     char *full = path_join(path, v[i].name);
     struct stat st;
-    if(lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) v[i].is_dir = 1;
-    /* Follow symlink to a directory only for ls display, never for traversal. */
+    if((follow ? stat(full, &st) : lstat(full, &st)) == 0) {
+      v[i].ok = 1;
+      v[i].is_dir = S_ISDIR(st.st_mode);
+    }
     free(full);
   }
   qsort(v, n, sizeof *v, entry_cmp);
@@ -806,17 +809,13 @@ static void free_entries(ENTRY *v, size_t n) {
 }
 
 typedef int (*WALK_CB)(const char *rel, const char *full, int is_dir, void *ud);
-typedef struct {
-  WALK_CB cb;
-  void *ud;
-} WALK_CTX;
 
 static int walk_dir_rec(const char *root_full, const char *rel, IGNORE_STACK *ign, WALK_CB cb, void *ud) {
   char *full = *rel ? path_join(root_full, rel) : xstrdup(root_full);
   size_t mark = ign->n;
   ignore_load(ign, full, rel);
   ENTRY *ents = 0; size_t n = 0;
-  if(list_dir_sorted(full, &ents, &n) != 0) {
+  if(list_dir_sorted(full, 0, &ents, &n) != 0) {
     free(full);
     ignore_trim(ign, mark);
     return 0;
@@ -826,9 +825,7 @@ static int walk_dir_rec(const char *root_full, const char *rel, IGNORE_STACK *ig
     if(!strcmp(ents[i].name, ".git")) continue;
     char *crel = *rel ? path_join(rel, ents[i].name) : xstrdup(ents[i].name);
     char *cfull = path_join(full, ents[i].name);
-    struct stat st;
-    int is_dir = 0;
-    if(lstat(cfull, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = 1;
+    int is_dir = ents[i].is_dir;
     if(ignore_match(ign, crel, is_dir)) {
       free(crel); free(cfull); continue;
     }
@@ -853,6 +850,31 @@ static int walk_tree(const char *root, WALK_CB cb, void *ud) {
 /* ------------------------------------------------------------------------- */
 /* ls / find / grep                                                          */
 
+/* Truncate body to DEFAULT_MAX_BYTES and append the bracketed limit notice. */
+static char *finish_head_limited(BUF *body, const char *limit_notice) {
+  TRUNC tr;
+  truncate_head(body->p ? body->p : "", body->n, INT_MAX, DEFAULT_MAX_BYTES, &tr);
+  bfree(body);
+  BUF out; bg(&out);
+  ba(&out, tr.content, tr.len);
+  int any_notice = 0;
+  if((limit_notice && *limit_notice) || tr.truncated) {
+    ba(&out, "\n\n[", 3);
+    if(limit_notice && *limit_notice) {
+      bs(&out, limit_notice);
+      any_notice = 1;
+    }
+    if(tr.truncated) {
+      if(any_notice) bs(&out, ". ");
+      char sz[32]; format_size(DEFAULT_MAX_BYTES, sz, sizeof sz);
+      bf(&out, "%s limit reached", sz);
+    }
+    ba(&out, "]", 1);
+  }
+  trunc_free(&tr);
+  return out.p ? out.p : xstrdup("");
+}
+
 static void tool_ls(json_object *args, TOOLRES *res) {
   const char *path = GS(args, "path");
   if(!path || !*path) path = ".";
@@ -860,63 +882,32 @@ static void tool_ls(json_object *args, TOOLRES *res) {
   if(limit < 1) limit = 1;
   if(!path_exists(path)) { terr(res, "Path not found: %s", path); return; }
   if(!path_is_dir(path)) { terr(res, "Not a directory: %s", path); return; }
-  DIR *d = opendir(path);
-  if(!d) { terr(res, "Cannot read directory: %s: %s", path, strerror(errno)); return; }
-  typedef struct { char *name; int is_dir; } LE;
-  LE *v = 0; size_t n = 0, cap = 0;
-  struct dirent *de;
-  while((de = readdir(d))) {
-    if(!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-    if(n == cap) { cap = cap ? cap * 2 : 64; v = realloc(v, cap * sizeof *v); }
-    v[n].name = xstrdup(de->d_name);
-    v[n].is_dir = 0;
-    n++;
+  ENTRY *v = 0; size_t n = 0;
+  if(list_dir_sorted(path, 1, &v, &n) != 0) {
+    terr(res, "Cannot read directory: %s: %s", path, strerror(errno));
+    return;
   }
-  closedir(d);
-  qsort(v, n, sizeof *v, entry_cmp);
   BUF out; bg(&out);
   int shown = 0;
   int entry_limit_reached = 0;
   for(size_t i = 0; i < n; i++) {
     if(shown >= limit) { entry_limit_reached = 1; break; }
-    char *full = path_join(path, v[i].name);
-    struct stat st;
-    if(stat(full, &st) != 0) { free(full); continue; }
-    int isdir = S_ISDIR(st.st_mode);
-    free(full);
+    if(!v[i].ok) continue;
     if(shown > 0) ba(&out, "\n", 1);
     bs(&out, v[i].name);
-    if(isdir) ba(&out, "/", 1);
+    if(v[i].is_dir) ba(&out, "/", 1);
     shown++;
   }
-  for(size_t i = 0; i < n; i++) free(v[i].name);
-  free(v);
+  free_entries(v, n);
   if(shown == 0) {
     bfree(&out);
     tok(res, xstrdup("(empty directory)"));
     return;
   }
-  TRUNC tr;
-  truncate_head(out.p, out.n, INT_MAX, DEFAULT_MAX_BYTES, &tr);
-  bfree(&out);
-  BUF final; bg(&final);
-  ba(&final, tr.content, tr.len);
-  int any_notice = 0;
-  if(entry_limit_reached || tr.truncated) {
-    ba(&final, "\n\n[", 3);
-    if(entry_limit_reached) {
-      bf(&final, "%d entries limit reached. Use limit=%d for more", limit, limit * 2);
-      any_notice = 1;
-    }
-    if(tr.truncated) {
-      if(any_notice) bs(&final, ". ");
-      char sz[32]; format_size(DEFAULT_MAX_BYTES, sz, sizeof sz);
-      bf(&final, "%s limit reached", sz);
-    }
-    ba(&final, "]", 1);
-  }
-  trunc_free(&tr);
-  tok(res, final.p ? final.p : xstrdup(""));
+  char notice[128] = "";
+  if(entry_limit_reached)
+    snprintf(notice, sizeof notice, "%d entries limit reached. Use limit=%d for more", limit, limit * 2);
+  tok(res, finish_head_limited(&out, notice));
 }
 
 typedef struct {
@@ -924,7 +915,6 @@ typedef struct {
   char **matches;
   size_t n, cap;
   size_t max_keep;
-  int stop_early;
 } FIND_CTX;
 static int find_cb(const char *rel, const char *full, int is_dir, void *ud) {
   (void)full;
@@ -946,7 +936,7 @@ static int find_cb(const char *rel, const char *full, int is_dir, void *ud) {
       if(c->n == c->cap) { c->cap = c->cap ? c->cap * 2 : 128; c->matches = realloc(c->matches, c->cap * sizeof *c->matches); }
       c->matches[c->n++] = xstrdup(rel);
     }
-    if(c->n >= c->max_keep) { c->stop_early = 1; return 1; }
+    if(c->n >= c->max_keep) return 1;
   }
   return 0;
 }
@@ -980,32 +970,17 @@ static void do_find(json_object *args, TOOLRES *res) {
     if(i > 0) ba(&out, "\n", 1);
     bs(&out, c.matches[i]);
   }
-  TRUNC tr;
-  truncate_head(out.p, out.n, INT_MAX, DEFAULT_MAX_BYTES, &tr);
-  bfree(&out);
-  BUF final; bg(&final);
-  ba(&final, tr.content, tr.len);
-  int any_notice = 0;
-  if(limit_reached || tr.truncated) {
-    ba(&final, "\n\n[", 3);
-    if(limit_reached) { bf(&final, "%d results limit reached", limit); any_notice = 1; }
-    if(tr.truncated) {
-      if(any_notice) bs(&final, ". ");
-      char sz[32]; format_size(DEFAULT_MAX_BYTES, sz, sizeof sz);
-      bf(&final, "%s limit reached", sz);
-    }
-    ba(&final, "]", 1);
-  }
-  trunc_free(&tr);
+  char notice[64] = "";
+  if(limit_reached) snprintf(notice, sizeof notice, "%d results limit reached", limit);
+  char *text = finish_head_limited(&out, notice);
   for(size_t i = 0; i < c.n; i++) free(c.matches[i]);
   free(c.matches);
-  tok(res, final.p ? final.p : xstrdup(""));
+  tok(res, text);
 }
 
 typedef struct {
   regex_t re;
   const char *glob;
-  const char *root;
   int is_dir_search;
   int context;
   int limit;
@@ -1038,13 +1013,13 @@ static int grep_filter_glob(const char *glob, const char *rel) {
   return glob_match(p, base, icase);
 }
 
-static int grep_file(GREP_CTX *g, const char *full, const char *rel) {
-  if(!grep_filter_glob(g->glob, rel)) return 0;
+static void grep_file(GREP_CTX *g, const char *full, const char *rel) {
+  if(!grep_filter_glob(g->glob, rel)) return;
   size_t len = 0; int e = 0;
   char *data = read_file_all(full, &len, &e);
-  if(!data) return 0;
+  if(!data) return;
   /* Skip binary files, like ripgrep. */
-  if(memchr(data, 0, len)) { free(data); return 0; }
+  if(memchr(data, 0, len)) { free(data); return; }
   char *display;
   if(g->is_dir_search) display = xstrdup(rel);
   else display = path_basename(rel);
@@ -1059,8 +1034,7 @@ static int grep_file(GREP_CTX *g, const char *full, const char *rel) {
     char *nl = memchr(p, '\n', (size_t)(end - p));
     size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
     char *s = p;
-    if(ll && s[ll - 1] == '\r') s[--ll] = 0;
-    else if(nl) *nl = 0;
+    if(ll && s[ll - 1] == '\r') s[ll - 1] = 0;
     if(nl) *nl = 0;
     if(nlines == cap) { cap = cap ? cap * 2 : 64; lines = realloc(lines, cap * sizeof *lines); }
     lines[nlines].s = s; lines[nlines].no = lineno;
@@ -1102,7 +1076,6 @@ static int grep_file(GREP_CTX *g, const char *full, const char *rel) {
   free(lines);
   free(display);
   free(data);
-  return 0;
 }
 static int grep_cb(const char *rel, const char *full, int is_dir, void *ud) {
   GREP_CTX *g = ud;
@@ -1134,7 +1107,6 @@ static void tool_grep(json_object *args, TOOLRES *res) {
   } else bs(&pat, pattern);
   GREP_CTX g = {0};
   g.glob = glob;
-  g.root = path;
   g.context = context;
   g.limit = limit;
   int flags = REG_EXTENDED | (ignore_case ? REG_ICASE : 0);
@@ -1160,27 +1132,10 @@ static void tool_grep(json_object *args, TOOLRES *res) {
     tok(res, xstrdup("No matches found"));
     return;
   }
-  TRUNC tr;
-  truncate_head(g.out.p, g.out.n, INT_MAX, DEFAULT_MAX_BYTES, &tr);
-  bfree(&g.out);
-  BUF final; bg(&final);
-  ba(&final, tr.content, tr.len);
-  int any_notice = 0;
-  if(g.more_matches || tr.truncated) {
-    ba(&final, "\n\n[", 3);
-    if(g.more_matches) {
-      bf(&final, "%d matches limit reached. Use limit=%d for more", limit, limit * 2);
-      any_notice = 1;
-    }
-    if(tr.truncated) {
-      if(any_notice) bs(&final, ". ");
-      char sz[32]; format_size(DEFAULT_MAX_BYTES, sz, sizeof sz);
-      bf(&final, "%s limit reached", sz);
-    }
-    ba(&final, "]", 1);
-  }
-  trunc_free(&tr);
-  tok(res, final.p ? final.p : xstrdup(""));
+  char notice[128] = "";
+  if(g.more_matches)
+    snprintf(notice, sizeof notice, "%d matches limit reached. Use limit=%d for more", limit, limit * 2);
+  tok(res, finish_head_limited(&g.out, notice));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1311,20 +1266,6 @@ static int valid_tool_name(const char *s) {
   return 1;
 }
 
-static void normalized_tool_name(const char *s, char *out, size_t n) {
-  size_t j = 0;
-  for(; *s && j + 1 < n; s++) {
-    if(isalnum((unsigned char)*s)) out[j++] = (char)tolower((unsigned char)*s);
-  }
-  out[j] = 0;
-}
-
-static json_object *json_clone_obj(json_object *o) {
-  if(!o) return 0;
-  const char *s = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN);
-  return s ? json_tokener_parse(s) : 0;
-}
-
 static void tool_define_tool(json_object *args, TOOLRES *res) {
   const char *name = GS(args, "name");
   const char *desc = GS(args, "description");
@@ -1340,10 +1281,10 @@ static void tool_define_tool(json_object *args, TOOLRES *res) {
   for(const char *p = code; *p; p++) if(!isspace((unsigned char)*p)) { nonblank = 1; break; }
   if(!nonblank) { terr(res, "define_tool: \"code\" must not be blank"); return; }
   char norm[128];
-  normalized_tool_name(name, norm, sizeof norm);
+  normalize_name(name, norm, sizeof norm);
   for(int i = 0; i < tool_def_count(); i++) {
     char bn[128];
-    normalized_tool_name(DEFS[i].name, bn, sizeof bn);
+    normalize_name(DEFS[i].name, bn, sizeof bn);
     if(!strcmp(norm, bn)) {
       terr(res, "define_tool: \"%s\" conflicts with built-in tool \"%s\"", name, DEFS[i].name);
       return;
@@ -1355,7 +1296,7 @@ static void tool_define_tool(json_object *args, TOOLRES *res) {
     const char *on = d ? GS(d, "name") : 0;
     if(!on || !strcmp(on, name)) continue;
     char cn[128];
-    normalized_tool_name(on, cn, sizeof cn);
+    normalize_name(on, cn, sizeof cn);
     if(!strcmp(cn, norm)) {
       terr(res, "define_tool: \"%s\" conflicts with existing tool \"%s\"", name, on);
       return;
@@ -1368,8 +1309,7 @@ static void tool_define_tool(json_object *args, TOOLRES *res) {
       terr(res, "define_tool: \"parameters\" must be a JSON Schema object");
       return;
     }
-    params = json_clone_obj(pin);
-    if(!params) { terr(res, "define_tool: cannot copy parameters schema"); return; }
+    params = json_object_get(pin);
     json_object *tv = G(params, "type");
     if(tv) {
       if(json_object_get_type(tv) != json_type_string || strcmp(json_object_get_string(tv), "object")) {
@@ -1435,6 +1375,10 @@ int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, 
     else if(!strcmp(name, "ls")) tool_ls(args, res);
     else if(!strcmp(name, "define_tool")) tool_define_tool(args, res);
     else if(!strcmp(name, "codemode")) run_codemode_tool(args, res);
+    else if(!strcmp(name, "recall")) {
+      if(!tuck_has_compaction()) terr(res, "No compacted history; recall is only available after context compaction.");
+      else tuck_recall_tool(args, res);
+    }
   } else {
     run_custom_tool(custom, args, res, deadline);
   }

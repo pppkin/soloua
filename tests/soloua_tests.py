@@ -6,6 +6,8 @@ Usage: python3 tests/soloua_tests.py [path-to-soloua]
 import atexit
 import json
 import os
+import pty
+import select
 import shutil
 import signal
 import subprocess
@@ -41,17 +43,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.endswith("/models"):
-            self._send(200, {"object": "list", "data": self.server.models})
+            if self.server.models_status != 200:
+                self._send(self.server.models_status, {"error": self.server.models_error})
+            else:
+                self._send(200, {"object": "list", "data": self.server.models})
         else:
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(n) if n else b""
+        if self.server.post_status != 200:
+            self._send(self.server.post_status, {"error": self.server.post_error})
+            return
         try:
             obj = json.loads(raw.decode())
         except Exception:
             obj = {"raw": raw.decode(errors="replace")}
+        self.server.post_headers.append({k.lower(): v for k, v in self.headers.items()})
         self.server.requests.append(obj)
         i = self.server.index
         self.server.index += 1
@@ -68,11 +77,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server:
-    def __init__(self, responses=None, models=None):
+    def __init__(self, responses=None, models=None, models_status=200, models_error="models unavailable",
+                 post_status=200, post_error="chat unavailable"):
         self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.responses = responses or []
-        self.httpd.models = models or [{"id": "mock/model"}, {"id": "mock/other"}]
+        self.httpd.models = models if models is not None else [{"id": "mock/model"}, {"id": "mock/other"}]
+        self.httpd.models_status = models_status
+        self.httpd.models_error = models_error
+        self.httpd.post_status = post_status
+        self.httpd.post_error = post_error
         self.httpd.requests = []
+        self.httpd.post_headers = []
         self.httpd.index = 0
         self.thread = threading.Thread(target=lambda: self.httpd.serve_forever(poll_interval=0.02), daemon=True)
         self.thread.start()
@@ -84,6 +99,10 @@ class Server:
     @property
     def requests(self):
         return self.httpd.requests
+
+    @property
+    def post_headers(self):
+        return self.httpd.post_headers
 
     def close(self):
         self.httpd.shutdown()
@@ -146,8 +165,14 @@ def run(responses, args=None, files=None, env=None, input_text=None, workdir=Non
     e["SOLOUA_API_KEY"] = "test"
     e["NO_COLOR"] = "1"
     e["SOLOUA_TMPDIR"] = scratch
+    # Isolate tests from a real user config unless the test opts in.
+    e["SOLOUA_CONFIG"] = os.path.join(scratch, "no-such-config")
     if env:
-        e.update(env)
+        for k, v in env.items():
+            if v is None:
+                e.pop(k, None)
+            else:
+                e[k] = v
     argv = [BIN] + (args if args is not None else ["go"])
     try:
         p = subprocess.run(argv, cwd=d, env=e, input=input_text, capture_output=True,
@@ -180,6 +205,57 @@ def cm(code, **kw):
     r = run([tool_call("codemode", {"code": code}), {"role": "assistant", "content": "final"}], **kw)
     r["result"] = last_tool(r)
     return r
+
+
+def run_pty(input_bytes, timeout=10):
+    d = make_workdir()
+    scratch = tempfile.mkdtemp(prefix="soloua-test-tmp-")
+    TMP_ROOTS.append(scratch)
+    e = os.environ.copy()
+    e["NO_COLOR"] = "1"
+    e["SOLOUA_TMPDIR"] = scratch
+    e["SOLOUA_CONFIG"] = os.path.join(scratch, "no-such-config")
+    e["SOLOUA_ENDPOINT"] = "http://127.0.0.1:1/api"
+    e["SOLOUA_API_KEY"] = "test"
+    e["TERM"] = "xterm"
+    master, slave = pty.openpty()
+    p = subprocess.Popen([BIN], cwd=d, env=e, stdin=slave, stdout=slave, stderr=slave,
+                         close_fds=True)
+    os.close(slave)
+    out = b""
+
+    def drain(deadline):
+        nonlocal out
+        while time.time() < deadline:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if not r:
+                break
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                return
+            if not chunk:
+                return
+            out += chunk
+
+    start = time.time()
+    while b"> " not in out and time.time() - start < 3:
+        drain(time.time() + 0.1)
+    os.write(master, input_bytes)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        drain(time.time() + 0.1)
+        if p.poll() is not None:
+            drain(time.time() + 0.2)
+            break
+    if p.poll() is None:
+        p.kill()
+    rc = p.wait()
+    try:
+        os.close(master)
+    except OSError:
+        pass
+    return {"out": out.decode(errors="replace"), "rc": rc}
 
 
 def session(r):
@@ -225,6 +301,127 @@ def test_schemas_and_provider():
     contains(r["out"], "hello", "assistant content printed")
 
 
+def test_client_identity_headers():
+    srv = Server([tool_call("bash", {"command": "true"}),
+                  {"role": "assistant", "content": "ok"}])
+    r = run(None, server=srv)
+    srv.close()
+    check(len(r["requests"]) == 2, "tool loop sends two requests", str(len(r["requests"])))
+    h0, h1 = r["server"].post_headers[0], r["server"].post_headers[1]
+    ua = h0.get("user-agent", "")
+    check(ua == "soloua/1.0", "User-Agent identifies client", ua)
+    check(not ua.lower().startswith("curl/"), "User-Agent is not libcurl default", ua)
+    sid = h0.get("x-opencode-session")
+    check(bool(sid), "x-opencode-session present", str(h0))
+    check(h1.get("x-opencode-session") == sid, "session id stable within a turn", str(h1))
+    check("session_id" not in r["requests"][0], "session id not leaked into request body")
+    check(session(r).get("session_id") == sid, "session id persisted in session file",
+          str(session(r).get("session_id")))
+    # Resuming the same session keeps the id.
+    srv2 = Server([{"role": "assistant", "content": "again"}])
+    r2 = run(None, server=srv2, workdir=r["dir"])
+    srv2.close()
+    check(r2["server"].post_headers[0].get("x-opencode-session") == sid,
+          "resumed conversation keeps session id")
+    check("session_id" not in r2["requests"][0], "resumed request body omits session id")
+    # /clear starts a new conversation with a fresh id.
+    srv3 = Server([{"role": "assistant", "content": "fresh"}])
+    r3 = run(None, args=[], server=srv3, workdir=r["dir"], input_text="/clear\nhi\n/quit\n")
+    srv3.close()
+    sid3 = session(r3).get("session_id")
+    check(bool(sid3) and sid3 != sid, "/clear rotates session id", f"{sid} -> {sid3}")
+    check(r3["server"].post_headers[0].get("x-opencode-session") == sid3,
+          "new session id sent after /clear")
+
+
+def test_client_header_config():
+    srv = Server([{"role": "assistant", "content": "ok"}])
+    r = run(None, server=srv, env={
+        "SOLOUA_USER_AGENT": "my-coding-agent/2.0",
+        "SOLOUA_SESSION_HEADER": "x-custom-session",
+    })
+    srv.close()
+    h = r["server"].post_headers[0]
+    check(h.get("user-agent") == "my-coding-agent/2.0",
+          "SOLOUA_USER_AGENT configures User-Agent", str(h.get("user-agent")))
+    sid = session(r).get("session_id")
+    check(h.get("x-custom-session") == sid, "custom session header carries session id", str(h))
+    check("x-opencode-session" not in h, "default session header replaced", str(h))
+    # Empty header name disables sending the session header.
+    srv2 = Server([{"role": "assistant", "content": "ok"}])
+    r2 = run(None, server=srv2, env={"SOLOUA_SESSION_HEADER": ""})
+    srv2.close()
+    h2 = r2["server"].post_headers[0]
+    check("x-opencode-session" not in h2, "empty SOLOUA_SESSION_HEADER disables header", str(h2))
+    check(bool(session(r2).get("session_id")), "session id still persisted when header disabled")
+
+
+def test_default_endpoint_placeholder():
+    missing_cfg = os.path.join(make_workdir(), "missing.conf")
+    srv = Server([])
+    r = run(None, args=[], server=srv, input_text="/endpoint\n/quit\n",
+            env={"SOLOUA_ENDPOINT": None, "SOLOUA_CONFIG": missing_cfg})
+    srv.close()
+    contains(r["out"], "endpoint = https://example.com", "default endpoint is placeholder")
+    check("api.kilo.ai" not in r["out"] and "openrouter" not in r["out"],
+          "no third-party inference endpoint by default", r["out"])
+
+
+def test_config_file_all_settings():
+    d = make_workdir()
+    cfg_tmp = os.path.join(d, "cfg-tmp")
+    srv = Server([{"role": "assistant", "content": "cfg-ok"}])
+    cfg = os.path.join(d, "soloua.conf")
+    with open(cfg, "w") as f:
+        f.write(f"""# all supported config keys
+endpoint = http://127.0.0.1:{srv.port}/api
+api_key = cfg-secret
+model = cfg/model
+reasoning_effort = medium
+temperature = 0.25
+timeout = 9
+system_prompt = CFG_SYSTEM_PROMPT
+user_agent = cfg-agent/2.0
+session_header = x-cfg-session
+context_window = 32k
+reserve_tokens = 2048
+cut_at = 0.5
+tmpdir = {cfg_tmp}
+shell = /bin/sh
+no_color = true
+""")
+    unset = {k: None for k in [
+        "SOLOUA_ENDPOINT", "SOLOUA_API_KEY", "SOLOUA_MODEL", "SOLOUA_REASON",
+        "SOLOUA_TEMP", "SOLOUA_TIMEOUT", "SOLOUA_SYSPROMPT", "SOLOUA_TMPDIR",
+        "SOLOUA_USER_AGENT", "SOLOUA_SESSION_HEADER", "SOLOUA_CONTEXT_WINDOW",
+        "SOLOUA_RESERVE_TOKENS", "SOLOUA_CUT_AT", "SOLOUA_SHELL",
+    ]}
+    unset["SOLOUA_CONFIG"] = cfg
+    r = run(None, server=srv, workdir=d, env=unset)
+    srv.close()
+    check(r["rc"] == 0, "config-driven run exits 0", r)
+    req = r["requests"][0]
+    check(req.get("model") == "cfg/model", "config sets model", str(req.get("model")))
+    check(req.get("reasoning_effort") == "medium", "config sets reasoning_effort",
+          str(req.get("reasoning_effort")))
+    check(req.get("temperature") == 0.25, "config sets temperature", str(req.get("temperature")))
+    check(req["messages"][0].get("content") == "CFG_SYSTEM_PROMPT", "config sets system_prompt",
+          str(req["messages"][0].get("content"))[:80])
+    h = r["server"].post_headers[0]
+    check(h.get("user-agent") == "cfg-agent/2.0", "config sets user_agent", str(h.get("user-agent")))
+    check(h.get("x-cfg-session") == session(r).get("session_id"), "config sets session_header", str(h))
+    check(h.get("authorization") == "Bearer cfg-secret", "config sets api_key",
+          str(h.get("authorization")))
+    check(os.path.isdir(cfg_tmp), "config sets tmpdir")
+    # Context settings from the same file are visible through /context.
+    srv2 = Server([])
+    r2 = run(None, args=[], server=srv2, workdir=d, input_text="/context\n/quit\n", env=unset)
+    srv2.close()
+    contains(r2["out"], "context_window = 32768 (config/env)", "config sets context_window")
+    contains(r2["out"], "reserve_tokens = 2048", "config sets reserve_tokens")
+    contains(r2["out"], "cut_at = 0.5", "config sets cut_at")
+
+
 def test_models_and_repl_commands():
     srv = Server([], models=[{"id": "mock/one"}, {"id": "mock/two"}])
     lines = "/help\n/api_key secret123\n/api_key\n/temperature 0.2\n/temperature\n/models\n!echo direct-2\n/quit\n"
@@ -240,6 +437,236 @@ def test_models_and_repl_commands():
     contains(r["out"], "mock/two", "/models lists second model")
     contains(r["out"], "direct-2", "!cmd runs shell directly")
     contains(r["out"], "[exit 0]", "!cmd reports exit marker")
+
+
+def test_model_and_reasoning_commands():
+    srv = Server([], models=[{"id": "mock/one", "context_length": 32000},
+                             {"id": "mock/two", "context_length": 64000}])
+    lines = ("/model\n/model mock/one\n/model\n"
+             "/reasoning\n/reasoning low\n/reasoning\n/reasoning_effort\n"
+             "/help\n/quit\n")
+    r = run(None, args=[], server=srv, input_text=lines,
+            env={"SOLOUA_MODEL": "mock/model", "SOLOUA_REASON": "high"})
+    srv.close()
+    check(r["rc"] == 0, "model/reasoning REPL exits 0", r)
+    contains(r["out"], "model = mock/one", "/model switches model")
+    contains(r["out"], "reasoning_effort = low", "/reasoning sets reasoning_effort")
+    contains(r["out"], "/model [id]", "/help lists /model")
+    contains(r["out"], "/reasoning [level]", "/help lists /reasoning")
+    s = session(r)
+    check(s.get("model") == "mock/one", "/model persisted in session", str(s.get("model")))
+    check(s.get("reasoning_effort") == "low", "/reasoning persisted in session",
+          str(s.get("reasoning_effort")))
+    # A later process resumes the session and sends the switched values.
+    srv2 = Server([{"role": "assistant", "content": "ok"}])
+    r2 = run(None, server=srv2, workdir=r["dir"],
+             env={"SOLOUA_MODEL": None, "SOLOUA_REASON": None})
+    srv2.close()
+    check(r2["rc"] == 0, "turn after switching exits 0", r2)
+    req = r2["requests"][0]
+    check(req.get("model") == "mock/one", "request uses switched model", str(req.get("model")))
+    check(req.get("reasoning_effort") == "low", "request uses switched reasoning_effort",
+          str(req.get("reasoning_effort")))
+    # Switching the model re-resolves the auto context window.
+    srv = Server([], models=[{"id": "mock/one", "context_length": 32000},
+                             {"id": "mock/two", "context_length": 64000}])
+    r = run(None, args=[], server=srv,
+            input_text="/context\n/model mock/two\n/context\n/quit\n",
+            env={"SOLOUA_MODEL": "mock/one"})
+    srv.close()
+    contains(r["out"], "context_window = 32000 (api)", "initial context window from /models")
+    contains(r["out"], "context_window = 64000 (api)", "context window refreshes after /model")
+
+
+def test_session_name_and_no_generic_params():
+    srv = Server([{"role": "assistant", "content": "ok"}])
+    r = run(None, args=[], server=srv,
+            input_text="/name\n/name demo-session\n/name\n/top_p 0.9\n/quit\n")
+    srv.close()
+    check(r["rc"] == 0, "name REPL exits 0", r)
+    contains(r["out"], "name = demo-session", "/name sets session name")
+    contains(r["out"], "unknown command: /top_p", "generic slash parameter is rejected")
+    s = session(r)
+    check(s.get("name") == "demo-session", "/name persisted in session", str(s.get("name")))
+    check("top_p" not in s, "rejected generic parameter not saved", str(s.get("top_p")))
+    # Session name is metadata and must not leak into provider requests.
+    srv2 = Server([{"role": "assistant", "content": "ok"}])
+    r2 = run(None, server=srv2, workdir=r["dir"])
+    srv2.close()
+    check(r2["rc"] == 0, "turn with named session exits 0", r2)
+    check("name" not in r2["requests"][0], "session name not sent to provider",
+          str(r2["requests"][0]))
+    # /clear starts a fresh conversation and clears the session name.
+    srv3 = Server([])
+    r3 = run(None, args=[], server=srv3, workdir=r["dir"], input_text="/clear\n/quit\n")
+    srv3.close()
+    check("name" not in session(r3), "/clear clears session name", str(session(r3).get("name")))
+
+
+def test_repl_command_completion():
+    r = run_pty(b"/he\t\n/quit\n")
+    check(r["rc"] == 0, "completion REPL exits 0", str(r["rc"]))
+    contains(r["out"], "/help ", "Tab completes /he to /help", r["out"][:300])
+    contains(r["out"], "Commands:", "completed command executes /help", r["out"][:500])
+    check("unknown command: /he" not in r["out"],
+          "incomplete /he was not executed as an unknown command", r["out"][:300])
+
+
+def test_context_agents_and_custom_commands():
+    d = make_workdir({
+        ".git/HEAD": "ref: refs/heads/main\n",
+        "AGENTS.md": "PROJECT_RULE_MARKER: always run tests.\n",
+        "config/AGENTS.md": "GLOBAL_RULE_MARKER: concise answers.\n",
+        "config/commands/fix.md": "---\ndescription: fix an issue\n---\nFix issue $ARGUMENTS carefully.\n",
+        ".soloua/commands/proj.md": "Project check for $ARGUMENTS.\n",
+    })
+    srv = Server([{"role": "assistant", "content": "one"},
+                  {"role": "assistant", "content": "two"}])
+    r = run(None, args=[], server=srv, workdir=d,
+            input_text="/help\n/fix 42\n/proj extra\n/quit\n",
+            env={"SOLOUA_CONFIG": os.path.join(d, "config", "config")})
+    srv.close()
+    req = r["requests"][0]
+    sysmsg = req["messages"][0]["content"]
+    contains(sysmsg, "cwd:", "system prompt includes cwd")
+    contains(sysmsg, "OS:", "system prompt includes OS")
+    contains(sysmsg, "shell:", "system prompt includes shell")
+    contains(sysmsg, "date:", "system prompt includes date")
+    contains(sysmsg, "git root:", "system prompt includes git root")
+    contains(sysmsg, d, "system prompt includes working directory path")
+    contains(sysmsg, "PROJECT_RULE_MARKER", "project AGENTS.md is loaded")
+    contains(sysmsg, "GLOBAL_RULE_MARKER", "global AGENTS.md is loaded")
+    contains(r["out"], "/fix", "/help lists custom user command")
+    contains(r["out"], "fix an issue", "/help shows custom command description")
+    users = [m["content"] for m in req["messages"] if m.get("role") == "user"]
+    contains(users[0], "Fix issue 42 carefully", "user command expands $ARGUMENTS")
+    req2 = r["requests"][1]
+    users2 = [m["content"] for m in req2["messages"] if m.get("role") == "user"]
+    contains(users2[-1], "Project check for extra", "project command is loaded and expanded")
+
+
+def test_usage_and_session_management():
+    srv = Server([{"role": "assistant", "content": "first answer"}])
+    r = run(None, args=[], server=srv, input_text="/name alpha\nhello\n/usage\n/quit\n")
+    srv.close()
+    contains(r["out"], "total_tokens = 15", "/usage reports accumulated total tokens")
+    contains(r["out"], "prompt_tokens = 10", "/usage reports prompt tokens")
+    contains(r["out"], "completion_tokens = 5", "/usage reports completion tokens")
+    s = session(r)
+    check(s.get("usage", {}).get("total_tokens") == 15, "usage persisted in session",
+          str(s.get("usage")))
+    old_id, old_name = s.get("session_id"), s.get("name")
+
+    # /new starts a fresh session and keeps the previous one in the session store.
+    srv = Server([])
+    r2 = run(None, args=[], server=srv, workdir=r["dir"],
+             input_text="/new beta\n/name\n/usage\n/quit\n")
+    srv.close()
+    contains(r2["out"], "New session started.", "/new starts a fresh session")
+    contains(r2["out"], "beta", "/new accepts a display name")
+    s2 = session(r2)
+    new_id = s2.get("session_id")
+    check(new_id and new_id != old_id, "/new rotates session id", f"{old_id} -> {new_id}")
+    check(s2.get("name") == "beta", "/new session name persisted", str(s2.get("name")))
+    check(len(s2.get("messages", [])) == 1, "/new leaves only the system message",
+          str([m.get("role") for m in s2.get("messages", [])]))
+    check("usage" not in s2, "/new resets usage totals", str(s2.get("usage")))
+
+    # /resume lists sessions and restores the old one with its history and usage.
+    r3 = run(None, args=[], server=Server([]), workdir=r["dir"],
+             input_text="/resume\n/resume alpha\n/name\n/usage\n/quit\n")
+    r3["server"].close()
+    contains(r3["out"], old_id, "/resume lists session ids")
+    contains(r3["out"], "Session resumed.", "/resume restores a session")
+    contains(r3["out"], "first answer", "/resume prints last assistant reply")
+    contains(r3["out"], "last user:", "/resume labels last user message")
+    contains(r3["out"], "total_tokens = 15", "/resume restores usage totals")
+    s3 = session(r3)
+    check(s3.get("session_id") == old_id, "/resume restores the original session id",
+          str(s3.get("session_id")))
+    check(any("hello" in m.get("content", "") for m in s3.get("messages", [])),
+          "/resume restores conversation history")
+
+    # /fork copies the session under a new id, leaving the original intact.
+    r4 = run(None, args=[], server=Server([]), workdir=r["dir"],
+             input_text="/fork gamma\n/name\n/quit\n")
+    r4["server"].close()
+    s4 = session(r4)
+    fork_id = s4.get("session_id")
+    check(fork_id and fork_id != old_id, "/fork creates a new session id", f"{old_id} -> {fork_id}")
+    check(s4.get("name") == "gamma", "/fork accepts a display name", str(s4.get("name")))
+    check(any("hello" in m.get("content", "") for m in s4.get("messages", [])),
+          "/fork keeps conversation history")
+    old_path = os.path.join(r["dir"], ".soloua_sessions", old_id + ".json")
+    check(os.path.isfile(old_path), "/fork leaves the original session archived", old_path)
+
+    # /export writes Markdown, JSON and HTML transcripts.
+    r5 = run(None, args=[], server=Server([]), workdir=r["dir"],
+             input_text="/export export.md\n/export export.json\n/export export.html\n/quit\n")
+    r5["server"].close()
+    md = open(os.path.join(r["dir"], "export.md")).read()
+    js = json.load(open(os.path.join(r["dir"], "export.json")))
+    html = open(os.path.join(r["dir"], "export.html")).read()
+    contains(md, "first answer", "/export Markdown contains transcript")
+    check(js.get("session_id") == fork_id, "/export JSON contains session", str(js.get("session_id")))
+    contains(html, "<html>", "/export HTML has document wrapper")
+    contains(html, "first answer", "/export HTML contains transcript")
+
+
+def test_tool_shell_scrubs_sensitive_env():
+    srv = Server([
+        tool_call("bash", {"command": "env | grep -E 'SOLOUA_API_KEY|MY_SECRET|MY_TOKEN' || echo CLEAN_ENV"}),
+        {"role": "assistant", "content": "done"},
+    ])
+    r = run(None, server=srv, env={
+        "SOLOUA_API_KEY": "supersecret-value",
+        "MY_SECRET": "hidden-secret",
+        "MY_TOKEN": "hidden-token",
+    })
+    srv.close()
+    out = last_tool(r)
+    check("CLEAN_ENV" in out and "supersecret" not in out and "hidden-secret" not in out
+          and "hidden-token" not in out, "tool shell scrubs sensitive environment variables", repr(out))
+
+
+def test_provider_errors_reported():
+    # /models failure surfaces status and body instead of printing nothing.
+    srv = Server([], models_status=404, models_error="no models here")
+    r = run(None, args=[], server=srv, input_text="/models\n/quit\n")
+    srv.close()
+    check(r["rc"] == 0, "REPL survives /models failure", r)
+    contains(r["out"], "provider error: GET", "/models failure names method")
+    contains(r["out"], "HTTP 404", "/models failure shows status")
+    contains(r["out"], "no models here", "/models failure shows response body")
+    # /models with a malformed success body also reports instead of staying silent.
+    srv = Server([], models=[])
+    r = run(None, args=[], server=srv, input_text="/models\n/quit\n")
+    srv.close()
+    contains(r["out"], "(no models)", "/models reports an empty model list")
+    # chat request failure surfaces status/body and exits 1.
+    srv = Server([], post_status=500, post_error="boom upstream")
+    r = run(None, server=srv)
+    srv.close()
+    check(r["rc"] == 1, "chat failure exits 1", str(r["rc"]))
+    contains(r["out"], "provider error: POST", "chat failure names method")
+    contains(r["out"], "HTTP 500", "chat failure shows status")
+    contains(r["out"], "boom upstream", "chat failure shows response body")
+    # auto context probing failure is surfaced, then falls back.
+    srv = Server([], models_status=503, models_error="models down")
+    r = run(None, args=[], server=srv, input_text="/context\n/quit\n",
+            env={"SOLOUA_MODEL": "mock/model"})
+    srv.close()
+    contains(r["out"], "provider error: GET", "context probe failure is surfaced")
+    contains(r["out"], "HTTP 503", "context probe failure shows status")
+    contains(r["out"], "context_window = 128000 (default)", "context probe still falls back")
+    # connection failure reports the curl reason.
+    srv = Server([])
+    dead_port = srv.port
+    srv.close()
+    r = run(None, env={"SOLOUA_ENDPOINT": f"http://127.0.0.1:{dead_port}/api"})
+    check(r["rc"] == 1, "connection failure exits 1", str(r["rc"]))
+    contains(r["out"], "provider error: POST", "connection failure names method")
+    contains(r["out"], "connect", "connection failure shows curl reason")
 
 
 def test_session_persistence_and_clear():
@@ -323,6 +750,9 @@ def test_read_edges():
         (tool_call("edit", {"path": "multi.txt", "edits": [{"oldText": "zzz", "newText": "X"}]}), "not found", "edit missing oldText"),
         (tool_call("edit", {"path": "multi.txt", "edits": [{"oldText": "foo foo", "newText": "X"}, {"oldText": "foo baz", "newText": "Y"}]}), "edits overlap", "edit rejects overlap"),
         (tool_call("edit", {"path": "multi.txt", "oldText": "baz", "newText": "Z"}), "Successfully replaced", "edit legacy single form"),
+        (tool_call("edit", {"path": "multi.txt", "edits": [{"oldText": "foo foo", "newText": "X"}]}), "Successfully replaced 1 block(s)", "edit edits array"),
+        (tool_call("edit", {"path": "multi.txt", "edits": '{"oldText":"foo foo","newText":"X"}'}), "Successfully replaced 1 block(s)", "edit edits as JSON object string"),
+        (tool_call("edit", {"path": "multi.txt", "edits": {"oldText": "foo foo", "newText": "X"}}), "Successfully replaced 1 block(s)", "edit edits as object"),
         (tool_call("write", {"path": "deep/new.txt", "content": "ok"}), "Successfully wrote", "write creates parent dirs"),
     ]
     for msg, needle, label in cases:
@@ -789,6 +1219,156 @@ def test_malformed_and_dead_rounds():
     contains(tool_messages(r)[0], "objarg", "object-form arguments accepted")
 
 
+def test_context_config_and_api():
+    # context_window auto: read from /models when available.
+    srv = Server([], models=[{"id": "mock/model", "context_length": 32000}])
+    r = run(None, args=[], server=srv, input_text="/context\n/quit\n",
+            env={"SOLOUA_MODEL": "mock/model"})
+    srv.close()
+    contains(r["out"], "context_window = 32000 (api)", "context_window fetched from models API")
+    # Fallback to 128K when the API has no context field.
+    srv = Server([], models=[{"id": "mock/model"}])
+    r = run(None, args=[], server=srv, input_text="/context\n/quit\n",
+            env={"SOLOUA_MODEL": "mock/model"})
+    srv.close()
+    contains(r["out"], "context_window = 128000 (default)", "context_window falls back to 128K")
+    # Config file: line-oriented key = value, # comments, k suffix; env overrides config.
+    d = make_workdir()
+    cfg = os.path.join(d, "soloua.conf")
+    with open(cfg, "w") as f:
+        f.write("# soloua config\ncontext_window = 64k\nreserve_tokens = 4096\ncut_at = 0.8\n")
+    srv = Server([])
+    r = run(None, args=[], server=srv, workdir=d, input_text="/context\n/quit\n",
+            env={"SOLOUA_CONFIG": cfg})
+    srv.close()
+    contains(r["out"], "context_window = 65536 (config/env)", "config file sets context_window")
+    contains(r["out"], "reserve_tokens = 4096", "config file sets reserve_tokens")
+    contains(r["out"], "cut_at = 0.8", "config file sets cut_at")
+    srv = Server([])
+    r = run(None, args=[], server=srv, workdir=d, input_text="/context\n/quit\n",
+            env={"SOLOUA_CONFIG": cfg, "SOLOUA_CONTEXT_WINDOW": "16k"})
+    srv.close()
+    contains(r["out"], "context_window = 16384 (config/env)", "env overrides config file")
+
+
+def test_compaction_and_recall():
+    big = "BIGFILE_MARKER\n" + ("x" * 10000)
+    responses = [
+        tool_call("write", {"path": "bigfile.txt", "content": big}, "c0"),
+        tool_call("read", {"path": "notes.txt"}, "r1"),
+        tool_call("read", {"path": "notes.txt"}, "r2"),
+        tool_call("bash", {"command": "echo early-action"}, "b0"),
+        {"role": "assistant", "content": "first done"},
+        tool_call("write", {"path": "work.txt", "content": "WORKING_SET_MARKER\n"}, "w1"),
+        tool_call("bash", {"command": "seq 1 4000"}, "b1"),
+        tool_call("recall", {"query": "BIGFILE_MARKER"}, "q1"),
+        tool_call("recall", {"index": 2, "limit": 80}, "q2"),
+        tool_call("codemode", {"code": 'return tools.recall({query="BIGFILE_MARKER"})'}, "cm1"),
+        {"role": "assistant", "content": "second done"},
+    ]
+    srv = Server(responses)
+    r = run(None, args=[], server=srv, input_text="first task\nsecond task\n/quit\n",
+            files={"notes.txt": "NOTES_MARKER\n"},
+            env={"SOLOUA_CONTEXT_WINDOW": "8000", "SOLOUA_RESERVE_TOKENS": "0", "SOLOUA_CUT_AT": "1"})
+    srv.close()
+    check(r["rc"] == 0, "compaction turn exits 0", r)
+    contains(r["out"], "context compacted", "compaction prints a notice")
+    compacted = None
+    for req in r["requests"]:
+        msgs = req.get("messages", [])
+        if len(msgs) > 1 and msgs[1].get("role") == "user" and "Earlier conversation compacted" in (msgs[1].get("content") or ""):
+            compacted = req
+            break
+    check(compacted is not None, "compacted request has summary message")
+    if compacted:
+        names = [t["function"]["name"] for t in compacted.get("tools", [])]
+        check("recall" in names, "recall tool declared after compaction", str(names))
+        summary = compacted["messages"][1]["content"]
+        contains(summary, "First user request (#1)", "summary protects first user prompt")
+        contains(summary, "Files touched before the cut", "summary includes file ledger")
+        contains(summary, "wrote/edited bigfile.txt", "file ledger lists written file")
+        contains(summary, "Actions before the cut", "summary includes action ledger")
+        contains(summary, "bash: echo early-action", "action ledger lists earlier bash command")
+        contains(summary, "Working set", "summary includes working set")
+        contains(summary, "WORKING_SET_MARKER", "working set carries written file content")
+        contains(summary, "NOTES_MARKER", "working set carries twice-read file content")
+        check(compacted["messages"][0].get("role") == "system", "system prompt remains first")
+    last_req = r["requests"][-1]
+    check("compaction" not in last_req, "compaction metadata is not sent to provider")
+    msgs = tool_messages(r)
+    recall_query = next((m for m in msgs if "History matches for" in m), "")
+    contains(recall_query, "BIGFILE_MARKER", "recall query returns original content")
+    contains(recall_query, "#2 assistant", "recall query locates original message index")
+    check("(1 shown" in recall_query, "recall query excludes its own call message", recall_query[:300])
+    recall_index = next((m for m in msgs if m.startswith("#2 assistant:")), "")
+    contains(recall_index, "BIGFILE_MARKER", "recall index returns the selected message")
+    contains(recall_index, "[Showing chars 0-80 of", "recall index honors limit and continuation hint")
+    cm = next((m for m in msgs if "Script completed" in m), "")
+    contains(cm, "BIGFILE_MARKER", "codemode can call tools.recall after compaction")
+    s = session(r)
+    check("compaction" in s and "summary" in s["compaction"] and "first_kept_index" in s["compaction"],
+          "session stores compaction summary and boundary", str(s.get("compaction", {}))[:200])
+    check(len(s["messages"]) >= 15 and any("BIGFILE_MARKER" in json.dumps(m) for m in s["messages"][1:]),
+          "session keeps full original messages")
+
+
+def test_resume_compacted_session_recall():
+    d = make_workdir()
+    srv = Server([
+        tool_call("bash", {"command": "echo COMPACT_MARKER"}, "b1"),
+        {"role": "assistant", "content": "first turn done"},
+    ])
+    r = run(None, args=[], server=srv, workdir=d,
+            input_text="first task\n/name compacted\n/compact\n/quit\n")
+    srv.close()
+    contains(r["out"], "context compacted", "session compacted before resume")
+    s1 = session(r)
+    sid = s1.get("session_id")
+    check("compaction" in s1, "compaction state saved in session", str(s1.get("compaction", {}))[:120])
+
+    srv2 = Server([
+        tool_call("recall", {"query": "first turn done"}, "q1"),
+        {"role": "assistant", "content": "recalled after resume"},
+    ])
+    r2 = run(None, args=[], server=srv2, workdir=d,
+             input_text="/resume compacted\nnext task\n/quit\n")
+    srv2.close()
+    check(r2["rc"] == 0, "resumed compacted turn exits 0", r2)
+    check(bool(r2["requests"]), "resumed compacted session sends a request")
+    if r2["requests"]:
+        tools = [t["function"]["name"] for t in r2["requests"][0].get("tools", [])]
+        check("recall" in tools, "recall tool restored after /resume", str(tools))
+        msgs = r2["requests"][0].get("messages", [])
+        check(len(msgs) > 1 and "Earlier conversation compacted" in (msgs[1].get("content") or ""),
+              "resumed request still carries compaction summary", str(msgs[:2])[:300])
+    out = last_tool(r2)
+    contains(out, "first turn done", "recall works after resuming compacted session")
+    s2 = session(r2)
+    check(s2.get("compaction", {}).get("first_kept_index") is not None,
+          "compaction metadata persists after resumed turn")
+
+
+def test_manual_compact_and_clear():
+    srv = Server([
+        tool_call("write", {"path": "a.txt", "content": "hello"}, "w1"),
+        {"role": "assistant", "content": "done"},
+        {"role": "assistant", "content": "again done"},
+    ])
+    r = run(None, args=[], server=srv,
+            input_text="/compact\ngo\n/compact\n/context\n/clear\nagain\n/quit\n")
+    srv.close()
+    contains(r["out"], "Nothing to compact.", "/compact with no history reports nothing")
+    contains(r["out"], "context compacted", "/compact cuts existing history")
+    contains(r["out"], "compaction = summary kept from #2", "/context shows compaction state")
+    contains(r["out"], "Session cleared.", "/clear resets session")
+    s = session(r)
+    check("compaction" not in s, "/clear removes compaction metadata")
+    last = r["requests"][-1]
+    names = [t["function"]["name"] for t in last.get("tools", [])]
+    check("recall" not in names, "recall tool disappears after /clear", str(names))
+    check(len(last["messages"]) == 2, "/clear leaves system and new user message", str(last["messages"]))
+
+
 def test_interrupts():
     # SIGINT during an infinite codemode loop
     srv = Server([tool_call("codemode", {"code": "while true do end"}),
@@ -839,7 +1419,18 @@ def test_interrupts():
 def main():
     tests = [
         test_schemas_and_provider,
+        test_client_identity_headers,
+        test_client_header_config,
+        test_default_endpoint_placeholder,
+        test_config_file_all_settings,
         test_models_and_repl_commands,
+        test_model_and_reasoning_commands,
+        test_repl_command_completion,
+        test_session_name_and_no_generic_params,
+        test_context_agents_and_custom_commands,
+        test_usage_and_session_management,
+        test_tool_shell_scrubs_sensitive_env,
+        test_provider_errors_reported,
         test_session_persistence_and_clear,
         test_basic_tools_direct,
         test_read_edges,
@@ -854,6 +1445,10 @@ def main():
         test_codemode_errors_and_failures,
         test_dynamic_tools,
         test_malformed_and_dead_rounds,
+        test_context_config_and_api,
+        test_compaction_and_recall,
+        test_resume_compacted_session_recall,
+        test_manual_compact_and_clear,
         test_interrupts,
     ]
     for t in tests:

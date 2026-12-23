@@ -46,6 +46,9 @@ void bfree(BUF *b);
 double now_mono(void);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);
+void normalize_name(const char *s, char *out, size_t n);
+/* Read fd into b until EOF (status 0), Ctrl-C (1) or deadline (2). */
+void read_fd_until(int fd, BUF *b, double deadline, int *status);
 
 /* Filesystem helpers */
 int mkdir_p(const char *path);
@@ -96,11 +99,9 @@ typedef struct {
 } TOOLRES;
 void toolres_free(TOOLRES *r);
 int tool_def_count(void);
-const TOOL_DEF *tool_def_at(int i);
 const TOOL_DEF *tool_find(const char *name);
 json_object *tool_build_schema(void); /* new array of OpenAI tool objects */
 int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, double deadline);
-int tool_is_builtin(const char *name);
 json_object *tool_custom_array(int create);
 json_object *tool_custom_find(const char *name);
 int tool_custom_count(void);
@@ -117,5 +118,26 @@ char *codemode_declaration(const TOOL_DEF *d);
 /* Session save (main.c) */
 void session_save(void);
 void session_tools_changed(void);
+
+/* Context compaction and recall (tuck.c) */
+void tuck_init(void);
+void tuck_reset_cache(void);
+int tuck_has_compaction(void);
+int tuck_maybe_compact(void);
+int tuck_compact(int force);
+void tuck_context_info(void);
+json_object *tuck_request_messages(void);
+int tuck_recall_tool(json_object *args, TOOLRES *res);
+
+/* Runtime config exposed to tuck.c (main.c) */
+extern long CFG_CONTEXT_WINDOW;
+extern long CFG_RESERVE_TOKENS;
+extern double CFG_CUT_AT;
+
+/* Provider helpers exposed to tuck.c (main.c) */
+json_object *provider_get(const char *path);
+const char *provider_model_id(void);
+const char *provider_endpoint(void);
+int provider_check(json_object *r, const char *method, const char *path);
 
 #endif

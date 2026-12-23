@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/select.h>
 #include <ctype.h>
 #include <math.h>
 
@@ -83,6 +84,31 @@ char *xstrndup(const char *s, size_t n) {
   if(n) memcpy(p, s, n);
   p[n] = 0;
   return p;
+}
+
+void normalize_name(const char *s, char *out, size_t n) {
+  size_t j = 0;
+  for(; *s && j + 1 < n; s++) {
+    if(isalnum((unsigned char)*s)) out[j++] = (char)tolower((unsigned char)*s);
+  }
+  out[j] = 0;
+}
+
+void read_fd_until(int fd, BUF *b, double deadline, int *status) {
+  char buf[65536];
+  *status = 0;
+  for(;;) {
+    if(IN) { *status = 1; return; }
+    if(deadline > 0 && now_mono() >= deadline) { *status = 2; return; }
+    fd_set fs; FD_ZERO(&fs); FD_SET(fd, &fs);
+    struct timeval tv = { 0, 100000 };
+    int r = select(fd + 1, &fs, 0, 0, &tv);
+    if(r > 0 && FD_ISSET(fd, &fs)) {
+      ssize_t n = read(fd, buf, sizeof buf);
+      if(n <= 0) return;
+      ba(b, buf, (size_t)n);
+    } else if(r < 0 && errno != EINTR) return;
+  }
 }
 
 int mkdir_p(const char *path) {
@@ -264,8 +290,7 @@ void truncate_head(const char *s, size_t len, int max_lines, size_t max_bytes, T
   size_t pos = 0;
   int kept = 0;
   int by_lines = 1;
-  while(pos < len && kept < t->total_lines) {
-    if(kept >= max_lines) { by_lines = 1; break; }
+  while(pos < len && kept < max_lines) {
     size_t e = pos;
     while(e < len && s[e] != '\n') e++;
     size_t ll = e - pos;
@@ -309,8 +334,7 @@ void truncate_tail(const char *s, size_t len, int max_lines, size_t max_bytes, T
   size_t partial_len = 0, partial_start = 0;
   int by_lines = 1;
   while(out_bytes < max_bytes || nkeep == 0) {
-    if((int)nkeep >= max_lines) { by_lines = 1; break; }
-    if(t->total_lines == 0) break;
+    if((int)nkeep >= max_lines || t->total_lines == 0) break;
     size_t start = end;
     while(start > 0 && s[start - 1] != '\n') start--;
     size_t ll = end - start;
@@ -318,8 +342,7 @@ void truncate_tail(const char *s, size_t len, int max_lines, size_t max_bytes, T
     if(out_bytes + need > max_bytes) {
       by_lines = 0;
       if(nkeep == 0) {
-        size_t take = max_bytes;
-        if(take > ll) take = ll;
+        size_t take = max_bytes < ll ? max_bytes : ll;
         partial = 1;
         partial_len = take;
         partial_start = end - take;
