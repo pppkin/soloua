@@ -16,6 +16,9 @@
 #define DEFAULT_RECALL_CHARS 8000
 #define MAX_RECALL_RESULTS 20
 #define RECALL_TOOL_TOKENS 100
+#define MAX_TAIL_TOKENS 25000
+#define OVERSIZED_TAIL_FACTOR 2.5
+#define STABLE_CONSOLIDATE_AT 0.5
 
 /* CFG_CONTEXT_WINDOW / CFG_RESERVE_TOKENS / CFG_CUT_AT are defined in main.c. */
 static long RESOLVED_WINDOW = 0;
@@ -24,7 +27,6 @@ static char *RESOLVED_KEY = 0;
 
 static json_object *valid_compaction(void);
 static long estimate_current_request(void);
-static char *build_summary(json_object *ms, size_t len, size_t boundary, size_t char_budget);
 
 /* ------------------------------------------------------------------------- */
 /* Model context window resolution                                           */
@@ -409,13 +411,47 @@ static void file_ledger_add(FILE_ITEM **v, size_t *n, size_t *cap, const char *p
   (*v)[*n - 1] = it;
 }
 
-static char *build_summary(json_object *ms, size_t len, size_t boundary, size_t char_budget) {
-  SB s; bg(&s.b); s.budget = char_budget;
-  sb_puts(&s, "[Earlier conversation compacted deterministically; this is not a new user request. "
-              "Use recall with {\"query\":\"...\"} or {\"index\":N} to read original messages by #index.]\n");
+#define COMPACT_HEADER "[Earlier conversation compacted deterministically; this is not a new user request. " \
+                       "Use recall with {\"query\":\"...\"} or {\"index\":N} to read original messages by #index.]\n"
 
+typedef struct { size_t idx; char *role; char *text; } DLINE;
+
+/* Append dialogue excerpts from [from,to), newest-first selection but rendered
+   chronologically. Only the newest lines that fit the remaining limit are kept. */
+static void append_dialogue_lines(BUF *out, json_object *ms, size_t from, size_t to, size_t limit) {
+  if(!out || !ms || limit < 24 || to <= from) return;
+  DLINE *lines = 0; size_t n = 0, cap = 0, used = 0;
+  for(size_t i = to; i > from; ) {
+    i--;
+    json_object *m = json_object_array_get_idx(ms, (int)i);
+    if(!m || json_object_get_type(m) != json_type_object) continue;
+    const char *role = GS(m, "role");
+    const char *content = GS(m, "content");
+    if(!role || !content || !*content) continue;
+    if(strcmp(role, "user") && strcmp(role, "assistant")) continue;
+    char *flat = flatten_clip(content, 300);
+    size_t line_len = strlen(role) + strlen(flat) + 36;
+    if(used + line_len > limit) { free(flat); continue; }
+    if(n == cap) { cap = cap ? cap * 2 : 16; lines = realloc(lines, cap * sizeof *lines); }
+    lines[n].idx = i;
+    lines[n].role = xstrdup(role);
+    lines[n].text = flat;
+    n++;
+    used += line_len;
+  }
+  for(size_t k = n; k > 0; k--) {
+    DLINE *d = &lines[k - 1];
+    bf(out, "#%zu %s: %s\n", d->idx, d->role, d->text);
+    free(d->role);
+    free(d->text);
+  }
+  free(lines);
+}
+
+/* Render the volatile summary sections (prompts, ledgers, working set, kept reads). */
+static char *render_volatile_summary(json_object *ms, size_t len, size_t boundary, size_t budget) {
+  SB s; bg(&s.b); s.budget = budget;
   RESULTS rs; results_build(&rs, ms, len);
-
   int first_user = -1, last_user = -1;
   for(size_t i = 1; i < len; i++) {
     json_object *m = json_object_array_get_idx(ms, (int)i);
@@ -577,7 +613,6 @@ static char *build_summary(json_object *ms, size_t len, size_t boundary, size_t 
     }
     if(later) continue;
     if(tc->call_index < last_user) continue;
-    if(tc->is_write && (size_t)tc->call_index >= boundary) continue;
     int whole_in_tail = 0;
     for(size_t j = 0; j < nreads; j++) {
       if(!strcmp(reads[j].path, tc->path) && reads[j].last_call > tc->call_index &&
@@ -702,6 +737,14 @@ static char *build_summary(json_object *ms, size_t len, size_t boundary, size_t 
       int mutated = 0;
       for(size_t j = 0; j < nmut; j++) if(!strcmp(mut[j].path, it->path) && mut[j].order > it->order) { mutated = 1; break; }
       if(mutated) continue;
+      size_t disk_len = 0; int disk_err = 0;
+      char *disk = read_file_all(it->path, &disk_len, &disk_err);
+      if(!disk || disk_len > MAX_FILE_BYTES || strlen(it->content) != disk_len ||
+         memcmp(disk, it->content, disk_len) != 0) {
+        free(disk);
+        continue;
+      }
+      free(disk);
       BUF hdr; bg(&hdr);
       bf(&hdr, "Kept read (as recorded at #%d; no write or edit since):\nread %s:\n", it->result_index, it->path);
       size_t need = hdr.n + strlen(it->content) + 2;
@@ -718,23 +761,6 @@ static char *build_summary(json_object *ms, size_t len, size_t boundary, size_t 
     free(mut);
   }
 
-  /* Dialogue excerpts fill the remaining budget. */
-  for(size_t i = 1; i < boundary; i++) {
-    if((int)i == first_user || (int)i == last_user) continue;
-    json_object *m = json_object_array_get_idx(ms, (int)i);
-    const char *role = m ? GS(m, "role") : 0;
-    const char *c = m ? GS(m, "content") : 0;
-    if(!role || (strcmp(role, "user") && strcmp(role, "assistant"))) continue;
-    if(!c || !*c) continue;
-    if(s.b.n + 80 >= s.budget) {
-      sb_puts(&s, "... (older dialogue omitted; use recall)\n");
-      break;
-    }
-    char *clip = flatten_clip(c, 300);
-    sb_printf(&s, "#%zu %s: %s\n", i, role, clip);
-    free(clip);
-  }
-
   for(size_t i = 0; i < nfiles; i++) free(files[i].path);
   free(files);
   for(size_t i = 0; i < nacts; i++) { free(acts[i].text); free(acts[i].tail); }
@@ -746,7 +772,37 @@ static char *build_summary(json_object *ms, size_t len, size_t boundary, size_t 
   for(size_t i = 0; i < nws; i++) { free(ws[i].path); free(ws[i].content); }
   free(ws);
   results_free(&rs);
-  return s.b.p ? s.b.p : xstrdup("");
+  return s.b.p ? s.b.p : xstrdup("");}
+
+/* Build a summary in two parts: a cache-stable dialogue prefix (kept unchanged
+   from the previous compaction while it fits) and freshly rebuilt volatile
+   sections. */
+static char *build_summary_parts(json_object *ms, size_t len, size_t boundary,
+                                 const char *old_prefix, size_t old_fi, size_t char_budget,
+                                 char **stable_out) {
+  size_t stable_limit = (size_t)((double)char_budget * STABLE_CONSOLIDATE_AT);
+  if(stable_limit > char_budget) stable_limit = char_budget;
+  BUF stable; bg(&stable);
+  if(old_prefix && *old_prefix && old_fi > 1 && old_fi <= boundary && strlen(old_prefix) <= stable_limit) {
+    bs(&stable, old_prefix);
+    if(stable.n < stable_limit)
+      append_dialogue_lines(&stable, ms, old_fi, boundary, stable_limit - stable.n);
+  } else {
+    bs(&stable, COMPACT_HEADER);
+    bs(&stable, "Dialogue excerpts:\n");
+    if(stable.n < stable_limit)
+      append_dialogue_lines(&stable, ms, 1, boundary, stable_limit - stable.n);
+  }
+  if(stable.n > char_budget) { stable.n = char_budget; if(stable.p) stable.p[stable.n] = 0; }
+  size_t volatile_budget = char_budget > stable.n ? char_budget - stable.n : 0;
+  char *volatile_part = volatile_budget > 0 ? render_volatile_summary(ms, len, boundary, volatile_budget) : 0;
+  BUF out; bg(&out);
+  if(stable.p) ba(&out, stable.p, stable.n);
+  if(volatile_part) bs(&out, volatile_part);
+  if(stable_out) *stable_out = stable.p ? xstrndup(stable.p, stable.n) : xstrdup("");
+  free(volatile_part);
+  bfree(&stable);
+  return out.p ? out.p : xstrdup("");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -765,6 +821,42 @@ static size_t next_boundary(json_object *ms, size_t start, size_t len) {
   return len;
 }
 
+static size_t last_user_index(json_object *ms, size_t len) {
+  size_t last = 0;
+  for(size_t i = 1; i < len; i++) {
+    json_object *m = json_object_array_get_idx(ms, (int)i);
+    const char *role = m ? GS(m, "role") : 0;
+    if(role && !strcmp(role, "user")) last = i;
+  }
+  return last;
+}
+
+static size_t choose_boundary(json_object *ms, size_t len, size_t prev_fi, long room) {
+  long max_tail = room / 2;
+  if(max_tail > MAX_TAIL_TOKENS) max_tail = MAX_TAIL_TOKENS;
+  if(max_tail < 0) max_tail = 0;
+  size_t last_user = last_user_index(ms, len);
+  if(last_user > 1 && last_user >= prev_fi && last_user < len) {
+    long tail = estimate_msgs_range(ms, last_user, len);
+    if(tail <= (long)((double)max_tail * OVERSIZED_TAIL_FACTOR) && tail <= room)
+      return last_user;
+  }
+  size_t min_b = prev_fi > 1 ? prev_fi : 1;
+  size_t boundary = len;
+  long cost = 0;
+  for(size_t i = len; i > min_b; ) {
+    i--;
+    json_object *m = json_object_array_get_idx(ms, (int)i);
+    cost += msg_tokens(m);
+    const char *role = m ? GS(m, "role") : 0;
+    if(role && (!strcmp(role, "user") || !strcmp(role, "assistant")) && i > 1) {
+      if(cost <= max_tail) boundary = i;
+      else break;
+    }
+  }
+  return boundary;
+}
+
 int tuck_compact(int force) {
   json_object *ms = SSN ? G(SSN, "messages") : 0;
   if(!ms || json_object_get_type(ms) != json_type_array) return 0;
@@ -777,69 +869,71 @@ int tuck_compact(int force) {
   long before = estimate_current_request();
   if(!force && before <= band) return 0;
 
-  size_t prev_fi = 1;
+  size_t prev_fi = 1, old_fi = 0;
+  const char *old_prefix = 0;
   json_object *oldco = valid_compaction();
   if(oldco) {
     int pf = GN(oldco, "first_kept_index", 1);
-    if(pf > 1) prev_fi = (size_t)pf;
+    if(pf > 1) { prev_fi = (size_t)pf; old_fi = (size_t)pf; }
+    old_prefix = GS(oldco, "stable_prefix");
   }
+
+  size_t boundary = choose_boundary(ms, len, prev_fi, room);
+  if(boundary <= 1) return 0;
 
   long mandatory = 0;
   if(len) mandatory += msg_tokens(json_object_array_get_idx(ms, 0));
   mandatory += estimate_tools_tokens();
-  /* Land well below the trigger band (hysteresis), so the next turn does not
-     re-trigger compaction immediately. Keep at least enough room for a full
-     summary, and never let the post-compaction target exceed the band. */
   long sum_cap = room / 4;
   if(sum_cap < 256) sum_cap = 256;
   if(sum_cap > 16000) sum_cap = 16000;
-  long target = band / 2;
-  if(target < mandatory + sum_cap) target = mandatory + sum_cap;
-  if(band > mandatory && target > band) target = band;
-  long avail = target > mandatory ? target - mandatory : 0;
-  long keep_budget = avail - sum_cap;
-  if(keep_budget < 0) keep_budget = 0;
 
-  size_t boundary = len;
-  long cost = 0;
-  for(size_t i = len; i-- > 2; ) {
-    json_object *m = json_object_array_get_idx(ms, (int)i);
-    cost += msg_tokens(m);
-    if(is_boundary_role(m) && i >= prev_fi) {
-      if(boundary == len || cost <= keep_budget) boundary = i;
-      if(cost > keep_budget && boundary != len) break;
-    }
-  }
-  if(boundary == len || boundary <= 1) return 0;
-
-  char *summary = 0;
-  for(int attempt = 0; attempt < 64; attempt++) {
-    long suffix = estimate_msgs_range(ms, boundary, len) + mandatory;
-    long summary_tokens = target - suffix;
-    if(summary_tokens < 32) summary_tokens = 32;
-    if(summary_tokens > sum_cap) summary_tokens = sum_cap;
-    size_t char_budget = (size_t)summary_tokens * 4;
-    if(char_budget < 256) char_budget = 256;
-    char *cand = build_summary(ms, len, boundary, char_budget);
-    long after = estimate_projection(cand, boundary);
-    if(after <= target || attempt == 63) { summary = cand; break; }
-    free(cand);
-    size_t nb = next_boundary(ms, boundary + 1, len);
-    if(nb <= boundary) { /* cannot advance; rebuild at current and accept */
-      summary = build_summary(ms, len, boundary, char_budget);
+  char *summary = 0, *stable = 0;
+  size_t chosen = boundary;
+  long after = before;
+  for(int attempt = 0; attempt < 16; attempt++) {
+    long suffix = estimate_msgs_range(ms, chosen, len);
+    long base = mandatory + suffix;
+    long room_left = room > base ? room - base : 0;
+    long before_left = before > base ? before - base - 1 : 0;
+    long free_slack = room > base ? room - base : 0;
+    long carry = free_slack / 4;
+    if(!force && carry > before_left) carry = before_left;
+    if(carry > sum_cap) carry = sum_cap;
+    long allow = room_left;
+    if(!force && before_left < allow) allow = before_left;
+    if(allow < 0) allow = 0;
+    if(carry > allow) carry = allow;
+    if(carry < 0) carry = 0;
+    size_t chars = (size_t)carry * 4;
+    if(chars < 256) chars = 256;
+    long max_chars = room_left * 4;
+    if((long)chars > max_chars && max_chars > 0) chars = (size_t)max_chars;
+    char *cand = build_summary_parts(ms, len, chosen, old_prefix, old_fi, chars, &stable);
+    long cand_after = estimate_projection(cand, chosen);
+    long target = base + carry;
+    if(cand_after <= room && (force || (cand_after < before && cand_after <= target))) {
+      summary = cand;
+      after = cand_after;
+      boundary = chosen;
       break;
     }
-    boundary = nb;
+    free(cand);
+    free(stable); stable = 0;
+    size_t nb = next_boundary(ms, chosen + 1, len);
+    if(nb <= chosen || chosen >= len) break;
+    chosen = nb;
   }
-  if(!summary) return 0;
+  if(!summary) { free(stable); return 0; }
 
-  long after = estimate_projection(summary, boundary);
   json_object *co = json_object_new_object();
   A(co, "summary", S(summary));
+  if(stable) A(co, "stable_prefix", S(stable));
   A(co, "first_kept_index", N((int)boundary));
   A(co, "tokens_before", N((int)(before > 2000000000L ? 2000000000L : before)));
   A(SSN, "compaction", co);
   free(summary);
+  free(stable);
   session_tools_changed();
   printf("--- context compacted: %ld -> %ld tokens, kept from #%zu ---\n", before, after, boundary);
   fflush(stdout);

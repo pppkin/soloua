@@ -60,7 +60,7 @@ cp config.example ~/.config/soloua/config
 # export SOLOUA_API_KEY=your-key-here
 ```
 
-在你想让 agent 工作的目录启动。会话保存在当前目录的 `.soloua_sess.json`，所以不同目录天然隔离；删除它即可开新会话。
+在你想让 agent 工作的目录启动。每次启动都会开始新 session，不会自动 resume 旧会话。当前会话保存在该目录的 `.soloua_sess.json`，旧会话归档在 `.soloua_sessions/<session_id>.json`；需要恢复时请显式使用 `/resume`（或 `soloua --resume` 恢复当前 `.soloua_sess.json`）。
 
 也可以直接给一个任务参数，跑完一轮就退出（stdout 输出答案和进度，stderr 输出 banner，适合管道/脚本）：
 
@@ -71,7 +71,7 @@ soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
 
 非交互模式退出码：`0` 成功，`1` 请求/模型失败，`130` Ctrl-C，`!cmd` 返回命令自己的退出码。
 
-命令行选项：`--help` / `-h` 打印用法和 REPL 命令列表后退出；`--version` / `-V` 打印版本后退出。配置本身是自描述的：`soloua config path` 显示读取顺序和加载状态，`soloua config schema` 列出所有键、类型、默认值和环境变量，`soloua config show` 显示当前生效值及来源（不显示 API key），`soloua config init` 打印带注释的配置模板。
+命令行选项：`--help` / `-h` 打印用法和 REPL 命令列表后退出；`--version` / `-V` 打印版本后退出；`--resume` / `-r` 显式恢复当前 `.soloua_sess.json`，而不是开始新会话。配置本身是自描述的：`soloua config path` 显示读取顺序和加载状态，`soloua config schema` 列出所有键、类型、默认值和环境变量，`soloua config show` 显示当前生效值及来源（不显示 API key），`soloua config init` 打印带注释的配置模板。
 
 ### 环境变量
 
@@ -100,7 +100,7 @@ soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
 
 启动时通过配置文件或环境变量显式设置的 `model` / `temperature` / `reasoning_effort` 会覆盖会话文件里的对应值；否则会话文件里的设置优先。`/endpoint`、`/api_key` 只改当前进程。
 
-每个会话在 `.soloua_sess.json` 中保存一个稳定的 `session_id`（UUID），请求时通过 `x-opencode-session` 头发送（同时作用于 `/chat/completions` 和 `/models` 等 provider 请求）；它不会出现在请求体里。恢复同一会话文件时 ID 不变，`/clear` 开始新对话时轮换新 ID。请求 `User-Agent` 默认为 `soloua/1.0`（不是 libcurl 默认值），两者都可在配置文件或环境变量中设置。
+每个会话在 `.soloua_sess.json` 中保存一个稳定的 `session_id`（UUID），请求时通过 `x-opencode-session` 头发送（同时作用于 `/chat/completions` 和 `/models` 等 provider 请求）；它不会出现在请求体里。显式恢复同一会话时 ID 不变；普通启动总会生成新的 ID；`/clear` 开始新对话时轮换新 ID。请求 `User-Agent` 默认为 `soloua/1.0`（不是 libcurl 默认值），两者都可在配置文件或环境变量中设置。
 
 ### REPL 与命令
 
@@ -211,10 +211,10 @@ Soloua 内置 minimal MCP client，支持 stdio 和 Streamable HTTP server。配
 
 Soloua 内置确定性的上下文压缩（不调用模型）：
 
-- 会话文件的 `messages` 始终保留完整原始历史；`compaction` 字段保存 `summary` 和 `first_kept_index`（以及 `tokens_before`），不会发送给 provider。
-- 每次请求前按 `context_window - reserve_tokens` 计算输入预算，再按 `cut_at` 和 2% 触发余量得到 band；当前估算（system prompt + tools schema + 投影消息，按字符数 / 4 估算）超过 band 时自动 cut。cut 的目标是 band 的一半（同时给摘要留出空间），而不是刚好压到触发线以下，避免下一轮立即再次压缩。`/compact` 可手动强制 cut。
-- 请求投影为：system prompt + 确定性摘要（user 消息）+ 从 `first_kept_index` 开始的原始消息尾部。cut 边界只落在 user/assistant 消息上，不会拆开 assistant 的 `tool_calls` 与其 tool 结果；如果连最新的消息块都过大，cut 可以丢掉整个尾部（`first_kept_index` 等于消息数），只保留摘要。
-- 摘要由历史确定性构造：首个与当前 user 请求（长文本保留头尾）、文件台账（read/write/edit，按最后操作倒序，最多 60 行，写/编辑失败不列）、动作台账（其他工具调用，最多 30 行，参数压平截断，bash 附最后 3 行输出尾部）、kept read（未再被写/编辑的最近整文件读取）、**工作集整文件**（上次 user 请求以来成功写/编辑的文件，以及读过两次以上且磁盘内容仍一致的整文件；能完整放进摘要预算才携带）、以及剩余预算内的对话摘录。所有定位符都是完整 `messages` 数组的 `#index`。
+- 会话文件的 `messages` 始终保留完整原始历史；`compaction` 字段保存 `summary`、`stable_prefix` 和 `first_kept_index`（以及 `tokens_before`），不会发送给 provider。
+- 每次请求前按 `context_window - reserve_tokens` 计算输入预算，再按 `cut_at` 和 2% 触发余量得到 band；当前估算（system prompt + tools schema + 投影消息，按字符数 / 4 估算）超过 band 时自动 cut。`/compact` 可手动强制 cut。
+- cut 在最新 user turn 不超过尾部预算 `min(25000, room / 2)` tokens（含 2.5x 超大容差）时保留其原始消息；否则从新到旧扫描到协议安全边界。边界只落在 user/assistant 消息上，不会拆开 assistant 的 `tool_calls` 与其 tool 结果。携带目标为 `base + min((room - base) / 4, before - base, 摘要上限)`：`base` 是必需的 system/tools 加保留的原始尾部，摘要使用剩余的历史额度，不再以 band 的固定比例为目标。
+- 摘要由历史确定性构造：缓存稳定的 `stable_prefix` 从上次压缩的对话前缀原样开始，只追加新压缩的摘录（达到摘要预算一半时重建合并）；可变尾部包含首个与当前 user 请求（长文本保留头尾）、文件台账（read/write/edit，按最后操作倒序，最多 60 行，写/编辑失败不列）、动作台账（其他工具调用，最多 30 行，参数压平截断，bash 附最后 3 行输出尾部）、kept read（未再被写/编辑且磁盘仍匹配的最近整文件读取）、**工作集整文件**（上次 user 请求以来成功写/编辑的文件，以及读过两次以上且磁盘内容仍一致的整文件；能完整放进摘要预算才携带）、以及剩余预算内的对话摘录。所有定位符都是完整 `messages` 数组的 `#index`。
 - cut 后 `recall` 工具自动出现在工具 schema、codemode 的 `tools.recall` 和 `ALL_TOOLS` 中；`/clear` 会清掉 `compaction` 并移除 `recall`。`recall({query})` 做大小写不敏感的关键词搜索（排除 recall 自身调用，最多 20 条、默认 8000 字符）；`recall({index, offset?, limit?})` 读取单条消息，超出时给出继续读取的 offset 提示。
 
 ### 自定义工具（define_tool）
@@ -281,12 +281,12 @@ console.log("next page", page + 5, "missing?", not ok)
 
 ## 会话与子代理
 
-`.soloua_sess.json` 保存当前 session：`session_id` 会话标识（用于 `x-opencode-session` 请求头，`/new`、`/clear` 时轮换）、`name` 显示名称、模型参数、完整消息列表（含 assistant `tool_calls`、reasoning 字段、tool 结果和图片附件）、`usage` token 累计、`compaction` 压缩状态、`codemode_store` 以及 `custom_tools` 自定义工具定义。每次消息/工具结果/store/define_tool/压缩/usage 更新后都会写盘，并镜像到 `.soloua_sessions/<session_id>.json` 供 `/resume`、`/fork` 使用。它包含完整对话，可能含敏感内容，**不要提交到版本控制**（仓库 `.gitignore` 已排除 `.soloua_sess.json` 和 `.soloua_sessions/`）。同一目录不要并发跑两个 `soloua`。
+`.soloua_sess.json` 保存当前 session：`session_id` 会话标识（用于 `x-opencode-session` 请求头，`/new`、`/clear` 时轮换）、`name` 显示名称、模型参数、完整消息列表（含 assistant `tool_calls`、reasoning 字段、tool 结果和图片附件）、`usage` token 累计、`compaction` 压缩状态、`codemode_store` 以及 `custom_tools` 自定义工具定义。每次消息/工具结果/store/define_tool/压缩/usage 更新后都会写盘，并镜像到 `.soloua_sessions/<session_id>.json` 供 `/resume`、`/fork` 使用。启动不会自动 resume；新的普通启动会先把之前的 `.soloua_sess.json` 保留到 `.soloua_sessions/`，再创建新会话。它包含完整对话，可能含敏感内容，**不要提交到版本控制**（仓库 `.gitignore` 已排除 `.soloua_sess.json` 和 `.soloua_sessions/`）。同一目录不要并发跑两个 `soloua`。
 
-内置 system prompt 告诉模型可以把自己拆成子代理：把 `.soloua_sess.json` 复制到 `$SOLOUA_TMPDIR` 下的新目录，在那里运行
+内置 system prompt 告诉模型可以把自己拆成子代理：把 `.soloua_sess.json` 复制到 `$SOLOUA_TMPDIR` 下的新目录，在那里显式带 `--resume` 运行
 
 ```sh
-SOLOUA_ENDPOINT=... /path/to/soloua '子任务描述'
+SOLOUA_ENDPOINT=... /path/to/soloua --resume '子任务描述'
 ```
 
 子代理继承模型、工具、system prompt 和会话，只向自己的会话追加；答案/进度/token 统计走 stdout，banner 走 stderr，方便用 `&` 并行且不污染主上下文。

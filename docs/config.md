@@ -61,9 +61,9 @@ Malformed lines, invalid values, and unknown keys print a diagnostic to stderr a
 1. Built-in defaults.
 2. Config file values.
 3. Environment overrides (`SOLOUA_*`, plus `NO_COLOR` / `TMPDIR` / `SHELL` behavior above).
-4. Session file `.soloua_sess.json` settings (`model`, `reasoning_effort`, `temperature`).
+4. Explicitly resumed session file settings (`model`, `reasoning_effort`, `temperature`), when using `/resume` or `--resume`. Startup never auto-resumes.
 
-An explicit non-empty `model`, `reasoning_effort`, or `temperature` from the config file or environment at startup overrides the session file and is written back to it. Other settings are read from the file/environment and are not session state. `/model`, `/reasoning`, `/temperature`, `/endpoint`, and `/api_key` change the running session; `/endpoint` and `/api_key` do not touch the provider config file.
+When resuming explicitly, an explicit non-empty `model`, `reasoning_effort`, or `temperature` from the config file or environment at startup overrides the session file and is written back to it. Other settings are read from the file/environment and are not session state. `/model`, `/reasoning`, `/temperature`, `/endpoint`, and `/api_key` change the running session; `/endpoint` and `/api_key` do not touch the provider config file.
 
 `api_key` is stored in the config file if you put it there; do not commit it, and `chmod 600` the file is recommended. `config.example` is a copyable template with all keys.
 

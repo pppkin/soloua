@@ -60,7 +60,7 @@ cp config.example ~/.config/soloua/config
 # export SOLOUA_API_KEY=your-key-here
 ```
 
-Start in the directory where you want the agent to work. The session lives in `.soloua_sess.json` in that directory, so different directories are naturally isolated; delete it to start fresh.
+Start in the directory where you want the agent to work. Each startup begins a fresh session; Soloua does not auto-resume an old one. The current session lives in `.soloua_sess.json` in that directory, and previous sessions are archived under `.soloua_sessions/<session_id>.json`; use `/resume` (or `soloua --resume` for the current `.soloua_sess.json`) to restore one explicitly.
 
 You can also pass one task as an argument and exit after one turn (answers and progress on stdout, banner on stderr; useful for pipes and scripts):
 
@@ -71,7 +71,7 @@ soloua '!make test'      # run a shell command directly; exit code is the comman
 
 Non-interactive exit codes: `0` success, `1` request/model failure, `130` Ctrl-C, and `!cmd` returns the command's own exit code.
 
-CLI options: `--help` / `-h` print usage and the REPL command list and exit; `--version` / `-V` print the version and exit. Configuration is self-describing: `soloua config path` shows lookup order and load state, `soloua config schema` lists every key/type/default/environment variable, `soloua config show` prints effective values with their sources (never the API key), and `soloua config init` prints a commented template.
+CLI options: `--help` / `-h` print usage and the REPL command list and exit; `--version` / `-V` print the version and exit; `--resume` / `-r` explicitly resume the current `.soloua_sess.json` instead of starting fresh. Configuration is self-describing: `soloua config path` shows lookup order and load state, `soloua config schema` lists every key/type/default/environment variable, `soloua config show` prints effective values with their sources (never the API key), and `soloua config init` prints a commented template.
 
 ### Environment variables
 
@@ -100,7 +100,7 @@ All regular settings can be put in the config file (default `~/.config/soloua/co
 
 Explicit `model` / `temperature` / `reasoning_effort` values from the config file or environment override the session file at startup; otherwise the session file wins. `/endpoint` and `/api_key` only change the current process.
 
-Each session stores a stable `session_id` (UUID) in `.soloua_sess.json` and sends it with the `x-opencode-session` header (for `/chat/completions` and `/models` provider requests alike); it is never put in the request body. Resuming the same session file keeps the ID; `/clear` rotates it when starting a new conversation. The request `User-Agent` defaults to `soloua/1.0` (not libcurl's default). Both are configurable in the config file or environment.
+Each session stores a stable `session_id` (UUID) in `.soloua_sess.json` and sends it with the `x-opencode-session` header (for `/chat/completions` and `/models` provider requests alike); it is never put in the request body. Explicitly resuming the same session keeps the ID; plain startup always creates a fresh ID; `/clear` rotates it when starting a new conversation. The request `User-Agent` defaults to `soloua/1.0` (not libcurl's default). Both are configurable in the config file or environment.
 
 ### REPL and commands
 
@@ -211,10 +211,10 @@ Truncation: `read` keeps the head (line/byte limits), `bash` keeps the tail, and
 
 Soloua has deterministic context compaction (no model call):
 
-- The session's `messages` always keeps the full original history; the `compaction` field stores `summary`, `first_kept_index` (and `tokens_before`) and is never sent to the provider.
-- Before each request the input budget is `context_window - reserve_tokens`, then `cut_at` plus a 2% trigger margin forms a band; when the current estimate (system prompt + tools schema + projected messages, estimated at chars / 4) exceeds the band, it cuts automatically. A cut targets half the band (while leaving room for the summary), not merely just under the trigger, so the next turn does not immediately re-compact. `/compact` forces a manual cut.
-- Request projection: system prompt + deterministic summary (user message) + original message tail from `first_kept_index`. Cut boundaries only fall on user/assistant messages, never splitting an assistant's `tool_calls` from their tool results; if even the newest block is too large, the cut may drop the entire suffix (`first_kept_index` equals the message count) and keep only the summary.
-- The summary is built deterministically from history: first and current user request (long text keeps head/tail), file ledger (read/write/edit, latest operation first, at most 60 lines, failed writes/edits omitted), action ledger (other tool calls, at most 30 lines, flattened/truncated arguments, bash includes the last 3 output lines), kept reads (recent whole-file reads not later written/edited), **whole working-set files** (files successfully written/edited since the last user request, plus files read twice or more whose disk contents still match; only included if they fit the summary budget), and dialogue excerpts within the remaining budget. All locators use `#index` into the full `messages` array.
+- The session's `messages` always keeps the full original history; the `compaction` field stores `summary`, `stable_prefix`, `first_kept_index` (and `tokens_before`) and is never sent to the provider.
+- Before each request the input budget is `context_window - reserve_tokens`, then `cut_at` plus a 2% trigger margin forms a band; when the current estimate (system prompt + tools schema + projected messages, estimated at chars / 4) exceeds the band, it cuts automatically. `/compact` forces a manual cut.
+- The cut keeps the latest user turn native when it fits the tail budget `min(25000, room / 2)` tokens (with a 2.5x oversized tolerance); otherwise it scans newer messages down to a protocol-safe boundary. Boundaries only fall on user/assistant messages, never splitting an assistant's `tool_calls` from their tool results. The carried target is `base + min((room - base) / 4, before - base, summary cap)`: `base` is mandatory system/tools plus the kept native tail, and the summary uses the remaining historical allowance instead of targeting a fixed fraction of the band.
+- The summary is built deterministically from history: a cache-stable `stable_prefix` starts with the previous compaction's dialogue prefix unchanged and only appends newly compacted excerpts (consolidating when it reaches half the summary budget); the volatile tail holds the first and current user request (long text keeps head/tail), file ledger (read/write/edit, newest operation first, at most 60 lines, failed writes/edits omitted), action ledger (other tool calls, at most 30 lines, flattened/truncated arguments, bash includes the last 3 output lines), kept reads (recent whole-file reads not later written/edited and still matching disk), **whole working-set files** (files successfully written/edited since the last user request, plus files read twice or more whose disk contents still match; only included if they fit the summary budget), and dialogue excerpts within the remaining budget. All locators use `#index` into the full `messages` array.
 - After a cut, `recall` automatically appears in the tool schema, codemode `tools.recall`, and `ALL_TOOLS`; `/clear` removes `compaction` and `recall`. `recall({query})` does case-insensitive keyword search (excluding recall's own calls, max 20 matches, default 8000 chars); `recall({index, offset?, limit?})` reads one message and provides a continuation offset hint when truncated.
 
 ### Custom tools (`define_tool`)
@@ -281,12 +281,12 @@ Core contract (see [`docs/codemode.md`](docs/codemode.md) for details):
 
 ## Sessions and subagents
 
-`.soloua_sess.json` stores the current session: `session_id` (for the `x-opencode-session` header, rotated by `/new` and `/clear`), `name`, model parameters, full message list (including assistant `tool_calls`, reasoning fields, tool results and image attachments), `usage` token totals, `compaction` state, `codemode_store`, and `custom_tools`. It is written after every message, tool result, store change, `define_tool`, compaction, or usage update, and mirrored to `.soloua_sessions/<session_id>.json` for `/resume` and `/fork`. It contains the full conversation and may include secrets; **do not commit it** (the repo `.gitignore` excludes `.soloua_sess.json` and `.soloua_sessions/`). Do not run two `soloua` processes in the same directory concurrently.
+`.soloua_sess.json` stores the current session: `session_id` (for the `x-opencode-session` header, rotated by `/new` and `/clear`), `name`, model parameters, full message list (including assistant `tool_calls`, reasoning fields, tool results and image attachments), `usage` token totals, `compaction` state, `codemode_store`, and `custom_tools`. It is written after every message, tool result, store change, `define_tool`, compaction, or usage update, and mirrored to `.soloua_sessions/<session_id>.json` for `/resume` and `/fork`. Startup never auto-resumes; a previous `.soloua_sess.json` is preserved in `.soloua_sessions/` before a fresh session replaces it. It contains the full conversation and may include secrets; **do not commit it** (the repo `.gitignore` excludes `.soloua_sess.json` and `.soloua_sessions/`). Do not run two `soloua` processes in the same directory concurrently.
 
-The built-in system prompt tells the model it can split work into subagents: copy `.soloua_sess.json` into a fresh directory under `$SOLOUA_TMPDIR` and run soloua there:
+The built-in system prompt tells the model it can split work into subagents: copy `.soloua_sess.json` into a fresh directory under `$SOLOUA_TMPDIR` and run soloua there with explicit `--resume`:
 
 ```sh
-SOLOUA_ENDPOINT=... /path/to/soloua 'the subtask, stated in full'
+SOLOUA_ENDPOINT=... /path/to/soloua --resume 'the subtask, stated in full'
 ```
 
 A subagent inherits the model, tools, system prompt, and session, and only appends to its own session; answers/progress/token stats go to stdout and the banner to stderr, so parallel `&` runs do not pollute the main context.

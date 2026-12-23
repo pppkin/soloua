@@ -333,10 +333,12 @@ def test_client_identity_headers():
     check("session_id" not in r["requests"][0], "session id not leaked into request body")
     check(session(r).get("session_id") == sid, "session id persisted in session file",
           str(session(r).get("session_id")))
-    # Resuming the same session keeps the id.
+    # Explicitly resuming the same session keeps the id; plain startup does not.
     srv2 = Server([{"role": "assistant", "content": "again"}])
-    r2 = run(None, server=srv2, workdir=r["dir"])
+    r2 = run(None, args=[], server=srv2, workdir=r["dir"],
+             input_text="/resume %s\nagain\n/quit\n" % sid)
     srv2.close()
+    check(r2["rc"] == 0, "explicit resume exits 0", r2)
     check(r2["server"].post_headers[0].get("x-opencode-session") == sid,
           "resumed conversation keeps session id")
     check("session_id" not in r2["requests"][0], "resumed request body omits session id")
@@ -348,6 +350,58 @@ def test_client_identity_headers():
     check(bool(sid3) and sid3 != sid, "/clear rotates session id", f"{sid} -> {sid3}")
     check(r3["server"].post_headers[0].get("x-opencode-session") == sid3,
           "new session id sent after /clear")
+
+
+def test_startup_does_not_auto_resume():
+    d = make_workdir()
+    srv1 = Server([{"role": "assistant", "content": "old answer"}])
+    r1 = run(None, args=["first task"], server=srv1, workdir=d)
+    srv1.close()
+    old_id = session(r1).get("session_id")
+    check(bool(old_id), "first session has an id", str(old_id))
+
+    # A normal start in the same directory starts a fresh session, not the old one.
+    srv2 = Server([{"role": "assistant", "content": "new answer"}])
+    r2 = run(None, args=["new task"], server=srv2, workdir=d)
+    srv2.close()
+    s2 = session(r2)
+    new_id = s2.get("session_id")
+    check(new_id and new_id != old_id, "plain startup creates a fresh session id",
+          f"{old_id} -> {new_id}")
+    msgs2 = r2["requests"][0].get("messages", [])
+    check(not any("first task" in (m.get("content") or "") for m in msgs2 if isinstance(m.get("content"), str)),
+          "plain startup does not carry old messages", str(msgs2)[:300])
+    old_archive = os.path.join(d, ".soloua_sessions", old_id + ".json")
+    check(os.path.isfile(old_archive), "previous current session is archived for /resume", old_archive)
+
+    # /resume restores the archived old session explicitly.
+    srv3 = Server([{"role": "assistant", "content": "resumed answer"}])
+    r3 = run(None, args=[], server=srv3, workdir=d,
+             input_text="/resume %s\nfollow up\n/quit\n" % old_id)
+    srv3.close()
+    check(session(r3).get("session_id") == old_id, "/resume restores old session id",
+          str(session(r3).get("session_id")))
+    msgs3 = r3["requests"][0].get("messages", [])
+    check(any("first task" in (m.get("content") or "") for m in msgs3 if isinstance(m.get("content"), str)),
+          "/resume carries old conversation", str(msgs3)[:300])
+
+    # --resume explicitly resumes the current .soloua_sess.json for one-shot runs.
+    srv4 = Server([{"role": "assistant", "content": "flag answer"}])
+    r4 = run(None, args=["--resume", "flag task"], server=srv4, workdir=d)
+    srv4.close()
+    check(r4["rc"] == 0, "--resume one-shot exits 0", r4)
+    check(r4["server"].post_headers[0].get("x-opencode-session") == old_id,
+          "--resume keeps the current session id")
+    msgs4 = r4["requests"][0].get("messages", [])
+    check(any("first task" in (m.get("content") or "") for m in msgs4 if isinstance(m.get("content"), str)) and
+          any("flag task" in (m.get("content") or "") for m in msgs4 if isinstance(m.get("content"), str)),
+          "--resume carries prior messages into the task", str(msgs4)[-400:])
+
+    srv5 = Server([])
+    missing = run(None, args=["--resume", "x"], server=srv5, workdir=make_workdir())
+    srv5.close()
+    check(missing["rc"] == 1 and "no current session to resume" in missing["err"],
+          "--resume without a current session fails clearly", missing)
 
 
 def test_client_header_config():
@@ -519,8 +573,11 @@ def test_config_self_description():
     missing = os.path.join(d, "missing.conf")
     r = run(None, args=["config", "show"], server=srv, workdir=sess_dir,
             env={"SOLOUA_CONFIG": missing})
-    contains(r["out"], "= sess-model (session)", "config show reports session model source")
-    contains(r["out"], "= 0.25 (session)", "config show reports session temperature source")
+    contains(r["out"], "= model-id (default)", "config show ignores session file at startup")
+    r = run(None, args=["--resume"], server=srv, workdir=sess_dir,
+            input_text="/config\n/quit\n", env={"SOLOUA_CONFIG": missing})
+    contains(r["out"], "= sess-model (session)", "--resume /config reports session model source")
+    contains(r["out"], "= 0.25 (session)", "--resume /config reports session temperature source")
 
     # Runtime slash command overrides are visible in /config.
     r = run(None, args=[], server=srv, input_text="/model runtime-model\n/config\n/quit\n",
@@ -572,9 +629,9 @@ def test_model_and_reasoning_commands():
     check(s.get("model") == "mock/one", "/model persisted in session", str(s.get("model")))
     check(s.get("reasoning_effort") == "low", "/reasoning persisted in session",
           str(s.get("reasoning_effort")))
-    # A later process resumes the session and sends the switched values.
+    # A later process explicitly resumes the session and sends the switched values.
     srv2 = Server([{"role": "assistant", "content": "ok"}])
-    r2 = run(None, server=srv2, workdir=r["dir"],
+    r2 = run(None, args=["--resume", "go"], server=srv2, workdir=r["dir"],
              env={"SOLOUA_MODEL": None, "SOLOUA_REASON": None})
     srv2.close()
     check(r2["rc"] == 0, "turn after switching exits 0", r2)
@@ -606,14 +663,16 @@ def test_session_name_and_no_generic_params():
     check("top_p" not in s, "rejected generic parameter not saved", str(s.get("top_p")))
     # Session name is metadata and must not leak into provider requests.
     srv2 = Server([{"role": "assistant", "content": "ok"}])
-    r2 = run(None, server=srv2, workdir=r["dir"])
+    r2 = run(None, args=["--resume", "go"], server=srv2, workdir=r["dir"])
     srv2.close()
     check(r2["rc"] == 0, "turn with named session exits 0", r2)
     check("name" not in r2["requests"][0], "session name not sent to provider",
           str(r2["requests"][0]))
     # /clear starts a fresh conversation and clears the session name.
+    sid = s.get("session_id")
     srv3 = Server([])
-    r3 = run(None, args=[], server=srv3, workdir=r["dir"], input_text="/clear\n/quit\n")
+    r3 = run(None, args=[], server=srv3, workdir=r["dir"],
+             input_text="/resume %s\n/clear\n/quit\n" % sid)
     srv3.close()
     check("name" not in session(r3), "/clear clears session name", str(session(r3).get("name")))
 
@@ -675,7 +734,7 @@ def test_usage_and_session_management():
     # /new starts a fresh session and keeps the previous one in the session store.
     srv = Server([])
     r2 = run(None, args=[], server=srv, workdir=r["dir"],
-             input_text="/new beta\n/name\n/usage\n/quit\n")
+             input_text="/resume alpha\n/new beta\n/name\n/usage\n/quit\n")
     srv.close()
     contains(r2["out"], "New session started.", "/new starts a fresh session")
     contains(r2["out"], "beta", "/new accepts a display name")
@@ -704,7 +763,7 @@ def test_usage_and_session_management():
 
     # /fork copies the session under a new id, leaving the original intact.
     r4 = run(None, args=[], server=Server([]), workdir=r["dir"],
-             input_text="/fork gamma\n/name\n/quit\n")
+             input_text="/resume alpha\n/fork gamma\n/name\n/quit\n")
     r4["server"].close()
     s4 = session(r4)
     fork_id = s4.get("session_id")
@@ -717,7 +776,7 @@ def test_usage_and_session_management():
 
     # /export writes Markdown, JSON and HTML transcripts.
     r5 = run(None, args=[], server=Server([]), workdir=r["dir"],
-             input_text="/export export.md\n/export export.json\n/export export.html\n/quit\n")
+             input_text="/resume gamma\n/export export.md\n/export export.json\n/export export.html\n/quit\n")
     r5["server"].close()
     md = open(os.path.join(r["dir"], "export.md")).read()
     js = json.load(open(os.path.join(r["dir"], "export.json")))
@@ -1010,17 +1069,18 @@ def test_session_persistence_and_clear():
     check(r["rc"] == 0, "store turn exits 0")
     check(session(r).get("codemode_store") == {"k": {"v": 42}}, "codemode store saved in session",
           str(session(r).get("codemode_store")))
-    # Second process resumes the session and can load the store.
+    sid = session(r).get("session_id")
+    # Second process explicitly resumes the session and can load the store.
     srv2 = Server([tool_call("codemode", {"code": 'return load("k")'}),
                    {"role": "assistant", "content": "ok"}])
-    r2 = run(None, server=srv2, workdir=r["dir"])
+    r2 = run(None, args=["--resume", "go"], server=srv2, workdir=r["dir"])
     srv2.close()
     check(len(r2["requests"][0]["messages"]) >= 4, "resumed session carries prior messages",
           str(len(r2["requests"][0]["messages"])))
     contains(last_tool(r2), '"v":42', "stored value loads in a later process")
     # /clear keeps system prompt and resets messages + codemode store.
     r3 = run(None, args=[], server=Server([]), workdir=r["dir"],
-             input_text="/clear\n/quit\n")
+             input_text="/resume %s\n/clear\n/quit\n" % sid)
     r3["server"].close()
     s = session(r3)
     check(len(s["messages"]) == 1 and s["messages"][0]["role"] == "system",
@@ -1227,9 +1287,9 @@ def test_image_read_attachments():
     stored = [m for m in session(r)["messages"] if m.get("role") == "tool" and m.get("images")]
     check(len(stored) == 5 and stored[0]["images"][0]["mime_type"] == "image/png" and
           stored[0]["images"][0]["data"] == png_b64, "image attachments persist in the session")
-    # A new process resumes the session and still sends the stored image.
+    # A new process explicitly resumes the session and still sends the stored image.
     srv2 = Server([{"role": "assistant", "content": "resumed"}])
-    r2 = run(None, server=srv2, workdir=r["dir"])
+    r2 = run(None, args=["--resume", "go"], server=srv2, workdir=r["dir"])
     srv2.close()
     resumed = last_request_messages(r2)
     check(any(p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/png;base64,")
@@ -1656,15 +1716,17 @@ def test_dynamic_tools():
         {"role": "assistant", "content": "ok"},
     ], workdir=d)
     contains(tool_messages(r)[0], 'Defined custom tool "inc"', "inc defined for persistence test")
-    r = run([], args=[], input_text="/clear\n/quit\n", workdir=d)
+    sid = session(r).get("session_id")
+    r = run([], args=[], input_text="/resume %s\n/clear\n/quit\n" % sid, workdir=d)
     check([x["name"] for x in session(r).get("custom_tools", [])] == ["inc"], "/clear keeps custom tools")
-    r = run([tool_call("inc", {"n": 4}, "p2"), {"role": "assistant", "content": "ok"}], workdir=d)
-    contains(tool_messages(r)[0], "5", "custom tool persists across sessions")
+    r = run([tool_call("inc", {"n": 4}, "p2"), {"role": "assistant", "content": "ok"}],
+            args=["--resume", "go"], workdir=d)
+    contains(tool_messages(r)[0], "5", "custom tool persists across resumed sessions")
     r = run([
         tool_call("define_tool", {"name": "inc", "description": "Double.", "code": "return args.n * 2"}, "p3"),
         tool_call("inc", {"n": 4}, "p4"),
         {"role": "assistant", "content": "ok"},
-    ], workdir=d)
+    ], args=["--resume", "go"], workdir=d)
     msgs = tool_messages(r)
     contains(msgs[-2], 'Updated custom tool "inc"', "define_tool can replace an existing custom tool")
     contains(msgs[-1], "8", "replaced custom tool runs new code")
@@ -1891,6 +1953,108 @@ def test_manual_compact_and_clear():
     check(len(last["messages"]) == 2, "/clear leaves system and new user message", str(last["messages"]))
 
 
+def test_compaction_stable_prefix_across_cuts():
+    responses = [{"role": "assistant", "content": chr(65 + i) * 12000} for i in range(7)]
+    srv = Server(responses)
+    r = run(None, args=[], server=srv,
+            input_text="\n".join(f"task{i}" for i in range(1, 7)) + "\n/quit\n",
+            env={"SOLOUA_CONTEXT_WINDOW": "8000", "SOLOUA_RESERVE_TOKENS": "0",
+                 "SOLOUA_CUT_AT": "1"})
+    srv.close()
+    summaries = []
+    for req in r["requests"]:
+        ms = req.get("messages", [])
+        if len(ms) > 1 and ms[1].get("role") == "user" and "Earlier conversation compacted" in (ms[1].get("content") or ""):
+            c = ms[1]["content"]
+            if not summaries or summaries[-1] != c:
+                summaries.append(c)
+    check(len(summaries) >= 2, "stable-prefix scenario compacts at least twice", str(len(summaries)))
+    for prev, cur in zip(summaries, summaries[1:]):
+        common = 0
+        while common < len(prev) and common < len(cur) and prev[common] == cur[common]:
+            common += 1
+        check(common >= len(prev) * 0.8 and common >= 400,
+              "next summary keeps the previous dialogue prefix unchanged", f"{common}/{len(prev)}")
+    comp = session(r).get("compaction", {})
+    check(bool(comp.get("stable_prefix")) and comp["summary"].startswith(comp["stable_prefix"]),
+          "compaction stores the cache-stable prefix", str(list(comp))[:200])
+
+
+def test_compaction_keeps_protocol_rounds_and_latest_prompt():
+    responses = [
+        {"role": "assistant", "content": "H" * 20000},
+        multiple_tool_calls([
+            ("bash", {"command": "echo ROUND_ONE"}),
+            ("read", {"path": "notes.txt"}),
+        ]),
+        {"role": "assistant", "content": "final"},
+    ]
+    srv = Server(responses)
+    r = run(None, args=[], server=srv,
+            input_text="first task\nsecond task\n/quit\n",
+            files={"notes.txt": "NOTES_ROUND\n"},
+            env={"SOLOUA_CONTEXT_WINDOW": "8000", "SOLOUA_RESERVE_TOKENS": "0",
+                 "SOLOUA_CUT_AT": "1"})
+    srv.close()
+    contains(r["out"], "context compacted", "protocol round scenario compacts")
+    for req in r["requests"]:
+        ms = req.get("messages", [])
+        calls = set()
+        for m in ms:
+            if m.get("role") == "assistant":
+                for tc in m.get("tool_calls") or []:
+                    if tc.get("id"):
+                        calls.add(tc["id"])
+            elif m.get("role") == "tool":
+                check(m.get("tool_call_id") in calls,
+                      "compaction never leaves an orphan tool result",
+                      str((m.get("tool_call_id"), sorted(calls))))
+        check(not ms or ms[0].get("role") == "system", "request starts with system")
+    last = last_request_messages(r)
+    joined = json.dumps(last)
+    check("second task" in joined, "latest user prompt survives compaction", joined[:400])
+
+
+def test_compaction_working_set_uses_current_disk_and_drops_stale_reads():
+    srv = Server([
+        tool_call("write", {"path": "a.txt", "content": "OLD_DISK_MARKER\n"}, "w1"),
+        tool_call("read", {"path": "notes.txt"}, "r1"),
+        tool_call("read", {"path": "notes.txt"}, "r2"),
+        tool_call("bash", {"command": "printf 'NEW_DISK_MARKER\\n' > a.txt && printf 'CHANGED_NOTES\\n' > notes.txt"}, "b1"),
+        {"role": "assistant", "content": "done"},
+    ])
+    r = run(None, args=[], server=srv, input_text="go\n/compact\n/quit\n",
+            files={"notes.txt": "STALE_READ_MARKER\n"},
+            env={"SOLOUA_CONTEXT_WINDOW": "8000", "SOLOUA_RESERVE_TOKENS": "0",
+                 "SOLOUA_CUT_AT": "1"})
+    srv.close()
+    summary = session(r).get("compaction", {}).get("summary", "")
+    contains(summary, "NEW_DISK_MARKER", "working set carries current disk content", summary[:800])
+    check("STALE_READ_MARKER" not in summary,
+          "stale read content is not carried after disk change", summary[:800])
+
+
+def test_recall_excludes_reasoning_and_paginates_index():
+    responses = [
+        {"role": "assistant", "content": "VISIBLE_ANSWER", "reasoning": "SECRET_REASONING"},
+        tool_call("recall", {"query": "SECRET_REASONING"}, "q1"),
+        tool_call("recall", {"index": 2, "offset": 0, "limit": 7}, "q2"),
+        {"role": "assistant", "content": "done"},
+    ]
+    srv = Server(responses)
+    r = run(None, args=[], server=srv,
+            input_text="first task\n/compact\nsecond task\n/quit\n",
+            env={"SOLOUA_CONTEXT_WINDOW": "8000", "SOLOUA_RESERVE_TOKENS": "0",
+                 "SOLOUA_CUT_AT": "1"})
+    srv.close()
+    msgs = tool_messages(r)
+    contains(msgs[0], "No matches found in history.", "recall query ignores hidden reasoning")
+    check("SECRET_REASONING" not in session(r).get("compaction", {}).get("summary", ""),
+          "summary does not copy hidden reasoning")
+    contains(msgs[1], "VISIBLE", "recall index pagination returns the selected slice", msgs[1][:300])
+    contains(msgs[1], "Use offset=7 to continue.", "recall index reports the next offset", msgs[1][:300])
+
+
 def test_interrupts():
     # SIGINT during an infinite codemode loop
     srv = Server([tool_call("codemode", {"code": "while true do end"}),
@@ -1942,6 +2106,7 @@ def main():
     tests = [
         test_schemas_and_provider,
         test_client_identity_headers,
+        test_startup_does_not_auto_resume,
         test_client_header_config,
         test_default_endpoint_placeholder,
         test_config_file_all_settings,
@@ -1982,6 +2147,10 @@ def main():
         test_compaction_shrinks_below_band,
         test_compaction_can_cut_all_recent_messages,
         test_compaction_marks_failed_actions,
+        test_compaction_stable_prefix_across_cuts,
+        test_compaction_keeps_protocol_rounds_and_latest_prompt,
+        test_compaction_working_set_uses_current_disk_and_drops_stale_reads,
+        test_recall_excludes_reasoning_and_paginates_index,
         test_resume_compacted_session_recall,
         test_manual_compact_and_clear,
         test_interrupts,
