@@ -124,7 +124,7 @@ static json_object *valid_compaction(void) {
   json_object *fi = G(co, "first_kept_index");
   if(!sum || !*sum || !fi || json_object_get_type(fi) != json_type_int) return 0;
   int idx = json_object_get_int(fi);
-  if(idx < 1 || (size_t)idx >= len) return 0;
+  if(idx < 1 || (size_t)idx > len) return 0;
   return co;
 }
 
@@ -144,7 +144,7 @@ json_object *tuck_request_messages(void) {
   size_t len = json_object_array_length(ms);
   int fi = GN(co, "first_kept_index", -1);
   const char *sum = GS(co, "summary");
-  if(fi < 1 || (size_t)fi >= len || !sum) return 0;
+  if(fi < 1 || (size_t)fi > len || !sum) return 0;
   json_object *out = json_object_new_array();
   json_object_array_add(out, json_object_get(json_object_array_get_idx(ms, 0)));
   json_object *sm = json_object_new_object();
@@ -787,9 +787,18 @@ int tuck_compact(int force) {
   long mandatory = 0;
   if(len) mandatory += msg_tokens(json_object_array_get_idx(ms, 0));
   mandatory += estimate_tools_tokens();
-  long avail = room > mandatory ? room - mandatory : 0;
-  long keep_budget = avail / 2;
-  if(keep_budget < 64) keep_budget = 64;
+  /* Land well below the trigger band (hysteresis), so the next turn does not
+     re-trigger compaction immediately. Keep at least enough room for a full
+     summary, and never let the post-compaction target exceed the band. */
+  long sum_cap = room / 4;
+  if(sum_cap < 256) sum_cap = 256;
+  if(sum_cap > 16000) sum_cap = 16000;
+  long target = band / 2;
+  if(target < mandatory + sum_cap) target = mandatory + sum_cap;
+  if(band > mandatory && target > band) target = band;
+  long avail = target > mandatory ? target - mandatory : 0;
+  long keep_budget = avail - sum_cap;
+  if(keep_budget < 0) keep_budget = 0;
 
   size_t boundary = len;
   long cost = 0;
@@ -803,19 +812,12 @@ int tuck_compact(int force) {
   }
   if(boundary == len || boundary <= 1) return 0;
 
-  long target = force ? room : band;
-  if(target <= 0) target = room;
-  if(target <= 0) target = 1;
-
   char *summary = 0;
   for(int attempt = 0; attempt < 64; attempt++) {
     long suffix = estimate_msgs_range(ms, boundary, len) + mandatory;
     long summary_tokens = target - suffix;
     if(summary_tokens < 32) summary_tokens = 32;
-    long cap = room / 4;
-    if(cap < 256) cap = 256;
-    if(cap > 16000) cap = 16000;
-    if(summary_tokens > cap) summary_tokens = cap;
+    if(summary_tokens > sum_cap) summary_tokens = sum_cap;
     size_t char_budget = (size_t)summary_tokens * 4;
     if(char_budget < 256) char_budget = 256;
     char *cand = build_summary(ms, len, boundary, char_budget);
@@ -823,7 +825,7 @@ int tuck_compact(int force) {
     if(after <= target || attempt == 63) { summary = cand; break; }
     free(cand);
     size_t nb = next_boundary(ms, boundary + 1, len);
-    if(nb == len || nb <= boundary) { /* cannot advance; rebuild at current and accept */
+    if(nb <= boundary) { /* cannot advance; rebuild at current and accept */
       summary = build_summary(ms, len, boundary, char_budget);
       break;
     }

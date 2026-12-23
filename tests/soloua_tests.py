@@ -202,6 +202,17 @@ def last_tool(r):
     return ms[-1] if ms else None
 
 
+def compact_stats(out):
+    stats = []
+    for line in out.splitlines():
+        if "context compacted:" not in line:
+            continue
+        tail = line.split("context compacted:", 1)[1]
+        before, rest = tail.split("->", 1)
+        stats.append((int(before.strip()), int(rest.strip().split()[0])))
+    return stats
+
+
 def cm(code, **kw):
     r = run([tool_call("codemode", {"code": code}), {"role": "assistant", "content": "final"}], **kw)
     r["result"] = last_tool(r)
@@ -421,6 +432,103 @@ no_color = true
     contains(r2["out"], "context_window = 32768 (config/env)", "config sets context_window")
     contains(r2["out"], "reserve_tokens = 2048", "config sets reserve_tokens")
     contains(r2["out"], "cut_at = 0.5", "config sets cut_at")
+
+
+def test_config_self_description():
+    d = make_workdir()
+    cfg = os.path.join(d, "soloua.conf")
+    with open(cfg, "w") as f:
+        f.write("endpoint = http://127.0.0.1:1/api\n"
+                "api_key = super-secret-value\n"
+                "model = cfg-model\n"
+                "reasoning_effort = low\n"
+                "timeout = 7\n"
+                "context_window = 32k\n")
+    srv = Server([])
+    r = run(None, args=["config", "schema"], server=srv, env={"SOLOUA_CONFIG": cfg})
+    keys = ["endpoint", "api_key", "model", "reasoning_effort", "temperature", "timeout",
+            "system_prompt", "tmpdir", "user_agent", "session_header", "shell", "no_color",
+            "context_window", "reserve_tokens", "cut_at"]
+    check(r["rc"] == 0, "config schema exits 0", r)
+    contains(r["out"], "Format: one key = value per line", "schema describes file format")
+    contains(r["out"], "$SOLOUA_CONFIG", "schema shows SOLOUA_CONFIG lookup")
+    contains(r["out"], "$XDG_CONFIG_HOME/soloua/config", "schema shows XDG lookup")
+    contains(r["out"], "$HOME/.config/soloua/config", "schema shows HOME lookup")
+    contains(r["out"], "defaults < config file < environment", "schema shows precedence")
+    for key in keys:
+        check(("\n  %s " % key) in ("\n" + r["out"]), "schema lists %s" % key)
+    for env in ["SOLOUA_ENDPOINT", "SOLOUA_API_KEY", "SOLOUA_TEMP", "SOLOUA_CUT_AT", "NO_COLOR"]:
+        contains(r["out"], env, "schema lists environment %s" % env)
+
+    # config init is the single source for the checked-in template.
+    p = subprocess.run([BIN, "config", "init"], capture_output=True, text=True, timeout=20)
+    template = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.example")
+    with open(template) as f:
+        expected = f.read()
+    check(p.returncode == 0 and p.stdout == expected,
+          "config.example matches soloua config init", p.stderr[:200])
+
+    r = run(None, args=["config", "path"], server=srv, env={"SOLOUA_CONFIG": cfg})
+    contains(r["out"], "selected config file: %s" % cfg, "config path prints SOLOUA_CONFIG")
+    contains(r["out"], "state: loaded", "config path reports loaded file")
+    contains(r["out"], "config dir: %s" % d, "config path prints config dir")
+
+    xdg = os.path.join(d, "xdg")
+    os.makedirs(os.path.join(xdg, "soloua"))
+    xcfg = os.path.join(xdg, "soloua", "config")
+    with open(xcfg, "w") as f:
+        f.write("# empty\n")
+    r = run(None, args=["config", "path"], server=srv,
+            env={"SOLOUA_CONFIG": None, "XDG_CONFIG_HOME": xdg})
+    contains(r["out"], "selected config file: %s" % xcfg, "config path falls back to XDG")
+    contains(r["out"], "state: loaded", "XDG config is loaded")
+
+    home = os.path.join(d, "home")
+    os.makedirs(home)
+    r = run(None, args=["config", "path"], server=srv,
+            env={"SOLOUA_CONFIG": None, "XDG_CONFIG_HOME": None, "HOME": home})
+    expected_home = os.path.join(home, ".config", "soloua", "config")
+    contains(r["out"], "selected config file: %s" % expected_home, "config path falls back to HOME")
+    contains(r["out"], "state: not found", "missing HOME config reported as not found")
+
+    r = run(None, args=["config", "show"], server=srv,
+            env={"SOLOUA_CONFIG": cfg, "SOLOUA_ENDPOINT": None,
+                 "SOLOUA_MODEL": "env-model", "SOLOUA_API_KEY": "env-secret"})
+    contains(r["out"], "= http://127.0.0.1:1/api (config)", "config show prints config value")
+    contains(r["out"], "= env-model (env)", "config show prints env override source")
+    contains(r["out"], "= low (config)", "config show prints reasoning source")
+    contains(r["out"], "= 7 (config)", "config show prints timeout")
+    contains(r["out"], "api_key", "config show lists api_key")
+    check("super-secret-value" not in r["out"] and "env-secret" not in r["out"],
+          "config show never prints api_key")
+    check("<set, 10 chars>" in r["out"], "config show reports api_key length only", r["out"])
+
+    # A session's model/reasoning/temperature values are visible with their source.
+    sess_dir = make_workdir({
+        ".soloua_sess.json": json.dumps({
+            "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
+            "session_id": "sess-id", "model": "sess-model", "reasoning_effort": "low",
+            "temperature": 0.25, "stream": False, "tool_choice": "auto", "tools": [],
+            "codemode_store": {}, "custom_tools": []
+        })
+    })
+    missing = os.path.join(d, "missing.conf")
+    r = run(None, args=["config", "show"], server=srv, workdir=sess_dir,
+            env={"SOLOUA_CONFIG": missing})
+    contains(r["out"], "= sess-model (session)", "config show reports session model source")
+    contains(r["out"], "= 0.25 (session)", "config show reports session temperature source")
+
+    # Runtime slash command overrides are visible in /config.
+    r = run(None, args=[], server=srv, input_text="/model runtime-model\n/config\n/quit\n",
+            env={"SOLOUA_CONFIG": missing})
+    contains(r["out"], "= runtime-model (runtime)", "/config reports runtime model source")
+
+    bad = os.path.join(d, "bad.conf")
+    with open(bad, "w") as f:
+        f.write("bogus = 1\n")
+    r = run(None, args=["config", "show"], server=srv, env={"SOLOUA_CONFIG": bad})
+    contains(r["err"], "run: soloua config schema", "unknown config key points to config schema")
+    srv.close()
 
 
 def test_models_and_repl_commands():
@@ -986,6 +1094,48 @@ def test_basic_tools_direct():
     contains(msgs[7], "Command exited with code 3", "bash reports nonzero exit")
     with open(os.path.join(r["dir"], "dir/a.txt")) as f:
         check(f.read() == "ONE\ntwo\nTHREE\n", "edit wrote expected content")
+
+
+def test_compaction_shrinks_below_band():
+    responses = [{"role": "assistant", "content": "A" * 22000} for _ in range(6)]
+    responses.append({"role": "assistant", "content": "ok"})
+    srv = Server(responses)
+    r = run(None, args=[], server=srv,
+             input_text="\n".join(f"u{i}" for i in range(1, 8)) + "\n/quit\n",
+             env={"SOLOUA_CONTEXT_WINDOW": "100000", "SOLOUA_RESERVE_TOKENS": "0",
+                  "SOLOUA_CUT_AT": "0.3"})
+    srv.close()
+    stats = compact_stats(r["out"])
+    check(len(stats) >= 1, "compaction triggers above band", r["out"][-300:])
+    if stats:
+        before, after = stats[0]
+        check(after < before * 0.6, "compaction lands well below the trigger band",
+              f"{before} -> {after}")
+    check(len(stats) == 1, "compaction does not immediately re-trigger on the next turn",
+          str(stats))
+
+
+def test_compaction_can_cut_all_recent_messages():
+    cmd = "python3 -c \"print('X'*40000)\""
+    srv = Server([tool_call("bash", {"command": cmd}, "b1"),
+                  {"role": "assistant", "content": "done"}])
+    r = run(None, args=[], server=srv, input_text="go\n/quit\n",
+            env={"SOLOUA_CONTEXT_WINDOW": "8000", "SOLOUA_RESERVE_TOKENS": "0",
+                 "SOLOUA_CUT_AT": "1"})
+    srv.close()
+    stats = compact_stats(r["out"])
+    check(bool(stats), "compaction triggers after a huge tool result", r["out"][-300:])
+    if stats:
+        before, after = stats[0]
+        check(after < before // 2, "compaction can drop the huge recent tool block",
+              f"{before} -> {after}")
+    msgs = last_request_messages(r)
+    check([m.get("role") for m in msgs] == ["system", "user"],
+          "request after cutting everything carries only system and summary", str([m.get("role") for m in msgs]))
+    check("Earlier conversation compacted" in (msgs[1].get("content") or ""),
+          "the remaining user message is the compaction summary")
+    check(all("X" * 1000 not in (m.get("content") or "") for m in msgs if isinstance(m.get("content"), str)),
+          "huge tool output is not resent raw after compaction")
 
 
 def test_read_edges():
@@ -1791,6 +1941,7 @@ def main():
         test_client_header_config,
         test_default_endpoint_placeholder,
         test_config_file_all_settings,
+        test_config_self_description,
         test_models_and_repl_commands,
         test_repl_multiline_continuation,
         test_temperature_validation,
@@ -1824,6 +1975,8 @@ def main():
         test_malformed_and_dead_rounds,
         test_context_config_and_api,
         test_compaction_and_recall,
+        test_compaction_shrinks_below_band,
+        test_compaction_can_cut_all_recent_messages,
         test_compaction_marks_failed_actions,
         test_resume_compacted_session_recall,
         test_manual_compact_and_clear,

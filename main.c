@@ -43,7 +43,7 @@ static double TEMP = 0.7;
 #define DEFAULT_REASON "high"
 #define DEFAULT_TIMEOUT 120
 #define DEFAULT_TEMP 0.7
-#define DEFAULT_RESERVE_TOKENS 16384L
+#define DEFAULT_RESERVE_TOKENS 16384
 #define DEFAULT_CUT_AT 1.0
 
 long CFG_CONTEXT_WINDOW = 0; /* 0 = auto (fetch from /models, fallback 128000) */
@@ -137,96 +137,227 @@ static int parse_double_value(const char *s, double *out) {
   return 1;
 }
 
-static void apply_setting(const char *where, const char *key, const char *val) {
-  if(!strcmp(key, "endpoint")) {
-    if(*val) setstr(&EP, val);
-  } else if(!strcmp(key, "api_key")) {
-    if(*val) setstr(&KEY, val);
-  } else if(!strcmp(key, "model")) {
-    if(*val) { setstr(&MOD, val); CFG_SET_MODEL = 1; }
-  } else if(!strcmp(key, "reasoning_effort")) {
-    if(*val) { setstr(&RSN, val); CFG_SET_REASON = 1; }
-  } else if(!strcmp(key, "temperature")) {
-    double d = 0;
-    if(!parse_double_value(val, &d)) {
-      fprintf(stderr, "soloua: %s: invalid temperature \"%s\"\n", where, val);
-      return;
-    }
-    TEMP = d;
-    CFG_SET_TEMP = 1;
-  } else if(!strcmp(key, "timeout")) {
-    char *end = 0;
-    errno = 0;
-    long v = strtol(val, &end, 10);
-    while(end && (*end == ' ' || *end == '\t')) end++;
-    if(end == val || errno || (end && *end) || v < INT_MIN || v > INT_MAX) {
-      fprintf(stderr, "soloua: %s: invalid timeout \"%s\"\n", where, val);
-      return;
-    }
-    TO = (int)v;
-  } else if(!strcmp(key, "system_prompt")) {
-    if(*val) setstr(&SYS, val);
-  } else if(!strcmp(key, "tmpdir")) {
-    if(*val) setstr(&TMP, val);
-  } else if(!strcmp(key, "user_agent")) {
-    if(*val) {
-      if(header_text_ok(val)) setstr(&UA, val);
-      else fprintf(stderr, "soloua: %s: invalid user_agent\n", where);
-    }
-  } else if(!strcmp(key, "session_header")) {
-    if(!*val) setstr(&SESS_HDR, "");
-    else if(header_name_ok(val)) setstr(&SESS_HDR, val);
-    else fprintf(stderr, "soloua: %s: invalid session_header\n", where);
-  } else if(!strcmp(key, "shell")) {
-    if(*val) {
-      if(strlen(val) >= sizeof SH) fprintf(stderr, "soloua: %s: shell path too long\n", where);
-      else if(access(val, X_OK)) fprintf(stderr, "soloua: %s: shell not executable \"%s\"\n", where, val);
-      else snprintf(SH, sizeof SH, "%s", val);
-    }
-  } else if(!strcmp(key, "no_color")) {
-    int b = 0;
-    if(parse_bool_value(val, &b)) CFG_NO_COLOR = b;
-    else fprintf(stderr, "soloua: %s: invalid no_color \"%s\"\n", where, val);
-  } else if(!strcmp(key, "context_window")) {
-    if(!strcasecmp(val, "auto")) { CFG_CONTEXT_WINDOW = 0; return; }
-    long v = 0;
-    if(parse_size_value(val, &v) != 0 || v <= 0) {
-      fprintf(stderr, "soloua: %s: invalid context_window \"%s\"\n", where, val);
-      return;
-    }
-    CFG_CONTEXT_WINDOW = v;
-  } else if(!strcmp(key, "reserve_tokens")) {
-    long v = 0;
-    if(parse_size_value(val, &v) != 0) {
-      fprintf(stderr, "soloua: %s: invalid reserve_tokens \"%s\"\n", where, val);
-      return;
-    }
-    CFG_RESERVE_TOKENS = v;
-  } else if(!strcmp(key, "cut_at")) {
-    double d = 0;
-    if(!parse_double_value(val, &d) || !(d > 0.0 && d <= 1.0)) {
-      fprintf(stderr, "soloua: %s: invalid cut_at \"%s\" (must be > 0 and <= 1)\n", where, val);
-      return;
-    }
-    CFG_CUT_AT = d;
-  } else {
-    fprintf(stderr, "soloua: %s: unknown config key \"%s\"\n", where, key);
+/* Configuration schema: one table drives parsing, environment overrides,
+   `soloua config schema/show/init`, /config, and generated config.example. */
+typedef enum {
+  CK_ENDPOINT, CK_API_KEY, CK_MODEL, CK_REASONING, CK_TEMPERATURE,
+  CK_TIMEOUT, CK_SYSTEM_PROMPT, CK_TMPDIR, CK_USER_AGENT,
+  CK_SESSION_HEADER, CK_SHELL, CK_NO_COLOR, CK_CONTEXT_WINDOW,
+  CK_RESERVE_TOKENS, CK_CUT_AT, CFG_COUNT
+} CFG_KEY;
+
+enum {
+  CFG_SECRET = 1u,
+  CFG_ENV_EMPTY = 2u,
+  CFG_ENV_PRESENCE = 4u
+};
+
+enum {
+  CFG_SRC_DEFAULT = 0,
+  CFG_SRC_CONFIG,
+  CFG_SRC_ENV,
+  CFG_SRC_SESSION,
+  CFG_SRC_RUNTIME
+};
+
+typedef struct {
+  CFG_KEY id;
+  const char *key;
+  const char *env;
+  const char *type;
+  const char *def;
+  const char *desc;
+  unsigned flags;
+} CFG_DEF;
+
+#define CFG_STR_(x) #x
+#define CFG_STR(x) CFG_STR_(x)
+
+static const CFG_DEF CFGS[] = {
+  { CK_ENDPOINT, "endpoint", "SOLOUA_ENDPOINT", "url", DEFAULT_ENDPOINT,
+    "OpenAI-compatible API base URL", 0 },
+  { CK_API_KEY, "api_key", "SOLOUA_API_KEY", "secret", "",
+    "API key sent as Authorization: Bearer ... (never printed)", CFG_SECRET },
+  { CK_MODEL, "model", "SOLOUA_MODEL", "string", DEFAULT_MODEL,
+    "Default model ID sent to /chat/completions and /models", 0 },
+  { CK_REASONING, "reasoning_effort", "SOLOUA_REASON", "string", DEFAULT_REASON,
+    "Default reasoning effort sent to the provider", 0 },
+  { CK_TEMPERATURE, "temperature", "SOLOUA_TEMP", "number", CFG_STR(DEFAULT_TEMP),
+    "Sampling temperature (finite number)", 0 },
+  { CK_TIMEOUT, "timeout", "SOLOUA_TIMEOUT", "integer", CFG_STR(DEFAULT_TIMEOUT),
+    "Default bash command timeout in seconds (<= 0 disables)", 0 },
+  { CK_SYSTEM_PROMPT, "system_prompt", "SOLOUA_SYSPROMPT", "string", "",
+    "Replace the built-in system prompt (empty keeps built-in)", 0 },
+  { CK_TMPDIR, "tmpdir", "SOLOUA_TMPDIR", "path", "",
+    "Temp/truncated-output directory (empty uses $TMPDIR/soloua or /tmp/soloua)", 0 },
+  { CK_USER_AGENT, "user_agent", "SOLOUA_USER_AGENT", "string", DEFAULT_USER_AGENT,
+    "HTTP User-Agent header", 0 },
+  { CK_SESSION_HEADER, "session_header", "SOLOUA_SESSION_HEADER", "string", DEFAULT_SESSION_HEADER,
+    "Header carrying the session ID (empty disables it)", CFG_ENV_EMPTY },
+  { CK_SHELL, "shell", "SOLOUA_SHELL", "path", "",
+    "Shell executable for bash (empty auto-detects /bin/bash, $SHELL, /bin/sh)", 0 },
+  { CK_NO_COLOR, "no_color", "NO_COLOR", "bool", "false",
+    "Disable ANSI colors; any NO_COLOR environment variable forces off", CFG_ENV_PRESENCE },
+  { CK_CONTEXT_WINDOW, "context_window", "SOLOUA_CONTEXT_WINDOW", "size|auto", "auto",
+    "Model context window tokens, k/m suffixes, or auto (reads /models, fallback 128000)", 0 },
+  { CK_RESERVE_TOKENS, "reserve_tokens", "SOLOUA_RESERVE_TOKENS", "size",
+    CFG_STR(DEFAULT_RESERVE_TOKENS), "Tokens reserved for the model reply", 0 },
+  { CK_CUT_AT, "cut_at", "SOLOUA_CUT_AT", "ratio (0..1]", CFG_STR(DEFAULT_CUT_AT),
+    "Compaction trigger ratio; must satisfy 0 < cut_at <= 1", 0 },
+};
+
+static unsigned char CFG_SRC[CFG_COUNT];
+static char *CFG_FILE = 0;
+static int CFG_FILE_LOADED = 0;
+
+static const CFG_DEF *cfg_find(const char *key) {
+  if(!key) return 0;
+  for(size_t i = 0; i < sizeof(CFGS) / sizeof(CFGS[0]); i++)
+    if(!strcmp(CFGS[i].key, key)) return &CFGS[i];
+  return 0;
+}
+
+static const char *cfg_source_name(unsigned char src) {
+  switch(src) {
+    case CFG_SRC_CONFIG: return "config";
+    case CFG_SRC_ENV: return "env";
+    case CFG_SRC_SESSION: return "session";
+    case CFG_SRC_RUNTIME: return "runtime";
+    default: return "default";
   }
 }
 
-static void load_config_file(void) {
-  const char *path = getenv("SOLOUA_CONFIG");
-  char *built = 0;
-  if(!path || !*path) {
-    char *d = config_dir();
-    if(d) built = path_join(d, "config");
-    free(d);
-    path = built;
+static char *config_file_path(void) {
+  const char *cfg = getenv("SOLOUA_CONFIG");
+  if(cfg && *cfg) return xstrdup(cfg);
+  char *d = config_dir();
+  if(!d) return 0;
+  char *p = path_join(d, "config");
+  free(d);
+  return p;
+}
+
+static void apply_setting(int source, const char *where, const char *key, const char *val) {
+  const CFG_DEF *def = cfg_find(key);
+  if(!def) {
+    fprintf(stderr, "soloua: %s: unknown config key \"%s\" (run: soloua config schema)\n", where, key);
+    return;
   }
-  if(!path || !*path) { free(built); return; }
+  if(!*val && def->id != CK_SESSION_HEADER) return;
+  int changed = 0;
+  switch(def->id) {
+    case CK_ENDPOINT:
+      if(*val) { setstr(&EP, val); changed = 1; }
+      break;
+    case CK_API_KEY:
+      if(*val) { setstr(&KEY, val); changed = 1; }
+      break;
+    case CK_MODEL:
+      if(*val) { setstr(&MOD, val); CFG_SET_MODEL = 1; changed = 1; }
+      break;
+    case CK_REASONING:
+      if(*val) { setstr(&RSN, val); CFG_SET_REASON = 1; changed = 1; }
+      break;
+    case CK_TEMPERATURE: {
+      double d = 0;
+      if(!parse_double_value(val, &d)) {
+        fprintf(stderr, "soloua: %s: invalid temperature \"%s\"\n", where, val);
+        break;
+      }
+      TEMP = d;
+      CFG_SET_TEMP = 1;
+      changed = 1;
+      break;
+    }
+    case CK_TIMEOUT: {
+      char *end = 0;
+      errno = 0;
+      long v = strtol(val, &end, 10);
+      while(end && (*end == ' ' || *end == '\t')) end++;
+      if(end == val || errno || (end && *end) || v < INT_MIN || v > INT_MAX) {
+        fprintf(stderr, "soloua: %s: invalid timeout \"%s\"\n", where, val);
+        break;
+      }
+      TO = (int)v;
+      changed = 1;
+      break;
+    }
+    case CK_SYSTEM_PROMPT:
+      if(*val) { setstr(&SYS, val); changed = 1; }
+      break;
+    case CK_TMPDIR:
+      if(*val) { setstr(&TMP, val); changed = 1; }
+      break;
+    case CK_USER_AGENT:
+      if(*val) {
+        if(header_text_ok(val)) { setstr(&UA, val); changed = 1; }
+        else fprintf(stderr, "soloua: %s: invalid user_agent\n", where);
+      }
+      break;
+    case CK_SESSION_HEADER:
+      if(!*val) { setstr(&SESS_HDR, ""); changed = 1; }
+      else if(header_name_ok(val)) { setstr(&SESS_HDR, val); changed = 1; }
+      else fprintf(stderr, "soloua: %s: invalid session_header\n", where);
+      break;
+    case CK_SHELL:
+      if(*val) {
+        if(strlen(val) >= sizeof SH) fprintf(stderr, "soloua: %s: shell path too long\n", where);
+        else if(access(val, X_OK)) fprintf(stderr, "soloua: %s: shell not executable \"%s\"\n", where, val);
+        else { snprintf(SH, sizeof SH, "%s", val); changed = 1; }
+      }
+      break;
+    case CK_NO_COLOR: {
+      int b = 0;
+      if(parse_bool_value(val, &b)) { CFG_NO_COLOR = b; changed = 1; }
+      else fprintf(stderr, "soloua: %s: invalid no_color \"%s\"\n", where, val);
+      break;
+    }
+    case CK_CONTEXT_WINDOW:
+      if(!strcasecmp(val, "auto")) { CFG_CONTEXT_WINDOW = 0; changed = 1; }
+      else {
+        long v = 0;
+        if(parse_size_value(val, &v) != 0 || v <= 0) {
+          fprintf(stderr, "soloua: %s: invalid context_window \"%s\"\n", where, val);
+          break;
+        }
+        CFG_CONTEXT_WINDOW = v;
+        changed = 1;
+      }
+      break;
+    case CK_RESERVE_TOKENS: {
+      long v = 0;
+      if(parse_size_value(val, &v) != 0) {
+        fprintf(stderr, "soloua: %s: invalid reserve_tokens \"%s\"\n", where, val);
+        break;
+      }
+      CFG_RESERVE_TOKENS = v;
+      changed = 1;
+      break;
+    }
+    case CK_CUT_AT: {
+      double d = 0;
+      if(!parse_double_value(val, &d) || !(d > 0.0 && d <= 1.0)) {
+        fprintf(stderr, "soloua: %s: invalid cut_at \"%s\" (must be > 0 and <= 1)\n", where, val);
+        break;
+      }
+      CFG_CUT_AT = d;
+      changed = 1;
+      break;
+    }
+    default: break;
+  }
+  if(changed) CFG_SRC[def->id] = (unsigned char)source;
+}
+
+static void load_config_file(void) {
+  free(CFG_FILE);
+  CFG_FILE = config_file_path();
+  CFG_FILE_LOADED = 0;
+  if(!CFG_FILE) return;
   size_t len = 0; int err = 0;
-  char *data = read_file_all(path, &len, &err);
-  if(!data) { free(built); return; }
+  char *data = read_file_all(CFG_FILE, &len, &err);
+  if(!data) return;
+  CFG_FILE_LOADED = 1;
   char *p = data;
   char *end = data + len;
   while(p < end) {
@@ -243,7 +374,7 @@ static void load_config_file(void) {
     if(*s) {
       char *eq = strchr(s, '=');
       if(!eq) {
-        fprintf(stderr, "soloua: %s: expected key = value, got \"%s\"\n", path, s);
+        fprintf(stderr, "soloua: %s: expected key = value, got \"%s\"\n", CFG_FILE, s);
       } else {
         *eq = 0;
         char *k = s;
@@ -251,7 +382,7 @@ static void load_config_file(void) {
         while(ke > k && isspace((unsigned char)ke[-1])) *--ke = 0;
         char *v = eq + 1;
         while(*v && isspace((unsigned char)*v)) v++;
-        apply_setting(path, k, v);
+        apply_setting(CFG_SRC_CONFIG, CFG_FILE, k, v);
       }
     }
     free(line);
@@ -259,26 +390,171 @@ static void load_config_file(void) {
     p = nl + 1;
   }
   free(data);
-  free(built);
 }
 
 static void load_env_overrides(void) {
-  const char *v;
-  if((v = getenv("SOLOUA_ENDPOINT")) && *v) apply_setting("SOLOUA_ENDPOINT", "endpoint", v);
-  if((v = getenv("SOLOUA_API_KEY")) && *v) apply_setting("SOLOUA_API_KEY", "api_key", v);
-  if((v = getenv("SOLOUA_MODEL")) && *v) apply_setting("SOLOUA_MODEL", "model", v);
-  if((v = getenv("SOLOUA_REASON")) && *v) apply_setting("SOLOUA_REASON", "reasoning_effort", v);
-  if((v = getenv("SOLOUA_TEMP")) && *v) apply_setting("SOLOUA_TEMP", "temperature", v);
-  if((v = getenv("SOLOUA_TIMEOUT")) && *v) apply_setting("SOLOUA_TIMEOUT", "timeout", v);
-  if((v = getenv("SOLOUA_SYSPROMPT")) && *v) apply_setting("SOLOUA_SYSPROMPT", "system_prompt", v);
-  if((v = getenv("SOLOUA_TMPDIR")) && *v) apply_setting("SOLOUA_TMPDIR", "tmpdir", v);
-  if((v = getenv("SOLOUA_USER_AGENT")) && *v) apply_setting("SOLOUA_USER_AGENT", "user_agent", v);
-  if((v = getenv("SOLOUA_SESSION_HEADER"))) apply_setting("SOLOUA_SESSION_HEADER", "session_header", v);
-  if((v = getenv("SOLOUA_SHELL")) && *v) apply_setting("SOLOUA_SHELL", "shell", v);
-  if(getenv("NO_COLOR")) CFG_NO_COLOR = 1;
-  if((v = getenv("SOLOUA_CONTEXT_WINDOW")) && *v) apply_setting("SOLOUA_CONTEXT_WINDOW", "context_window", v);
-  if((v = getenv("SOLOUA_RESERVE_TOKENS")) && *v) apply_setting("SOLOUA_RESERVE_TOKENS", "reserve_tokens", v);
-  if((v = getenv("SOLOUA_CUT_AT")) && *v) apply_setting("SOLOUA_CUT_AT", "cut_at", v);
+  for(size_t i = 0; i < sizeof(CFGS) / sizeof(CFGS[0]); i++) {
+    const CFG_DEF *def = &CFGS[i];
+    if(!def->env) continue;
+    if(def->flags & CFG_ENV_PRESENCE) {
+      if(getenv(def->env)) apply_setting(CFG_SRC_ENV, def->env, def->key, "1");
+      continue;
+    }
+    const char *v = getenv(def->env);
+    if(!v) continue;
+    if(!*v && !(def->flags & CFG_ENV_EMPTY)) continue;
+    apply_setting(CFG_SRC_ENV, def->env, def->key, v);
+  }
+}
+
+static const char *cfg_default_label(const CFG_DEF *def) {
+  if(def->def && *def->def) return def->def;
+  switch(def->id) {
+    case CK_API_KEY: return "(unset)";
+    case CK_SYSTEM_PROMPT: return "(built-in)";
+    case CK_TMPDIR: return "(auto)";
+    case CK_SHELL: return "(auto)";
+    default: return "(empty)";
+  }
+}
+
+static void config_usage(FILE *f) {
+  fprintf(f, "Usage: soloua config <path|schema|show|init>\n");
+  fprintf(f, "  path    show config lookup order, selected file and load state\n");
+  fprintf(f, "  schema  list every key, type, default and environment variable\n");
+  fprintf(f, "  show    show effective values and where they came from\n");
+  fprintf(f, "  init    print a commented configuration template to stdout\n");
+}
+
+static void config_schema_info(void) {
+  puts("Soloua configuration schema");
+  puts("Format: one key = value per line; '#' starts a comment. Surrounding whitespace is trimmed;");
+  puts("there is no quoting or multiline syntax. Empty values keep the default except session_header,");
+  puts("where empty disables the header. Unknown keys and invalid values are rejected.");
+  puts("Precedence: defaults < config file < environment < session file (model, reasoning_effort, temperature) < runtime commands.");
+  puts("");
+  puts("Config file lookup (first match wins):");
+  puts("  1. $SOLOUA_CONFIG (the file itself), when set and non-empty");
+  puts("  2. $XDG_CONFIG_HOME/soloua/config, when XDG_CONFIG_HOME is set and non-empty");
+  puts("  3. $HOME/.config/soloua/config, when HOME is set and non-empty");
+  puts("  4. otherwise no config file is read");
+  puts("");
+  printf("%-18s %-13s %-22s %-22s %s\n", "key", "type", "default", "environment", "description");
+  for(size_t i = 0; i < sizeof(CFGS) / sizeof(CFGS[0]); i++) {
+    const CFG_DEF *d = &CFGS[i];
+    printf("  %-16s %-13s %-22s %-22s %s\n", d->key, d->type, cfg_default_label(d),
+           d->env ? d->env : "-", d->desc);
+    if(d->flags & CFG_SECRET) printf("  %-16s never printed by config show; keep it out of version control\n", "");
+  }
+}
+
+static void config_init_info(void) {
+  puts("# Soloua configuration template (generated by `soloua config init`)");
+  puts("#");
+  puts("# Format: one key = value per line; '#' starts a comment; no quoting or multiline values.");
+  puts("# Precedence: defaults < config file < environment < session file < runtime commands.");
+  puts("#");
+  puts("# Config file lookup (first match wins):");
+  puts("#   1. $SOLOUA_CONFIG (the file itself), when set and non-empty");
+  puts("#   2. $XDG_CONFIG_HOME/soloua/config, when XDG_CONFIG_HOME is set and non-empty");
+  puts("#   3. $HOME/.config/soloua/config, when HOME is set and non-empty");
+  puts("#   4. otherwise no config file is read");
+  puts("# Empty values keep the default except session_header (empty disables it).");
+  for(size_t i = 0; i < sizeof(CFGS) / sizeof(CFGS[0]); i++) {
+    const CFG_DEF *d = &CFGS[i];
+    puts("");
+    printf("# %s\n", d->desc);
+    if(d->env) printf("# Environment variable: %s\n", d->env);
+    if(d->flags & CFG_SECRET) puts("# Keep this file private; do not commit a real key.");
+    printf("%s =%s%s\n", d->key, (d->def && *d->def) ? " " : "", d->def ? d->def : "");
+  }
+}
+
+static void config_print_lookup_order(void) {
+  const char *cfg = getenv("SOLOUA_CONFIG");
+  const char *xdg = getenv("XDG_CONFIG_HOME");
+  const char *home = getenv("HOME");
+  char *xp = 0, *hp = 0;
+  if(xdg && *xdg) {
+    char *d = path_join(xdg, "soloua");
+    xp = path_join(d, "config");
+    free(d);
+  }
+  if(home && *home) {
+    char *b = path_join(home, ".config");
+    char *d = path_join(b, "soloua");
+    hp = path_join(d, "config");
+    free(d);
+    free(b);
+  }
+  int selected = 0;
+  printf("  1. $SOLOUA_CONFIG = %s%s\n", cfg && *cfg ? cfg : "(unset)",
+         cfg && *cfg ? (selected = 1, " (selected)") : "");
+  printf("  2. $XDG_CONFIG_HOME/soloua/config = %s%s\n", xp ? xp : "(skip)",
+         xp && !selected ? (selected = 1, " (selected)") : "");
+  printf("  3. $HOME/.config/soloua/config = %s%s\n", hp ? hp : "(skip)",
+         hp && !selected ? (selected = 1, " (selected)") : "");
+  puts("  4. otherwise no config file");
+  free(xp);
+  free(hp);
+}
+
+static void config_path_info(void) {
+  char *sel = config_file_path();
+  puts("Config file lookup (first match wins):");
+  config_print_lookup_order();
+  if(!sel) puts("selected config file: (none)");
+  else {
+    printf("selected config file: %s\n", sel);
+    if(CFG_FILE && !strcmp(CFG_FILE, sel) && CFG_FILE_LOADED) puts("state: loaded");
+    else if(path_exists(sel)) puts("state: present (not loaded)");
+    else puts("state: not found");
+  }
+  char *d = config_dir();
+  printf("config dir: %s\n", d ? d : "(none)");
+  free(d);
+  free(sel);
+}
+
+static void config_show_info(void) {
+  puts("Effective configuration (source in parentheses):");
+  for(size_t i = 0; i < sizeof(CFGS) / sizeof(CFGS[0]); i++) {
+    const CFG_DEF *d = &CFGS[i];
+    char buf[256];
+    const char *val = buf;
+    switch(d->id) {
+      case CK_ENDPOINT: val = EP && *EP ? EP : "<unset>"; break;
+      case CK_API_KEY:
+        if(KEY && *KEY) snprintf(buf, sizeof buf, "<set, %zu chars>", strlen(KEY));
+        else snprintf(buf, sizeof buf, "<unset>");
+        break;
+      case CK_MODEL: val = MOD && *MOD ? MOD : "<unset>"; break;
+      case CK_REASONING: val = RSN && *RSN ? RSN : "<unset>"; break;
+      case CK_TEMPERATURE: snprintf(buf, sizeof buf, "%g", TEMP); break;
+      case CK_TIMEOUT: snprintf(buf, sizeof buf, "%d", TO); break;
+      case CK_SYSTEM_PROMPT:
+        if(SYS && *SYS) {
+          char one[180];
+          oneline(one, sizeof one, SYS, sizeof one - 1);
+          if(strlen(SYS) > strlen(one)) snprintf(buf, sizeof buf, "%s... (%zu chars)", one, strlen(SYS));
+          else snprintf(buf, sizeof buf, "%s", one);
+        } else snprintf(buf, sizeof buf, "<built-in>");
+        break;
+      case CK_TMPDIR: val = TMP && *TMP ? TMP : "<auto>"; break;
+      case CK_USER_AGENT: val = UA && *UA ? UA : "<unset>"; break;
+      case CK_SESSION_HEADER: val = SESS_HDR && *SESS_HDR ? SESS_HDR : "<disabled>"; break;
+      case CK_SHELL: val = SH[0] ? SH : "<auto>"; break;
+      case CK_NO_COLOR: val = CFG_NO_COLOR ? "true" : "false"; break;
+      case CK_CONTEXT_WINDOW:
+        if(CFG_CONTEXT_WINDOW > 0) snprintf(buf, sizeof buf, "%ld", CFG_CONTEXT_WINDOW);
+        else snprintf(buf, sizeof buf, "auto");
+        break;
+      case CK_RESERVE_TOKENS: snprintf(buf, sizeof buf, "%ld", CFG_RESERVE_TOKENS); break;
+      case CK_CUT_AT: snprintf(buf, sizeof buf, "%g", CFG_CUT_AT); break;
+      default: val = "<unset>"; break;
+    }
+    printf("  %-16s = %s (%s)\n", d->key, val, cfg_source_name(CFG_SRC[d->id]));
+  }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -786,9 +1062,18 @@ void session_tools_changed(void) {
 static void sync_globals_from_session(void) {
   const char *s;
   if(!SSN) return;
-  if((s = GS(SSN, "model")) && *s) setstr(&MOD, s);
-  if((s = GS(SSN, "reasoning_effort")) && *s) setstr(&RSN, s);
-  if(G(SSN, "temperature")) TEMP = GD(SSN, "temperature", TEMP);
+  if((s = GS(SSN, "model")) && *s && (!MOD || strcmp(MOD, s))) {
+    setstr(&MOD, s);
+    CFG_SRC[CK_MODEL] = CFG_SRC_SESSION;
+  }
+  if((s = GS(SSN, "reasoning_effort")) && *s && (!RSN || strcmp(RSN, s))) {
+    setstr(&RSN, s);
+    CFG_SRC[CK_REASONING] = CFG_SRC_SESSION;
+  }
+  if(G(SSN, "temperature")) {
+    double t = GD(SSN, "temperature", TEMP);
+    if(t != TEMP) { TEMP = t; CFG_SRC[CK_TEMPERATURE] = CFG_SRC_SESSION; }
+  }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1011,6 +1296,7 @@ static int cmd_skills(char *l);
 static int cmd_mcp(char *l);
 static int cmd_compact(char *l);
 static int cmd_context(char *l);
+static int cmd_config(char *l);
 static int cmd_models(char *l);
 static int cmd_model(char *l);
 static int cmd_reasoning(char *l);
@@ -1032,6 +1318,7 @@ static const CMD CMDS[] = {
   { "mcp", "", "list configured MCP servers and tools", 0, cmd_mcp },
   { "compact", "", "compact older conversation history now (deterministic, no model call)", 0, cmd_compact },
   { "context", "", "show context window, budget, estimate and compaction state", 0, cmd_context },
+  { "config", "[show|path|schema|init]", "show effective config or inspect schema/path/template", 0, cmd_config },
   { "models", "", "list models available at the endpoint", 0, cmd_models },
   { "model", "[id]", "show or switch the model for the rest of this session", 0, cmd_model },
   { "reasoning", "[level]", "show or set reasoning_effort (e.g. minimal, low, medium, high)", 0, cmd_reasoning },
@@ -1096,8 +1383,13 @@ static void print_help_text(void) {
 static void print_usage(void) {
   printf("Soloua %s: a minimal coding agent with a LuaJIT codemode.\n", SOLOUA_VERSION);
   puts("Usage: soloua [options] [prompt]");
+  puts("       soloua config <path|schema|show|init>");
   puts("  --help, -h      show this help and exit");
   puts("  --version, -V   show version and exit");
+  puts("  config path     show config lookup order, selected file, and load state");
+  puts("  config schema   list every config key, type, default, and environment variable");
+  puts("  config show     show effective configuration values and their sources");
+  puts("  config init     print a commented configuration template to stdout");
   puts("");
   puts("With a prompt argument Soloua asks once and exits (non-interactive);");
   puts("with no arguments it starts the interactive REPL.");
@@ -1106,10 +1398,9 @@ static void print_usage(void) {
   print_command_rows();
   puts("Anything not starting with / or ! is sent to the agent as a task.");
   puts("");
-  puts("Environment: SOLOUA_API_KEY, SOLOUA_ENDPOINT, SOLOUA_MODEL, SOLOUA_REASON,");
-  puts("  SOLOUA_TEMP, SOLOUA_TIMEOUT, SOLOUA_SYSPROMPT, SOLOUA_TMPDIR, NO_COLOR,");
-  puts("  SOLOUA_CONFIG, SOLOUA_CONTEXT_WINDOW, SOLOUA_RESERVE_TOKENS, SOLOUA_CUT_AT");
-  puts("See README.md for details.");
+  puts("Config file: $SOLOUA_CONFIG, else $XDG_CONFIG_HOME/soloua/config,");
+  puts("  else $HOME/.config/soloua/config. Run `soloua config schema` for all keys.");
+  puts("See README.md and docs/config.md for details.");
 }
 
 static char *greeting_commands(void) {
@@ -1859,6 +2150,16 @@ static int cmd_context(char *l) {
   return 0;
 }
 
+static int cmd_config(char *l) {
+  char *v = arg_of(l, 7);
+  if(!*v || !strcmp(v, "show")) config_show_info();
+  else if(!strcmp(v, "path")) config_path_info();
+  else if(!strcmp(v, "schema")) config_schema_info();
+  else if(!strcmp(v, "init")) config_init_info();
+  else config_usage(stdout);
+  return 0;
+}
+
 static int cmd_models(char *l) {
   (void)l;
   json_object *r = provider_get("/models");
@@ -1898,6 +2199,7 @@ static int cmd_model(char *l) {
   char *v = arg_of(l, 6);
   if(*v) {
     setstr(&MOD, v);
+    CFG_SRC[CK_MODEL] = CFG_SRC_RUNTIME;
     A(SSN, "model", S(MOD));
     tuck_reset_cache();
     session_save();
@@ -1910,6 +2212,7 @@ static int cmd_reasoning(char *l) {
   char *v = arg_of(l, is_cmd(l, "/reasoning") ? 10 : 17);
   if(*v) {
     setstr(&RSN, v);
+    CFG_SRC[CK_REASONING] = CFG_SRC_RUNTIME;
     A(SSN, "reasoning_effort", S(RSN));
     session_save();
     printf("reasoning_effort = %s\n", RSN);
@@ -1926,6 +2229,7 @@ static int cmd_temperature(char *l) {
       return 0;
     }
     TEMP = d;
+    CFG_SRC[CK_TEMPERATURE] = CFG_SRC_RUNTIME;
     A(SSN, "temperature", D(TEMP));
     session_save();
     printf("temperature = %g\n", TEMP);
@@ -1935,8 +2239,13 @@ static int cmd_temperature(char *l) {
 
 static int cmd_api_key(char *l) {
   char *v = arg_of(l, 8);
-  if(*v && (!strcmp(v, "null") || !strcmp(v, "none") || !strcmp(v, "off") || !strcmp(v, "-"))) { free(KEY); KEY = 0; }
-  else if(*v) setstr(&KEY, v);
+  if(*v && (!strcmp(v, "null") || !strcmp(v, "none") || !strcmp(v, "off") || !strcmp(v, "-"))) {
+    free(KEY); KEY = 0;
+    CFG_SRC[CK_API_KEY] = CFG_SRC_RUNTIME;
+  } else if(*v) {
+    setstr(&KEY, v);
+    CFG_SRC[CK_API_KEY] = CFG_SRC_RUNTIME;
+  }
   if(*v) tuck_reset_cache();
   if(KEY) printf("api_key = set, %d chars\n", (int)strlen(KEY));
   else puts("api_key = unset");
@@ -1948,6 +2257,7 @@ static int cmd_endpoint(char *l) {
   if(*v) {
     setstr(&EP, v);
     strip_trailing_slashes(EP);
+    CFG_SRC[CK_ENDPOINT] = CFG_SRC_RUNTIME;
     tuck_reset_cache();
   }
   printf("endpoint = %s\n", EP);
@@ -2062,6 +2372,21 @@ int main(int argc, char **argv) {
       return 0;
     }
   }
+  const char *cfgsub = 0;
+  int cfg_cli = argc > 1 && !strcmp(argv[1], "config");
+  if(cfg_cli) {
+    cfgsub = argc > 2 ? argv[2] : "";
+    if(!*cfgsub || !strcmp(cfgsub, "help") || !strcmp(cfgsub, "--help") || !strcmp(cfgsub, "-h")) {
+      config_usage(!*cfgsub ? stderr : stdout);
+      return *cfgsub ? 0 : 2;
+    }
+    if(!strcmp(cfgsub, "schema")) { config_schema_info(); return 0; }
+    if(!strcmp(cfgsub, "init")) { config_init_info(); return 0; }
+    if(strcmp(cfgsub, "path") && strcmp(cfgsub, "show")) {
+      config_usage(stderr);
+      return 2;
+    }
+  }
   for(i = 1; i < argc; i++) jl += strlen(argv[i]) + 1;
   task = malloc(jl + 1);
   task[0] = 0;
@@ -2096,11 +2421,26 @@ int main(int argc, char **argv) {
       snprintf(SH, sizeof SH, "%s", e);
     else snprintf(SH, sizeof SH, "/bin/sh");
   }
+  if(cfg_cli && !strcmp(cfgsub, "path")) { config_path_info(); return 0; }
   if(getcwd(cwd, sizeof cwd)) {
     size_t n = strlen(cwd) + 32;
     SF = malloc(n);
     snprintf(SF, n, "%s/.soloua_sess.json", cwd);
     SDIR = path_join(cwd, ".soloua_sessions");
+  }
+  if(cfg_cli) {
+    unsigned char msrc = CFG_SRC[CK_MODEL], rsrc = CFG_SRC[CK_REASONING], tsrc = CFG_SRC[CK_TEMPERATURE];
+    char *ov_model = CFG_SET_MODEL ? xstrdup(MOD) : 0;
+    char *ov_reason = CFG_SET_REASON ? xstrdup(RSN) : 0;
+    int ov_temp = CFG_SET_TEMP;
+    double ov_temp_val = TEMP;
+    session_load();
+    if(SSN) sync_globals_from_session();
+    if(ov_model) { setstr(&MOD, ov_model); CFG_SRC[CK_MODEL] = msrc; free(ov_model); }
+    if(ov_temp) { TEMP = ov_temp_val; CFG_SRC[CK_TEMPERATURE] = tsrc; }
+    if(ov_reason) { setstr(&RSN, ov_reason); CFG_SRC[CK_REASONING] = rsrc; free(ov_reason); }
+    config_show_info();
+    return 0;
   }
   if(stat(TMP, &st)) mkdir_p(TMP);
   signal(SIGINT, onint);
@@ -2115,14 +2455,15 @@ int main(int argc, char **argv) {
   char *ov_reason = CFG_SET_REASON ? xstrdup(RSN) : 0;
   int ov_temp = CFG_SET_TEMP;
   double ov_temp_val = TEMP;
+  unsigned char ov_model_src = CFG_SRC[CK_MODEL], ov_reason_src = CFG_SRC[CK_REASONING], ov_temp_src = CFG_SRC[CK_TEMPERATURE];
   create_session();
   session_load();
   ensure_session_id(0);
   sync_globals_from_session();
   /* Config/env overrides saved settings when explicitly present at startup. */
-  if(ov_model) { setstr(&MOD, ov_model); A(SSN, "model", S(ov_model)); free(ov_model); }
-  if(ov_temp) { TEMP = ov_temp_val; A(SSN, "temperature", D(TEMP)); }
-  if(ov_reason) { setstr(&RSN, ov_reason); A(SSN, "reasoning_effort", S(ov_reason)); free(ov_reason); }
+  if(ov_model) { setstr(&MOD, ov_model); A(SSN, "model", S(ov_model)); CFG_SRC[CK_MODEL] = ov_model_src; free(ov_model); }
+  if(ov_temp) { TEMP = ov_temp_val; A(SSN, "temperature", D(TEMP)); CFG_SRC[CK_TEMPERATURE] = ov_temp_src; }
+  if(ov_reason) { setstr(&RSN, ov_reason); A(SSN, "reasoning_effort", S(ov_reason)); CFG_SRC[CK_REASONING] = ov_reason_src; free(ov_reason); }
   sync_session_defaults();
 
   if(!isatty(1) || CFG_NO_COLOR) CLR = 0;

@@ -71,7 +71,7 @@ soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
 
 非交互模式退出码：`0` 成功，`1` 请求/模型失败，`130` Ctrl-C，`!cmd` 返回命令自己的退出码。
 
-命令行选项：`--help` / `-h` 打印用法和 REPL 命令列表后退出；`--version` / `-V` 打印版本后退出。
+命令行选项：`--help` / `-h` 打印用法和 REPL 命令列表后退出；`--version` / `-V` 打印版本后退出。配置本身是自描述的：`soloua config path` 显示读取顺序和加载状态，`soloua config schema` 列出所有键、类型、默认值和环境变量，`soloua config show` 显示当前生效值及来源（不显示 API key），`soloua config init` 打印带注释的配置模板。
 
 ### 环境变量
 
@@ -96,7 +96,7 @@ soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
 | `SOLOUA_USER_AGENT` | 请求的 `User-Agent`，用于自报客户端身份 | `soloua/1.0` |
 | `SOLOUA_SESSION_HEADER` | 承载稳定会话 ID 的请求头名；设为空字符串禁用 | `x-opencode-session` |
 
-所有常规设置都可以写在配置文件里（默认 `~/.config/soloua/config`，或由 `SOLOUA_CONFIG` 指定），包括 `endpoint`、`api_key`、`model`、`reasoning_effort`、`temperature`、`timeout`、`system_prompt`、`tmpdir`、`user_agent`、`session_header`、`context_window`、`reserve_tokens`、`cut_at`、`shell`、`no_color`。完整可复制模板见 [`config.example`](config.example)，完整参考见 [`docs/config.md`](docs/config.md)；同名环境变量（以及 `NO_COLOR` / `SHELL` / `TMPDIR`）用于覆盖配置文件。
+所有常规设置都可以写在配置文件里（默认 `~/.config/soloua/config`，或由 `SOLOUA_CONFIG` 指定），包括 `endpoint`、`api_key`、`model`、`reasoning_effort`、`temperature`、`timeout`、`system_prompt`、`tmpdir`、`user_agent`、`session_header`、`context_window`、`reserve_tokens`、`cut_at`、`shell`、`no_color`。可复制模板 [`config.example`](config.example) 由 `soloua config init` 生成；运行 `soloua config schema` / `soloua config show`（或 REPL 中的 `/config`）即可查看编译后的程序自己的 schema 和当前生效值。同名环境变量（以及 `NO_COLOR` / `SHELL` / `TMPDIR`）用于覆盖配置文件。完整参考见 [`docs/config.md`](docs/config.md)。
 
 启动时通过配置文件或环境变量显式设置的 `model` / `temperature` / `reasoning_effort` 会覆盖会话文件里的对应值；否则会话文件里的设置优先。`/endpoint`、`/api_key` 只改当前进程。
 
@@ -212,8 +212,8 @@ Soloua 内置 minimal MCP client，支持 stdio 和 Streamable HTTP server。配
 Soloua 内置确定性的上下文压缩（不调用模型）：
 
 - 会话文件的 `messages` 始终保留完整原始历史；`compaction` 字段保存 `summary` 和 `first_kept_index`（以及 `tokens_before`），不会发送给 provider。
-- 每次请求前按 `context_window - reserve_tokens` 计算输入预算，再按 `cut_at` 和 2% 触发余量得到 band；当前估算（system prompt + tools schema + 投影消息，按字符数 / 4 估算）超过 band 时自动 cut。`/compact` 可手动强制 cut。
-- 请求投影为：system prompt + 确定性摘要（user 消息）+ 从 `first_kept_index` 开始的原始消息尾部。cut 边界只落在 user/assistant 消息上，不会拆开 assistant 的 `tool_calls` 与其 tool 结果。
+- 每次请求前按 `context_window - reserve_tokens` 计算输入预算，再按 `cut_at` 和 2% 触发余量得到 band；当前估算（system prompt + tools schema + 投影消息，按字符数 / 4 估算）超过 band 时自动 cut。cut 的目标是 band 的一半（同时给摘要留出空间），而不是刚好压到触发线以下，避免下一轮立即再次压缩。`/compact` 可手动强制 cut。
+- 请求投影为：system prompt + 确定性摘要（user 消息）+ 从 `first_kept_index` 开始的原始消息尾部。cut 边界只落在 user/assistant 消息上，不会拆开 assistant 的 `tool_calls` 与其 tool 结果；如果连最新的消息块都过大，cut 可以丢掉整个尾部（`first_kept_index` 等于消息数），只保留摘要。
 - 摘要由历史确定性构造：首个与当前 user 请求（长文本保留头尾）、文件台账（read/write/edit，按最后操作倒序，最多 60 行，写/编辑失败不列）、动作台账（其他工具调用，最多 30 行，参数压平截断，bash 附最后 3 行输出尾部）、kept read（未再被写/编辑的最近整文件读取）、**工作集整文件**（上次 user 请求以来成功写/编辑的文件，以及读过两次以上且磁盘内容仍一致的整文件；能完整放进摘要预算才携带）、以及剩余预算内的对话摘录。所有定位符都是完整 `messages` 数组的 `#index`。
 - cut 后 `recall` 工具自动出现在工具 schema、codemode 的 `tools.recall` 和 `ALL_TOOLS` 中；`/clear` 会清掉 `compaction` 并移除 `recall`。`recall({query})` 做大小写不敏感的关键词搜索（排除 recall 自身调用，最多 20 条、默认 8000 字符）；`recall({index, offset?, limit?})` 读取单条消息，超出时给出继续读取的 offset 提示。
 
