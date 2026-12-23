@@ -1,11 +1,14 @@
 /*
-  Minimal MCP (Model Context Protocol) stdio client for Soloua.
+  Minimal MCP (Model Context Protocol) client for Soloua.
   Servers are configured in mcp.json (standard mcpServers object) and their
-  tools are exposed to the model as mcp__<server>__<tool>.
+  tools are exposed to the model as mcp__<server>__<tool>. Transports: stdio
+  (command/args/env) and Streamable HTTP (url/headers).
 */
 #include "soloua.h"
+#include <curl/curl.h>
 #include <errno.h>
 #include <ctype.h>
+#include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -22,6 +25,10 @@ typedef struct {
 typedef struct {
   char *name;
   char *command;
+  char *url;
+  char **headers;
+  int nheaders;
+  char *session_id;
   char **args;
   int nargs;
   char **env;
@@ -43,6 +50,10 @@ static void msvr_clear(MSRV *s) {
   if(!s) return;
   free(s->name);
   free(s->command);
+  free(s->url);
+  for(int i = 0; i < s->nheaders; i++) free(s->headers[i]);
+  free(s->headers);
+  free(s->session_id);
   for(int i = 0; i < s->nargs; i++) free(s->args[i]);
   free(s->args);
   for(int i = 0; i < s->nenv; i++) free(s->env[i]);
@@ -108,14 +119,29 @@ static void parse_mcp_json(const char *path) {
     json_object_object_foreach(servers, name, ent) {
       if(!ent || json_object_get_type(ent) != json_type_object) continue;
       const char *cmd = GS(ent, "command");
-      if(!cmd || !*cmd) continue;
+      const char *url = GS(ent, "url");
+      if((!cmd || !*cmd) && (!url || !*url)) continue;
       MSRV *s = msvr_find(name);
       if(s) {
         if(s->pid > 0 || s->ready) continue;
         msvr_clear(s);
       } else s = msvr_get();
       s->name = xstrdup(name);
-      s->command = xstrdup(cmd);
+      if(url && *url) s->url = xstrdup(url);
+      else s->command = xstrdup(cmd);
+      json_object *hdrs = G(ent, "headers");
+      if(hdrs && json_object_get_type(hdrs) == json_type_object) {
+        json_object_object_foreach(hdrs, hk, hv) {
+          if(!hv) continue;
+          const char *val = json_object_get_type(hv) == json_type_string
+            ? json_object_get_string(hv)
+            : json_object_to_json_string_ext(hv, JSON_C_TO_STRING_PLAIN);
+          BUF hb; bg(&hb);
+          bf(&hb, "%s: %s", hk ? hk : "", val ? val : "");
+          s->headers = realloc(s->headers, (size_t)(s->nheaders + 1) * sizeof *s->headers);
+          s->headers[s->nheaders++] = hb.p ? hb.p : xstrdup("");
+        }
+      }
       s->in_fd = s->out_fd = -1;
       json_object *args = G(ent, "args");
       if(args && json_object_get_type(args) == json_type_array) {
@@ -171,6 +197,174 @@ static void load_all_configs(void) {
   free(c2);
   const char *override = getenv("SOLOUA_MCP_CONFIG");
   if(override && *override) parse_mcp_json(override);
+}
+
+/* Streamable HTTP transport: POST JSON-RPC to s->url, accept application/json
+   or text/event-stream responses, and carry Mcp-Session-Id when issued. */
+typedef struct {
+  BUF *body;
+  char *session;
+} HCTX;
+
+static size_t http_wcb(void *data, size_t size, size_t nmemb, void *user) {
+  HCTX *h = (HCTX *)user;
+  ba(h->body, (const char *)data, size * nmemb);
+  return size * nmemb;
+}
+
+static size_t http_hcb(void *data, size_t size, size_t nmemb, void *user) {
+  HCTX *h = (HCTX *)user;
+  size_t n = size * nmemb;
+  const char *p = (const char *)data;
+  const char *key = "mcp-session-id:";
+  size_t kl = strlen(key);
+  if(n > kl && strncasecmp(p, key, kl) == 0) {
+    const char *v = p + kl, *e = p + n;
+    while(v < e && (*v == ' ' || *v == '\t')) v++;
+    while(e > v && (e[-1] == '\r' || e[-1] == '\n' || e[-1] == ' ' || e[-1] == '\t')) e--;
+    free(h->session);
+    h->session = xstrndup(v, (size_t)(e - v));
+  }
+  return n;
+}
+
+static json_object *pick_response(json_object *msg, int id) {
+  if(!msg) return 0;
+  if(json_object_get_type(msg) == json_type_array) {
+    for(size_t i = 0; i < json_object_array_length(msg); i++) {
+      json_object *it = json_object_array_get_idx(msg, (int)i);
+      if(it && json_object_get_type(it) == json_type_object && GN(it, "id", -1) == id)
+        return json_object_get(it);
+    }
+    return 0;
+  }
+  if(json_object_get_type(msg) == json_type_object && GN(msg, "id", -1) == id)
+    return json_object_get(msg);
+  return 0;
+}
+
+static json_object *parse_sse_response(const char *body, size_t n, int id) {
+  BUF data; bg(&data);
+  json_object *found = 0;
+  size_t i = 0;
+  while(i <= n) {
+    size_t start = i;
+    while(i < n && body[i] != '\n') i++;
+    size_t len = i - start;
+    if(len && body[start + len - 1] == '\r') len--;
+    const char *line = body + start;
+    if(len == 0) {
+      if(data.n) {
+        json_object *msg = json_tokener_parse(data.p);
+        found = pick_response(msg, id);
+        if(msg) json_object_put(msg);
+        data.n = 0;
+        if(data.p) data.p[0] = 0;
+        if(found) break;
+      }
+    } else if(len >= 5 && !strncmp(line, "data:", 5)) {
+      const char *d = line + 5;
+      size_t dl = len - 5;
+      if(dl && *d == ' ') { d++; dl--; }
+      if(data.n) ba(&data, "\n", 1);
+      ba(&data, d, dl);
+    }
+    if(i == n) break;
+    i++;
+  }
+  if(!found && data.n) {
+    json_object *msg = json_tokener_parse(data.p);
+    found = pick_response(msg, id);
+    if(msg) json_object_put(msg);
+  }
+  bfree(&data);
+  return found;
+}
+
+static int http_post(MSRV *s, json_object *req, double timeout, int want_resp,
+                     int id, json_object **out, char **err) {
+  if(err) *err = 0;
+  if(out) *out = 0;
+  CURL *c = curl_easy_init();
+  if(!c) {
+    if(err) *err = xstrdup("curl init failed");
+    return 0;
+  }
+  BUF body; bg(&body);
+  HCTX h; memset(&h, 0, sizeof h);
+  h.body = &body;
+  struct curl_slist *hd = 0;
+  hd = curl_slist_append(hd, "Content-Type: application/json");
+  hd = curl_slist_append(hd, "Accept: application/json, text/event-stream");
+  hd = curl_slist_append(hd, "MCP-Protocol-Version: 2025-06-18");
+  if(s->session_id && *s->session_id) {
+    BUF sb; bg(&sb);
+    bf(&sb, "Mcp-Session-Id: %s", s->session_id);
+    hd = curl_slist_append(hd, sb.p);
+    bfree(&sb);
+  }
+  for(int i = 0; i < s->nheaders; i++) hd = curl_slist_append(hd, s->headers[i]);
+  const char *js = json_object_to_json_string_ext(req, JSON_C_TO_STRING_PLAIN);
+  long ms = (long)(timeout * 1000.0);
+  if(ms < 1) ms = 1;
+  curl_easy_setopt(c, CURLOPT_URL, s->url);
+  curl_easy_setopt(c, CURLOPT_POST, 1L);
+  curl_easy_setopt(c, CURLOPT_HTTPHEADER, hd);
+  curl_easy_setopt(c, CURLOPT_POSTFIELDS, js ? js : "{}");
+  curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)strlen(js ? js : "{}"));
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, http_wcb);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, &h);
+  curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, http_hcb);
+  curl_easy_setopt(c, CURLOPT_HEADERDATA, &h);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, ms);
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 30L);
+  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+  CURLcode e = curl_easy_perform(c);
+  long sc = 0;
+  char *ctype = 0;
+  if(e == CURLE_OK) {
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &sc);
+    curl_easy_getinfo(c, CURLINFO_CONTENT_TYPE, &ctype);
+  }
+  int ok = 0;
+  if(e != CURLE_OK) {
+    if(err) *err = xstrdup(e == CURLE_OPERATION_TIMEDOUT ? "timed out" : curl_easy_strerror(e));
+  } else if(sc < 200 || sc >= 300) {
+    if(err) {
+      BUF eb; bg(&eb);
+      bf(&eb, "HTTP %ld", sc);
+      *err = eb.p ? eb.p : xstrdup("HTTP error");
+    }
+  } else {
+    ok = 1;
+  }
+  if(ok && h.session && *h.session) {
+    free(s->session_id);
+    s->session_id = xstrdup(h.session);
+  }
+  if(ok && want_resp) {
+    json_object *resp = 0;
+    const char *bp = body.p ? body.p : "";
+    int sse = (ctype && strstr(ctype, "text/event-stream")) ||
+              !strncmp(bp, "data:", 5) || !strncmp(bp, "event:", 6);
+    if(sse) {
+      resp = parse_sse_response(bp, body.n, id);
+    } else if(body.n) {
+      json_object *msg = json_tokener_parse(bp);
+      resp = pick_response(msg, id);
+      if(msg) json_object_put(msg);
+    }
+    if(!resp) {
+      if(err) *err = xstrdup(body.n ? "invalid response" : "empty response");
+      ok = 0;
+    } else if(out) *out = resp;
+    else json_object_put(resp);
+  }
+  free(h.session);
+  bfree(&body);
+  if(hd) curl_slist_free_all(hd);
+  curl_easy_cleanup(c);
+  return ok;
 }
 
 static int send_line(MSRV *s, const char *line) {
@@ -238,6 +432,12 @@ static json_object *rpc_request(MSRV *s, const char *method, json_object *params
   A(req, "id", N(id));
   A(req, "method", S(method));
   A(req, "params", params ? json_object_get(params) : json_object_new_object());
+  if(s->url && *s->url) {
+    json_object *resp = 0;
+    int ok = http_post(s, req, timeout, 1, id, &resp, err);
+    json_object_put(req);
+    return ok ? resp : 0;
+  }
   send_json(s, req);
   json_object_put(req);
   double deadline = now_mono() + timeout;
@@ -279,7 +479,11 @@ static void send_notification(MSRV *s, const char *method, json_object *params) 
   A(req, "jsonrpc", S("2.0"));
   A(req, "method", S(method));
   if(params) A(req, "params", json_object_get(params));
-  send_json(s, req);
+  if(s->url && *s->url) {
+    char *err = 0;
+    http_post(s, req, 15.0, 0, 0, 0, &err);
+    free(err);
+  } else send_json(s, req);
   json_object_put(req);
 }
 
@@ -393,9 +597,49 @@ static int load_server_tools(MSRV *s) {
   return 1;
 }
 
+static int server_initialize(MSRV *s) {
+  json_object *params = json_object_new_object();
+  A(params, "protocolVersion", S("2025-06-18"));
+  A(params, "capabilities", json_object_new_object());
+  json_object *info = json_object_new_object();
+  A(info, "name", S("soloua"));
+  A(info, "version", S("1.0"));
+  A(params, "clientInfo", info);
+  char *err = 0;
+  json_object *resp = rpc_request(s, "initialize", params, 15.0, &err);
+  json_object_put(params);
+  if(!resp) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "initialize failed: %s", err ? err : "unknown error");
+    free(err);
+    fail_server(s, msg);
+    return 0;
+  }
+  json_object *errv = G(resp, "error");
+  if(errv) {
+    const char *m = GS(errv, "message");
+    char msg[256];
+    snprintf(msg, sizeof msg, "initialize error: %s", m ? m : "unknown error");
+    json_object_put(resp);
+    fail_server(s, msg);
+    return 0;
+  }
+  json_object_put(resp);
+  send_notification(s, "notifications/initialized", 0);
+  return load_server_tools(s);
+}
+
 static int start_server(MSRV *s) {
-  if(!s || !s->command || s->failed) return 0;
+  if(!s || s->failed) return 0;
   if(s->ready) return 1;
+  if(s->url && *s->url) {
+    s->in_fd = s->out_fd = -1;
+    s->pid = 0;
+    s->ready = 1;
+    s->failed = 0;
+    return server_initialize(s);
+  }
+  if(!s->command) return 0;
   int pin[2] = { -1, -1 }, pout[2] = { -1, -1 };
   if(pipe(pin) || pipe(pout)) {
     if(pin[0] >= 0) close(pin[0]);
@@ -451,37 +695,7 @@ static int start_server(MSRV *s) {
   s->ready = 1;
   s->failed = 0;
   bg(&s->rbuf);
-
-  json_object *params = json_object_new_object();
-  A(params, "protocolVersion", S("2025-06-18"));
-  A(params, "capabilities", json_object_new_object());
-  json_object *info = json_object_new_object();
-  A(info, "name", S("soloua"));
-  A(info, "version", S("1.0"));
-  A(params, "clientInfo", info);
-  char *err = 0;
-  json_object *resp = rpc_request(s, "initialize", params, 15.0, &err);
-  json_object_put(params);
-  if(!resp) {
-    char msg[256];
-    snprintf(msg, sizeof msg, "initialize failed: %s", err ? err : "unknown error");
-    free(err);
-    fail_server(s, msg);
-    return 0;
-  }
-  json_object *errv = G(resp, "error");
-  if(errv) {
-    const char *m = GS(errv, "message");
-    char msg[256];
-    snprintf(msg, sizeof msg, "initialize error: %s", m ? m : "unknown error");
-    json_object_put(resp);
-    fail_server(s, msg);
-    return 0;
-  }
-  json_object_put(resp);
-  send_notification(s, "notifications/initialized", 0);
-  if(!load_server_tools(s)) return 0;
-  return 1;
+  return server_initialize(s);
 }
 
 void mcp_init(void) {
@@ -656,7 +870,8 @@ void mcp_list_info(void) {
   }
   for(int i = 0; i < NSRV; i++) {
     MSRV *s = &SRVS[i];
-    printf("%s\t%s\t%d tools%s\n", s->name, s->command ? s->command : "", s->ntools,
+    printf("%s\t%s\t%d tools%s\n", s->name,
+           s->url ? s->url : (s->command ? s->command : ""), s->ntools,
            s->failed ? " (failed)" : "");
     for(int j = 0; j < s->ntools; j++)
       printf("  %s -> %s\n", s->tools[j].name, s->tools[j].orig);

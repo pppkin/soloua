@@ -6,9 +6,15 @@ PREFIX ?= /usr/local
 BINDIR ?=
 DIR ?=
 
+# Homebrew's readline is keg-only on macOS, so its .pc is not on the default path.
+READLINE_PC := $(shell pkg-config --exists readline 2>/dev/null || brew --prefix readline 2>/dev/null)/lib/pkgconfig
+ifneq ($(wildcard $(READLINE_PC)/readline.pc),)
+PKG_CONFIG_PATH := $(READLINE_PC)$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
+endif
 PKGS = libcurl json-c readline luajit
-PKG_CFLAGS := $(shell pkg-config --cflags $(PKGS))
-PKG_LIBS := $(shell pkg-config --libs $(PKGS)) -lm
+PKG_CONFIG = $(if $(PKG_CONFIG_PATH),PKG_CONFIG_PATH="$(PKG_CONFIG_PATH)" )pkg-config
+PKG_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(PKGS))
+PKG_LIBS := $(shell $(PKG_CONFIG) --libs $(PKGS)) -lm
 
 CFLAGS ?= -Wall -Wextra -O2 -std=c99 -march=native
 CPPFLAGS += $(PKG_CFLAGS)

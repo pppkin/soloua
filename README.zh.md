@@ -7,7 +7,7 @@
 - [`docs/config.md`](docs/config.md) — 配置文件、环境变量与优先级
 - [`docs/instructions.md`](docs/instructions.md) — AGENTS.md / CLAUDE.md 指令与自定义斜杠命令
 - [`docs/skills.md`](docs/skills.md) — Agent Skills 发现与调用
-- [`docs/mcp.md`](docs/mcp.md) — MCP stdio servers 与项目级配置
+- [`docs/mcp.md`](docs/mcp.md) — MCP stdio/HTTP servers 与项目级配置
 - [`docs/codemode.md`](docs/codemode.md) — LuaJIT codemode 参考
 
 一个 C99 编写的极简 coding agent：readline REPL、OpenAI-compatible chat provider、内置工具，以及一个 LuaJIT codemode 沙盒。在 codemode 中，模型写一小段 Lua 脚本，在沙盒里组合工具调用、筛选大输出，只有脚本的结果回到对话上下文。
@@ -16,7 +16,7 @@
 - readline REPL，支持斜杠命令和 Tab 补全；也可把一个任务作为参数传入，跑完一次就退出（非交互）。
 - OpenAI-compatible chat-completions provider；会话保存在工作目录的 `.soloua_sess.json`。
 - 基础工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`。
-- 支持 Agent Skills（`SKILL.md` 自动发现、system prompt 注入名称/描述/路径、`/<skill>` 调用）和 MCP stdio servers（`mcp.json` 配置，工具以 `mcp__<server>__<tool>` 暴露给模型与 codemode）。
+- 支持 Agent Skills（`SKILL.md` 自动发现、system prompt 注入名称/描述/路径、`/<skill>` 调用）和基于 stdio 或 Streamable HTTP 的 MCP servers（`mcp.json` 配置，工具以 `mcp__<server>__<tool>` 暴露给模型与 codemode）。
 - `define_tool`：模型可以在会话中定义/更新自己的 LuaJIT 工具；新工具立即出现在工具 schema 和 codemode 的 `tools.*` 中，持久化在会话里，让工具集不断扩展。
 - `codemode`：嵌入 LuaJIT 的沙盒，提供 `tools.*`、`text()`、`return`、`print`/`console.*`、`exit()`、`store()`/`load()`、`api()`、`ALL_TOOLS`、`searchTools()`、`describeTool()`、结果截断、超时、内存限制，以及成功才提交的 store。
 - `codemode` 在 fork 出的独立 LuaJIT worker 中运行：JIT 保持开启，`timeout_ms` 和 Ctrl-C 由父进程直接 kill worker 实现，不需要指令 hook。
@@ -159,7 +159,7 @@ Soloua 支持 Agent Skills 的 `SKILL.md` 格式。启动时扫描：
 
 ### MCP
 
-Soloua 内置 minimal MCP stdio client。配置文件是标准 `mcpServers` JSON，会按顺序读取配置目录的 `mcp.json`、git root 和当前目录的 `.mcp.json` / `.soloua/mcp.json`，最后读取 `SOLOUA_MCP_CONFIG` 指定的文件（同名 server 由后加载者覆盖）：
+Soloua 内置 minimal MCP client，支持 stdio 和 Streamable HTTP server。配置文件是标准 `mcpServers` JSON，会按顺序读取配置目录的 `mcp.json`、git root 和当前目录的 `.mcp.json` / `.soloua/mcp.json`，最后读取 `SOLOUA_MCP_CONFIG` 指定的文件（同名 server 由后加载者覆盖）：
 
 ```json
 {
@@ -168,12 +168,16 @@ Soloua 内置 minimal MCP stdio client。配置文件是标准 `mcpServers` JSON
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/notes"],
       "env": {"SOME_VAR": "value"}
+    },
+    "gateway": {
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {"Authorization": "Bearer token"}
     }
   }
 }
 ```
 
-启动时会 spawn 所有配置的 stdio server，完成 `initialize` / `notifications/initialized` 握手并调用 `tools/list`；每个 server 工具的 inputSchema 原样进入模型工具 schema，名称规范化为 `mcp__<server>__<tool>`。模型可以直接调用这些工具，codemode 脚本也可以通过 `tools.mcp__<server>__<tool>(args)` 调用；`/mcp` 列出 server 和工具。server 的 stderr 继承到终端，启动或协议失败会打印诊断但不会阻止 soloua 启动。尚未实现 MCP HTTP/SSE transport、resources/prompts 和 MCP 内部的 sampling/roots。项目级配置、命名、结果格式和限制见 [`docs/mcp.md`](docs/mcp.md)。
+启动时会连接所有配置的 server（spawn stdio 子进程，或向 HTTP URL POST JSON-RPC），完成 `initialize` / `notifications/initialized` 握手并调用 `tools/list`；每个 server 工具的 inputSchema 原样进入模型工具 schema，名称规范化为 `mcp__<server>__<tool>`。模型可以直接调用这些工具，codemode 脚本也可以通过 `tools.mcp__<server>__<tool>(args)` 调用；`/mcp` 列出 server 和工具。server 的 stderr 继承到终端，启动或协议失败会打印诊断但不会阻止 soloua 启动。尚未实现 MCP resources/prompts 和 MCP 内部的 sampling/roots。项目级配置、HTTP session 处理、命名、结果格式和限制见 [`docs/mcp.md`](docs/mcp.md)。
 
 ## 工具
 
@@ -293,7 +297,7 @@ SOLOUA_ENDPOINT=... /path/to/soloua '子任务描述'
 make test
 ```
 
-`test.sh` 运行 `tests/soloua_tests.py`：在本地启动 mock OpenAI endpoint，把模型响应脚本化，覆盖 provider 请求 schema、REPL 命令、会话恢复/清空、基础工具、`define_tool` 自定义工具（直接调用、codemode 调用、schema 更新、持久化、超时、递归保护）、LuaJIT codemode（fork worker 工具桥接、store、发现接口、选项、超时/内存/输出限制、错误格式、沙盒逃逸面、SIGINT）、bash 截断/超时、上下文配置（文件/环境变量/API context_window 与 128K 回退）、自动/手动压缩、工作集整文件携带、recall（query/index/codemode）、Agent Skills 发现与调用、MCP stdio server（initialize/tools/list/tools/call、codemode 调用）等。无需网络和 API key。
+`test.sh` 运行 `tests/soloua_tests.py`：在本地启动 mock OpenAI endpoint，把模型响应脚本化，覆盖 provider 请求 schema、REPL 命令、会话恢复/清空、基础工具、`define_tool` 自定义工具（直接调用、codemode 调用、schema 更新、持久化、超时、递归保护）、LuaJIT codemode（fork worker 工具桥接、store、发现接口、选项、超时/内存/输出限制、错误格式、沙盒逃逸面、SIGINT）、bash 截断/超时、上下文配置（文件/环境变量/API context_window 与 128K 回退）、自动/手动压缩、工作集整文件携带、recall（query/index/codemode）、Agent Skills 发现与调用、MCP stdio 与 Streamable HTTP server（initialize/tools/list/tools/call、headers、session id、JSON 与 SSE 响应、codemode 调用）等。无需网络和 API key。
 
 ## 故障排查
 

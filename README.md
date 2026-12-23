@@ -9,14 +9,14 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 - [`docs/config.md`](docs/config.md) — config file, environment variables, and precedence
 - [`docs/instructions.md`](docs/instructions.md) — AGENTS.md / CLAUDE.md instructions and custom slash commands
 - [`docs/skills.md`](docs/skills.md) — Agent Skills discovery and invocation
-- [`docs/mcp.md`](docs/mcp.md) — MCP stdio servers and per-project configuration
+- [`docs/mcp.md`](docs/mcp.md) — MCP stdio/HTTP servers and per-project configuration
 - [`docs/codemode.md`](docs/codemode.md) — LuaJIT codemode reference
 
 - Single C99 binary linked against `libcurl`, `json-c`, `readline`, and `LuaJIT`; no framework, runtime dependency management, or daemon.
 - readline REPL with slash commands and Tab completion; a prompt argument runs once and exits (non-interactive).
 - OpenAI-compatible chat-completions provider; sessions live in `.soloua_sess.json` in the working directory.
 - Basic tools: `read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`.
-- Agent Skills support (`SKILL.md` discovery, name/description/path injected into the system prompt, `/<skill>` invocation) and MCP stdio servers (`mcp.json` configuration; tools exposed to the model and codemode as `mcp__<server>__<tool>`).
+- Agent Skills support (`SKILL.md` discovery, name/description/path injected into the system prompt, `/<skill>` invocation) and MCP servers over stdio or Streamable HTTP (`mcp.json` configuration; tools exposed to the model and codemode as `mcp__<server>__<tool>`).
 - `define_tool`: the model can define/update its own LuaJIT tools during a session. New tools immediately appear in the tool schema and codemode's `tools.*`, persist in the session, and expand the toolkit over time.
 - `codemode`: an embedded LuaJIT sandbox providing `tools.*`, `text()`, `return`, `print`/`console.*`, `exit()`, `store()`/`load()`, `api()`, `ALL_TOOLS`, `searchTools()`, `describeTool()`, output truncation, timeouts, memory limits, and commit-on-success store writes.
 - `codemode` runs in a forked LuaJIT worker: JIT stays enabled, while `timeout_ms` and Ctrl-C kill the worker from the parent process without instruction hooks.
@@ -159,7 +159,7 @@ The directory name is the default skill name; `SKILL.md` may open with `---` fro
 
 ### MCP
 
-Soloua includes a minimal MCP stdio client. Configuration uses the standard `mcpServers` JSON format. It reads, in order, config dir `mcp.json`, git root and cwd `.mcp.json` / `.soloua/mcp.json`, then the file named by `SOLOUA_MCP_CONFIG` (later definitions override same-named servers):
+Soloua includes a minimal MCP client supporting stdio and Streamable HTTP servers. Configuration uses the standard `mcpServers` JSON format. It reads, in order, config dir `mcp.json`, git root and cwd `.mcp.json` / `.soloua/mcp.json`, then the file named by `SOLOUA_MCP_CONFIG` (later definitions override same-named servers):
 
 ```json
 {
@@ -168,12 +168,16 @@ Soloua includes a minimal MCP stdio client. Configuration uses the standard `mcp
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/notes"],
       "env": {"SOME_VAR": "value"}
+    },
+    "gateway": {
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {"Authorization": "Bearer token"}
     }
   }
 }
 ```
 
-At startup it spawns all configured stdio servers, performs the `initialize` / `notifications/initialized` handshake, and calls `tools/list`. Each server tool's inputSchema goes into the model tool schema, with names normalized to `mcp__<server>__<tool>`. The model can call these tools directly, and codemode scripts can call `tools.mcp__<server>__<tool>(args)`; `/mcp` lists servers and tools. Server stderr is inherited by the terminal; startup or protocol failures print diagnostics without blocking soloua from starting. MCP HTTP/SSE transport, resources/prompts, and internal sampling/roots are not implemented yet. See [`docs/mcp.md`](docs/mcp.md) for per-project config, naming, results, and limitations.
+At startup it connects to all configured servers (spawning stdio children or POSTing JSON-RPC to HTTP URLs), performs the `initialize` / `notifications/initialized` handshake, and calls `tools/list`. Each server tool's inputSchema goes into the model tool schema, with names normalized to `mcp__<server>__<tool>`. The model can call these tools directly, and codemode scripts can call `tools.mcp__<server>__<tool>(args)`; `/mcp` lists servers and tools. Server stderr is inherited by the terminal; startup or protocol failures print diagnostics without blocking soloua from starting. MCP resources/prompts and internal sampling/roots are not implemented yet. See [`docs/mcp.md`](docs/mcp.md) for per-project config, HTTP session handling, naming, results, and limitations.
 
 ## Tools
 
@@ -293,7 +297,7 @@ A subagent inherits the model, tools, system prompt, and session, and only appen
 make test
 ```
 
-`test.sh` runs `tests/soloua_tests.py`: it starts a local mock OpenAI endpoint and scripts model responses, covering provider request schema, REPL commands, session resume/clear, basic tools, `define_tool` custom tools (direct calls, codemode calls, schema updates, persistence, timeout, recursion guard), LuaJIT codemode (fork worker tool bridge, store, discovery, options, timeout/memory/output limits, error format, sandbox escape surface, SIGINT), bash truncation/timeout, context configuration (file/env/API context_window and 128K fallback), automatic/manual compaction, whole working-set carrying, recall (query/index/codemode), Agent Skills discovery and invocation, MCP stdio servers (initialize/tools/list/tools/call, codemode invocation), etc. No network or API key required.
+`test.sh` runs `tests/soloua_tests.py`: it starts a local mock OpenAI endpoint and scripts model responses, covering provider request schema, REPL commands, session resume/clear, basic tools, `define_tool` custom tools (direct calls, codemode calls, schema updates, persistence, timeout, recursion guard), LuaJIT codemode (fork worker tool bridge, store, discovery, options, timeout/memory/output limits, error format, sandbox escape surface, SIGINT), bash truncation/timeout, context configuration (file/env/API context_window and 128K fallback), automatic/manual compaction, whole working-set carrying, recall (query/index/codemode), Agent Skills discovery and invocation, MCP stdio and Streamable HTTP servers (initialize/tools/list/tools/call, headers, session id, JSON and SSE responses, codemode invocation), etc. No network or API key required.
 
 ## Troubleshooting
 

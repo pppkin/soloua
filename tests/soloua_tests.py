@@ -716,6 +716,104 @@ def test_mcp_stdio_tools():
     contains(r2["out"], "mcp__mock__echo -> echo", "/mcp lists MCP tools")
 
 
+def test_mcp_http_tools():
+    tools = [
+        {"name": "echo", "description": "Echo text back.", "inputSchema": {
+            "type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+    ]
+    seen = {"auth": [], "sessions": [], "accepts": []}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            msg = json.loads(self.rfile.read(n).decode())
+            seen["auth"].append(self.headers.get("Authorization"))
+            seen["sessions"].append(self.headers.get("Mcp-Session-Id"))
+            seen["accepts"].append(self.headers.get("Accept") or "")
+            method = msg.get("method")
+            if "id" not in msg:
+                self.send_response(202)
+                self.end_headers()
+                return
+            if method == "initialize":
+                result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                          "serverInfo": {"name": "mock", "version": "0.1"}}
+                body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "sess-1")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if method == "tools/list":
+                result = {"tools": tools}
+                payload = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+                body = ("event: message\ndata: " + payload + "\n\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if method == "tools/call":
+                p = msg.get("params") or {}
+                if self.headers.get("Mcp-Session-Id") != "sess-1":
+                    body = json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                                       "error": {"code": -32000, "message": "missing session"}}).encode()
+                else:
+                    text = "echo:" + str((p.get("arguments") or {}).get("text", ""))
+                    result = {"content": [{"type": "text", "text": text}], "isError": False}
+                    body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                               "error": {"code": -32601, "message": "unknown"}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = HTTPServer(("127.0.0.1", 0), H)
+    port = httpd.server_address[1]
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        d = make_workdir({
+            ".mcp.json": json.dumps({"mcpServers": {"mock": {
+                "url": "http://127.0.0.1:%d/mcp" % port,
+                "headers": {"Authorization": "Bearer test-token"}}}}),
+        })
+        srv = Server([
+            tool_call("mcp__mock__echo", {"text": "hello"}, "m1"),
+            tool_call("codemode", {"code": 'local r = tools.mcp__mock__echo({text="lua"}); return r'}, "m2"),
+            {"role": "assistant", "content": "http mcp done"},
+        ])
+        r = run(None, server=srv, workdir=d)
+        srv.close()
+        check(r["rc"] == 0, "HTTP MCP turn exits 0", r)
+        msgs = tool_messages(r)
+        contains(msgs[0], "echo:hello", "HTTP MCP tool returns text")
+        contains(msgs[1], "echo:lua", "codemode can call HTTP MCP tools via tools.*")
+        check(all(a == "Bearer test-token" for a in seen["auth"]), "HTTP MCP sends configured headers", str(seen["auth"]))
+        check("text/event-stream" in (seen["accepts"][0] if seen["accepts"] else ""),
+              "HTTP MCP advertises JSON and SSE responses", str(seen["accepts"]))
+        check("sess-1" in seen["sessions"], "HTTP MCP reuses Mcp-Session-Id", str(seen["sessions"]))
+        check(r["requests"][0]["tools"] and any(t["function"]["name"] == "mcp__mock__echo"
+              for t in r["requests"][0]["tools"]), "HTTP MCP tools are declared to the model")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_command_table_consistency():
     srv = Server([])
     r = run(None, args=[], server=srv,
@@ -1611,6 +1709,7 @@ def main():
         test_tool_call_display,
         test_skills_discovery_and_invocation,
         test_mcp_stdio_tools,
+        test_mcp_http_tools,
         test_command_table_consistency,
         test_provider_errors_reported,
         test_session_persistence_and_clear,
