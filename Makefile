@@ -15,7 +15,7 @@ CPPFLAGS += $(PKG_CFLAGS)
 LDLIBS += $(PKG_LIBS)
 
 TARGET = soloua
-OBJS = main.o util.o tools.o codemode.o tuck.o
+OBJS = main.o util.o tools.o codemode.o tuck.o mcp.o
 
 all: $(TARGET)
 
@@ -28,6 +28,7 @@ util.o: util.c soloua.h
 tools.o: tools.c soloua.h
 codemode.o: codemode.c soloua.h
 tuck.o: tuck.c soloua.h
+mcp.o: mcp.c soloua.h
 
 .c.o:
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<

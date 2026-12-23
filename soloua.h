@@ -1,7 +1,7 @@
 /*
   Soloua: a tiny coding agent with a LuaJIT codemode.
   Dependencies: json-c, libreadline, libcurl, LuaJIT.
-  Public domain, like Solo-C.
+  Public domain.
 */
 #ifndef SOLOUA_H
 #define SOLOUA_H
@@ -62,7 +62,7 @@ char *path_basename(const char *path);
 char *save_temp_file(const char *prefix, const char *ext, const void *data, size_t len, char **err_out);
 char *format_size(size_t bytes, char *buf, size_t n);
 
-/* Truncation helpers, modeled on pi's tools/truncate */
+/* Truncation helpers */
 #define DEFAULT_MAX_LINES 2000
 #define DEFAULT_MAX_BYTES (50 * 1024)
 #define GREP_MAX_LINE_LENGTH 500
@@ -109,6 +109,17 @@ int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out);
 void tool_free_collected(TOOL_DEF *defs, char **owned_params, int n);
 int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
                    int *timed_out, double *wall, int *was_interrupted);
+
+/* MCP client (mcp.c) */
+void mcp_init(void);
+void mcp_shutdown(void);
+int mcp_tool_count(void);
+const char *mcp_tool_name(int idx);
+const char *mcp_tool_description(int idx);
+const char *mcp_tool_params_json(int idx);
+int mcp_is_tool(const char *name);
+void mcp_call_tool(const char *name, json_object *args, TOOLRES *res);
+void mcp_list_info(void);
 
 /* Codemode (LuaJIT) */
 int run_codemode_tool(json_object *args, TOOLRES *res);

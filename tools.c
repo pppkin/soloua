@@ -193,6 +193,26 @@ json_object *tool_build_schema(void) {
     json_object_array_add(arr, o);
   }
   tool_build_schema_append_custom(arr);
+  for(int i = 0; i < mcp_tool_count(); i++) {
+    const char *name = mcp_tool_name(i);
+    if(!name || !*name) continue;
+    const char *desc = mcp_tool_description(i);
+    const char *pj = mcp_tool_params_json(i);
+    json_object *params = pj ? json_tokener_parse(pj) : 0;
+    if(!params || json_object_get_type(params) != json_type_object) {
+      if(params) json_object_put(params);
+      params = json_object_new_object();
+      A(params, "type", S("object"));
+    }
+    json_object *fn = json_object_new_object();
+    A(fn, "name", S(name));
+    A(fn, "description", S(desc ? desc : ""));
+    A(fn, "parameters", params);
+    json_object *o = json_object_new_object();
+    A(o, "type", S("function"));
+    A(o, "function", fn);
+    json_object_array_add(arr, o);
+  }
   return arr;
 }
 
@@ -205,7 +225,8 @@ int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out) {
     nb++;
   }
   int nc = tool_custom_count();
-  int total = nb + nc;
+  int nm = mcp_tool_count();
+  int total = nb + nc + nm;
   int alloc = total > 0 ? total : 1;
   TOOL_DEF *defs = calloc((size_t)alloc, sizeof *defs);
   char **owned = calloc((size_t)alloc, sizeof *owned);
@@ -232,6 +253,18 @@ int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out) {
     defs[k].guidelines = 0;
     owned[k] = xstrdup(pj ? pj : "{}");
     defs[k].params_json = owned[k];
+    defs[k].output_type = "string";
+    k++;
+  }
+  for(int i = 0; i < nm; i++) {
+    const char *name = mcp_tool_name(i);
+    if(!name || !*name) continue;
+    const char *desc = mcp_tool_description(i);
+    const char *pj = mcp_tool_params_json(i);
+    defs[k].name = name;
+    defs[k].description = desc ? desc : "";
+    defs[k].guidelines = 0;
+    defs[k].params_json = pj ? pj : "{\"type\":\"object\",\"properties\":{}}";
     defs[k].output_type = "string";
     k++;
   }
@@ -1290,6 +1323,16 @@ static void tool_define_tool(json_object *args, TOOLRES *res) {
       return;
     }
   }
+  for(int i = 0; i < mcp_tool_count(); i++) {
+    const char *mn = mcp_tool_name(i);
+    if(!mn) continue;
+    char on[128];
+    normalize_name(mn, on, sizeof on);
+    if(!strcmp(norm, on)) {
+      terr(res, "define_tool: \"%s\" conflicts with MCP tool \"%s\"", name, mn);
+      return;
+    }
+  }
   json_object *cust = tool_custom_array(0);
   if(cust) for(size_t i = 0; i < json_object_array_length(cust); i++) {
     json_object *d = json_object_array_get_idx(cust, (int)i);
@@ -1353,7 +1396,8 @@ int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, 
   if(!name || !*name) { terr(res, "tool call has no name"); return 0; }
   const TOOL_DEF *def = tool_find(name);
   json_object *custom = def ? 0 : tool_custom_find(name);
-  if(!def && !custom) { terr(res, "Unknown tool: %s", name); return 0; }
+  int ismcp = (!def && !custom) ? mcp_is_tool(name) : 0;
+  if(!def && !custom && !ismcp) { terr(res, "Unknown tool: %s", name); return 0; }
   if(nested && !strcmp(name, "codemode")) {
     terr(res, "Scripts cannot call codemode; use the other tools directly.");
     return 0;
@@ -1379,8 +1423,10 @@ int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, 
       if(!tuck_has_compaction()) terr(res, "No compacted history; recall is only available after context compaction.");
       else tuck_recall_tool(args, res);
     }
-  } else {
+  } else if(custom) {
     run_custom_tool(custom, args, res, deadline);
+  } else {
+    mcp_call_tool(name, args, res);
   }
   json_object_put(args);
   return res->dispatched;

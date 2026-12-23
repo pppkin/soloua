@@ -1,6 +1,5 @@
 /*
   Soloua: a minimal coding agent with a LuaJIT codemode.
-  Based on the design of Solo-C (public domain) and pi's codemode philosophy.
 */
 #include "soloua.h"
 #include <unistd.h>
@@ -29,6 +28,9 @@ static char *UA = 0, *SESS_HDR = 0, *SDIR = 0;
 typedef struct { char *name, *desc, *body; } UCMD;
 static UCMD *UCMDS = 0;
 static int NUCMD = 0, CUCMD = 0;
+typedef struct { char *name, *desc, *path; } SKILL;
+static SKILL *SKILLS = 0;
+static int NSKILL = 0, CSKILL = 0;
 static int QUIT = 0;
 static double TEMP = 0.7;
 
@@ -650,6 +652,14 @@ static char *build_system_prompt(void) {
     "Optional first line: `-- @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`. The timeout is a hard deadline enforced by killing the forked LuaJIT worker; omit it for no deadline (Ctrl-C still interrupts). The sandbox has no io, os, package, require, debug, ffi or jit.",
     TMP ? TMP : "/tmp/soloua", TMP ? TMP : "/tmp/soloua", EP ? EP : "", SELF ? SELF : "soloua");
   append_context_block(&b);
+  if(NSKILL) {
+    bs(&b, "\n## Skills\nAvailable skills (read SKILL.md with the read tool when a task matches; only load one when needed; invoke directly with /<name>):\n");
+    for(int i = 0; i < NSKILL; i++)
+      bf(&b, "- %s: %s (%s)\n", SKILLS[i].name, SKILLS[i].desc, SKILLS[i].path);
+  }
+  if(mcp_tool_count() > 0)
+    bf(&b, "\n## MCP tools\n%d external MCP tool(s) are available as mcp__<server>__<tool> in your tool list and via codemode tools.*.\n",
+       mcp_tool_count());
   return b.p ? b.p : xstrdup("You are Soloua.");
 }
 
@@ -793,23 +803,25 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
       out_text = xstrdup(argerr);
       free(argerr);
     } else {
-      /* Display one compact line for the user. */
+      /* Display one compact line for the user: toolname: command/arguments. */
       if(!strcmp(name, "bash")) {
         const char *cmd = GS(args, "command");
         if(cmd) {
           char prev[300];
           oneline(prev, sizeof prev, cmd, sizeof prev - 1);
-          printf("%s--- tool %s: $ %s%s\n", CLR ? YEL : "", id ? id : "", prev, CLR ? OF : "");
-        } else printf("%s--- tool %s: bash%s\n", CLR ? YEL : "", id ? id : "", CLR ? OF : "");
+          printf("%s--- bash: %s%s\n", CLR ? YEL : "", prev, CLR ? OF : "");
+        } else printf("%s--- bash%s\n", CLR ? YEL : "", CLR ? OF : "");
       } else if(!strcmp(name, "codemode")) {
         const char *code = GS(args, "code");
-        printf("%s--- tool %s: codemode (%zu chars Lua)%s\n", CLR ? YEL : "", id ? id : "", code ? strlen(code) : 0, CLR ? OF : "");
+        char prev[300];
+        oneline(prev, sizeof prev, code ? code : "", sizeof prev - 1);
+        printf("%s--- codemode: %s (%zu chars Lua)%s\n", CLR ? YEL : "", prev, code ? strlen(code) : 0, CLR ? OF : "");
       } else {
         json_object *clone = json_object_get(args);
         const char *js = clone ? json_object_to_json_string_ext(clone, JSON_C_TO_STRING_PLAIN) : "";
         char prev[300];
         oneline(prev, sizeof prev, js, 260);
-        printf("%s--- tool %s: %s %s%s\n", CLR ? YEL : "", id ? id : "", name, prev, CLR ? OF : "");
+        printf("%s--- %s: %s%s\n", CLR ? YEL : "", name, prev, CLR ? OF : "");
         if(clone) json_object_put(clone);
       }
       fflush(stdout);
@@ -819,7 +831,7 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
       if(res.is_error) {
         char prev[300];
         oneline(prev, sizeof prev, out_text, 260);
-        printf("%s--- tool %s error: %s%s\n", CLR ? GRY : "", id ? id : "", prev, CLR ? OF : "");
+        printf("%s--- %s error: %s%s\n", CLR ? GRY : "", name ? name : "tool", prev, CLR ? OF : "");
         fflush(stdout);
       }
       toolres_free(&res);
@@ -935,89 +947,170 @@ static int ask(const char *in) {
 /* ------------------------------------------------------------------------- */
 /* REPL commands                                                             */
 
-static const char *USAGE =
-  "Soloua " SOLOUA_VERSION ": a minimal coding agent with a LuaJIT codemode.\n"
-  "Usage: soloua [options] [prompt]\n"
-  "  --help, -h      show this help and exit\n"
-  "  --version, -V   show version and exit\n"
-  "\n"
-  "With a prompt argument Soloua asks once and exits (non-interactive);\n"
-  "with no arguments it starts the interactive REPL.\n\n"
-  "REPL commands:\n"
-  "  /help                this text\n  /quit                exit\n"
-  "  /clear               reset the conversation and store, keep system prompt and custom tools\n"
-  "  /new [name]          start a fresh session (optional display name)\n"
-  "  /resume [id|name]    list sessions or resume one\n"
-  "  /fork [name]         continue in a copy of the current session\n"
-  "  /export [path]       export session as HTML (default), Markdown, or JSON\n"
-  "  /usage               show accumulated token usage for this session\n"
-  "  /compact             compact older conversation history now (deterministic, no model call)\n"
-  "  /context             show context window, budget, estimate and compaction state\n"
-  "  /models              list models available at the endpoint\n"
-  "  /model [id]          show or switch the model for the rest of this session\n"
-  "  /reasoning [level]   show or set reasoning_effort (e.g. minimal, low, medium, high)\n"
-  "  /temperature [value] show or set the sampling temperature\n"
-  "  /name [name]         show or set the session display name\n"
-  "  /api_key [key|null]  show or set the key (null clears it)\n"
-  "  /endpoint [url]      show or set the API endpoint\n"
-  "  !cmd                 run a shell command directly, no agent\n"
-  "Anything not starting with / or ! is sent to the agent as a task.\n"
-  "\n"
-  "Environment: SOLOUA_API_KEY, SOLOUA_ENDPOINT, SOLOUA_MODEL, SOLOUA_REASON,\n"
-  "  SOLOUA_TEMP, SOLOUA_TIMEOUT, SOLOUA_SYSPROMPT, SOLOUA_TMPDIR, NO_COLOR,\n"
-  "  SOLOUA_CONFIG, SOLOUA_CONTEXT_WINDOW, SOLOUA_RESERVE_TOKENS, SOLOUA_CUT_AT\n"
-  "See README.md for details.\n";
+/* ------------------------------------------------------------------------- */
+/* Command metadata: one table drives help, usage, greeting, completion and
+   reserved names. Execution handlers live below next to the REPL dispatch.  */
 
-static const char *HELP =
-  "Commands:\n  /help                this text\n  /quit                exit\n"
-  "  /clear               reset the conversation and store, keep system prompt and custom tools\n"
-  "  /new [name]          start a fresh session (optional display name)\n"
-  "  /resume [id|name]    list sessions or resume one\n"
-  "  /fork [name]         continue in a copy of the current session\n"
-  "  /export [path]       export session as HTML (default), Markdown, or JSON\n"
-  "  /usage               show accumulated token usage for this session\n"
-  "  /compact             compact older conversation history now (deterministic, no model call)\n"
-  "  /context             show context window, budget, estimate and compaction state\n"
-  "  /models              list models available at the endpoint\n"
-  "  /model [id]          show or switch the model for the rest of this session\n"
-  "  /reasoning [level]   show or set reasoning_effort (e.g. minimal, low, medium, high)\n"
-  "  /temperature [value] show or set the sampling temperature\n"
-  "  /name [name]         show or set the session display name\n"
-  "  /api_key [key|null]  show or set the key (null clears it)\n"
-  "  /endpoint [url]      show or set the API endpoint\n"
-  "  !cmd                 run a shell command directly, no agent\n"
-  "Anything not starting with / or ! is sent to the agent as a task.\n"
-  "A prompt as an argument skips the REPL: ask once, then exit, for scripts and pipes.";
+typedef int (*CMDFN)(char *l);
+typedef struct {
+  const char *name;
+  const char *args;
+  const char *desc;
+  unsigned flags;
+  CMDFN fn;
+} CMD;
 
-static const char *const COMPLETION_COMMANDS[] = {
-  "/help", "/quit", "/clear", "/new", "/resume", "/fork", "/export", "/compact",
-  "/context", "/usage", "/models", "/model", "/reasoning", "/temperature", "/name",
-  "/api_key", "/endpoint", 0
+#define CMD_HIDDEN 1u
+
+static int cmd_help(char *l);
+static int cmd_quit(char *l);
+static int cmd_clear(char *l);
+static int cmd_new(char *l);
+static int cmd_resume(char *l);
+static int cmd_fork(char *l);
+static int cmd_export(char *l);
+static int cmd_usage(char *l);
+static int cmd_skills(char *l);
+static int cmd_mcp(char *l);
+static int cmd_compact(char *l);
+static int cmd_context(char *l);
+static int cmd_models(char *l);
+static int cmd_model(char *l);
+static int cmd_reasoning(char *l);
+static int cmd_temperature(char *l);
+static int cmd_name(char *l);
+static int cmd_api_key(char *l);
+static int cmd_endpoint(char *l);
+
+static const CMD CMDS[] = {
+  { "help", "", "this text", 0, cmd_help },
+  { "quit", "", "exit", 0, cmd_quit },
+  { "clear", "", "reset the conversation and store, keep system prompt and custom tools", 0, cmd_clear },
+  { "new", "[name]", "start a fresh session (optional display name)", 0, cmd_new },
+  { "resume", "[id|name]", "list sessions or resume one", 0, cmd_resume },
+  { "fork", "[name]", "continue in a copy of the current session", 0, cmd_fork },
+  { "export", "[path]", "export session as HTML (default), Markdown, or JSON", 0, cmd_export },
+  { "usage", "", "show accumulated token usage for this session", 0, cmd_usage },
+  { "skills", "", "list available Agent Skills", 0, cmd_skills },
+  { "mcp", "", "list configured MCP servers and tools", 0, cmd_mcp },
+  { "compact", "", "compact older conversation history now (deterministic, no model call)", 0, cmd_compact },
+  { "context", "", "show context window, budget, estimate and compaction state", 0, cmd_context },
+  { "models", "", "list models available at the endpoint", 0, cmd_models },
+  { "model", "[id]", "show or switch the model for the rest of this session", 0, cmd_model },
+  { "reasoning", "[level]", "show or set reasoning_effort (e.g. minimal, low, medium, high)", 0, cmd_reasoning },
+  { "reasoning_effort", "[level]", "alias for /reasoning", CMD_HIDDEN, cmd_reasoning },
+  { "temperature", "[value]", "show or set the sampling temperature", 0, cmd_temperature },
+  { "name", "[name]", "show or set the session display name", 0, cmd_name },
+  { "api_key", "[key|null]", "show or set the key (null clears it)", 0, cmd_api_key },
+  { "endpoint", "[url]", "show or set the API endpoint", 0, cmd_endpoint },
+  { 0, 0, 0, 0, 0 }
 };
+
+static int cmd_count(void) {
+  int n = 0;
+  while(CMDS[n].name) n++;
+  return n;
+}
+
+static int command_name_reserved(const char *name) {
+  for(int i = 0; CMDS[i].name; i++)
+    if(!strcmp(CMDS[i].name, name)) return 1;
+  return 0;
+}
+
+static void command_left(const CMD *c, char *out, size_t n) {
+  if(c->args && *c->args) snprintf(out, n, "/%s %s", c->name, c->args);
+  else snprintf(out, n, "/%s", c->name);
+}
+
+static size_t command_rows_width(void) {
+  size_t w = 4;
+  for(int i = 0; CMDS[i].name; i++) {
+    if(CMDS[i].flags & CMD_HIDDEN) continue;
+    size_t l = 1 + strlen(CMDS[i].name) + (CMDS[i].args && *CMDS[i].args ? 1 + strlen(CMDS[i].args) : 0);
+    if(l > w) w = l;
+  }
+  return w;
+}
+
+static void print_command_rows(void) {
+  size_t w = command_rows_width();
+  for(int i = 0; CMDS[i].name; i++) {
+    if(CMDS[i].flags & CMD_HIDDEN) continue;
+    char left[96];
+    command_left(&CMDS[i], left, sizeof left);
+    printf("  %-*s  %s\n", (int)w, left, CMDS[i].desc);
+  }
+  printf("  %-*s  %s\n", (int)w, "!cmd", "run a shell command directly, no agent");
+}
+
+static void print_help_text(void) {
+  puts("Commands:");
+  print_command_rows();
+  puts("Anything not starting with / or ! is sent to the agent as a task.");
+  puts("A prompt as an argument skips the REPL: ask once, then exit, for scripts and pipes.");
+  if(NUCMD) {
+    puts("\nCustom commands:");
+    for(int i = 0; i < NUCMD; i++)
+      printf("  /%-18s %s\n", UCMDS[i].name, UCMDS[i].desc);
+  }
+}
+
+static void print_usage(void) {
+  printf("Soloua %s: a minimal coding agent with a LuaJIT codemode.\n", SOLOUA_VERSION);
+  puts("Usage: soloua [options] [prompt]");
+  puts("  --help, -h      show this help and exit");
+  puts("  --version, -V   show version and exit");
+  puts("");
+  puts("With a prompt argument Soloua asks once and exits (non-interactive);");
+  puts("with no arguments it starts the interactive REPL.");
+  puts("");
+  puts("REPL commands:");
+  print_command_rows();
+  puts("Anything not starting with / or ! is sent to the agent as a task.");
+  puts("");
+  puts("Environment: SOLOUA_API_KEY, SOLOUA_ENDPOINT, SOLOUA_MODEL, SOLOUA_REASON,");
+  puts("  SOLOUA_TEMP, SOLOUA_TIMEOUT, SOLOUA_SYSPROMPT, SOLOUA_TMPDIR, NO_COLOR,");
+  puts("  SOLOUA_CONFIG, SOLOUA_CONTEXT_WINDOW, SOLOUA_RESERVE_TOKENS, SOLOUA_CUT_AT");
+  puts("See README.md for details.");
+}
+
+static char *greeting_commands(void) {
+  BUF b; bg(&b);
+  bs(&b, "Commands:");
+  for(int i = 0; CMDS[i].name; i++) {
+    if(CMDS[i].flags & CMD_HIDDEN) continue;
+    bf(&b, " /%s", CMDS[i].name);
+  }
+  return b.p ? b.p : xstrdup("Commands:");
+}
+
+static UCMD *find_user_command_n(const char *name, size_t n);
 
 static char *command_generator(const char *text, int state) {
   static int idx;
   size_t n = strlen(text);
-  int nb = 0;
-  while(COMPLETION_COMMANDS[nb]) nb++;
+  int nb = cmd_count();
   if(!state) idx = 0;
-  for(; idx < nb + NUCMD; idx++) {
+  for(; idx < nb + NUCMD + NSKILL; idx++) {
     char tmp[96];
     const char *c;
-    if(idx < nb) c = COMPLETION_COMMANDS[idx];
-    else { snprintf(tmp, sizeof tmp, "/%s", UCMDS[idx - nb].name); c = tmp; }
+    if(idx < nb) {
+      if(CMDS[idx].flags & CMD_HIDDEN) continue;
+      snprintf(tmp, sizeof tmp, "/%s", CMDS[idx].name);
+      c = tmp;
+    } else if(idx < nb + NUCMD) {
+      snprintf(tmp, sizeof tmp, "/%s", UCMDS[idx - nb].name);
+      c = tmp;
+    } else {
+      SKILL *sk = &SKILLS[idx - nb - NUCMD];
+      if(command_name_reserved(sk->name) || find_user_command_n(sk->name, strlen(sk->name))) continue;
+      snprintf(tmp, sizeof tmp, "/%s", sk->name);
+      c = tmp;
+    }
     if(!strncmp(c, text, n)) { idx++; return xstrdup(c); }
   }
   return 0;
-}
-
-/* ------------------------------------------------------------------------- */
-/* User-defined slash commands (~/.config/soloua/commands/NAME.md, .soloua/commands) */
-
-static int command_name_reserved(const char *name) {
-  for(int i = 0; COMPLETION_COMMANDS[i]; i++)
-    if(!strcmp(COMPLETION_COMMANDS[i] + 1, name)) return 1;
-  return !strcmp(name, "reasoning_effort");
 }
 
 static int ucmd_cmp(const void *a, const void *b) {
@@ -1167,6 +1260,166 @@ static void free_user_commands(void) {
   free(UCMDS);
   UCMDS = 0;
   NUCMD = CUCMD = 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Skills (Agent Skills SKILL.md discovery)                                  */
+
+static char *skill_trim(const char *s, size_t n) {
+  while(n && (s[0] == ' ' || s[0] == '\t' || s[0] == '\r' || s[0] == '\n')) { s++; n--; }
+  while(n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) n--;
+  if(n >= 2 && ((s[0] == '"' && s[n - 1] == '"') || (s[0] == '\'' && s[n - 1] == '\''))) { s++; n -= 2; }
+  return xstrndup(s, n);
+}
+
+static int skill_cmp(const void *a, const void *b) {
+  return strcmp(((const SKILL *)a)->name, ((const SKILL *)b)->name);
+}
+
+static void load_skill_file(const char *path, const char *dir_name) {
+  size_t len = 0;
+  int err = 0;
+  char *data = read_file_all(path, &len, &err);
+  if(!data || !len) { free(data); return; }
+  char *name = 0, *desc = 0;
+  char *body = data;
+  size_t blen = len;
+  if(len >= 3 && !strncmp(data, "---", 3) && (len == 3 || data[3] == '\n' || data[3] == '\r')) {
+    char *nl = memchr(data, '\n', len);
+    if(nl) {
+      char *p = nl + 1;
+      char *end = data + len;
+      while(p < end) {
+        char *ln = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = ln ? (size_t)(ln - p) : (size_t)(end - p);
+        size_t l2 = ll;
+        if(l2 && p[l2 - 1] == '\r') l2--;
+        if(l2 == 3 && !strncmp(p, "---", 3)) {
+          body = ln ? ln + 1 : end;
+          blen = (size_t)(end - body);
+          break;
+        }
+        if(ll >= 5 && !strncmp(p, "name:", 5)) {
+          free(name);
+          name = skill_trim(p + 5, l2 > 5 ? l2 - 5 : 0);
+        } else if(ll >= 12 && !strncmp(p, "description:", 12)) {
+          free(desc);
+          desc = skill_trim(p + 12, l2 > 12 ? l2 - 12 : 0);
+        }
+        if(!ln) break;
+        p = ln + 1;
+      }
+    }
+  }
+  if(!name || !*name) { free(name); name = xstrdup(dir_name); }
+  if(!desc || !*desc) {
+    free(desc);
+    desc = 0;
+    const char *p = body, *end = body + blen;
+    while(p < end) {
+      const char *ln = memchr(p, '\n', (size_t)(end - p));
+      size_t ll = ln ? (size_t)(ln - p) : (size_t)(end - p);
+      while(ll && (p[ll - 1] == '\r' || p[ll - 1] == ' ' || p[ll - 1] == '\t')) ll--;
+      size_t st = 0;
+      while(st < ll && isspace((unsigned char)p[st])) st++;
+      if(st < ll && p[st] == '#') { st++; while(st < ll && isspace((unsigned char)p[st])) st++; }
+      if(ll > st) { size_t take = ll - st; if(take > 200) take = 200; desc = xstrndup(p + st, take); break; }
+      if(!ln) break;
+      p = ln + 1;
+    }
+  }
+  if(!desc) desc = xstrdup("");
+  // Replace an existing skill with the same name (project overrides user).
+  int found = -1;
+  for(int i = 0; i < NSKILL; i++) if(!strcmp(SKILLS[i].name, name)) { found = i; break; }
+  if(found < 0) {
+    if(NSKILL == CSKILL) { CSKILL = CSKILL ? CSKILL * 2 : 8; SKILLS = realloc(SKILLS, (size_t)CSKILL * sizeof *SKILLS); }
+    found = NSKILL++;
+    SKILLS[found].name = 0;
+    SKILLS[found].desc = 0;
+    SKILLS[found].path = 0;
+  } else {
+    free(SKILLS[found].name);
+    free(SKILLS[found].desc);
+    free(SKILLS[found].path);
+  }
+  SKILLS[found].name = name;
+  SKILLS[found].desc = desc;
+  SKILLS[found].path = xstrdup(path);
+  free(data);
+}
+
+static void load_skills_from_dir(const char *dir) {
+  if(!dir || !*dir) return;
+  DIR *d = opendir(dir);
+  if(!d) return;
+  struct dirent *e;
+  while((e = readdir(d))) {
+    if(!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    char *sub = path_join(dir, e->d_name);
+    if(path_is_dir(sub)) {
+      char *sp = path_join(sub, "SKILL.md");
+      if(path_exists(sp)) load_skill_file(sp, e->d_name);
+      free(sp);
+    }
+    free(sub);
+  }
+  closedir(d);
+}
+
+static void load_skills(void) {
+  char *cdir = config_dir();
+  if(cdir) {
+    char *d = path_join(cdir, "skills");
+    load_skills_from_dir(d);
+    free(d);
+    free(cdir);
+  }
+  char cwd[4096];
+  if(getcwd(cwd, sizeof cwd)) {
+    char *root = find_git_root(cwd);
+    if(root) {
+      if(strcmp(root, cwd)) {
+        char *d1 = path_join(root, ".agents/skills");
+        char *d2 = path_join(root, ".soloua/skills");
+        load_skills_from_dir(d1);
+        load_skills_from_dir(d2);
+        free(d1);
+        free(d2);
+      }
+      free(root);
+    }
+    char *d1 = path_join(cwd, ".agents/skills");
+    char *d2 = path_join(cwd, ".soloua/skills");
+    load_skills_from_dir(d1);
+    load_skills_from_dir(d2);
+    free(d1);
+    free(d2);
+  }
+  if(NSKILL > 1) qsort(SKILLS, (size_t)NSKILL, sizeof *SKILLS, skill_cmp);
+}
+
+static SKILL *find_skill_n(const char *name, size_t n) {
+  for(int i = 0; i < NSKILL; i++)
+    if(strlen(SKILLS[i].name) == n && !strncmp(SKILLS[i].name, name, n)) return &SKILLS[i];
+  return 0;
+}
+
+static void list_skills(void) {
+  if(!NSKILL) { puts("(no skills)"); return; }
+  for(int i = 0; i < NSKILL; i++)
+    printf("%s\t%s\t%s\n", SKILLS[i].name, SKILLS[i].desc, SKILLS[i].path);
+}
+
+static void free_skills(void) {
+  for(int i = 0; i < NSKILL; i++) {
+    free(SKILLS[i].name);
+    free(SKILLS[i].desc);
+    free(SKILLS[i].path);
+  }
+  free(SKILLS);
+  SKILLS = 0;
+  NSKILL = CSKILL = 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1513,181 +1766,247 @@ static void marker_str(char *mk, size_t n, int rc, int timed_out, int interrupte
   else snprintf(mk, n, "[exit %d]", rc);
 }
 
+static int cmd_help(char *l) {
+  (void)l;
+  print_help_text();
+  return 0;
+}
+
+static int cmd_quit(char *l) {
+  (void)l;
+  QUIT = 1;
+  return 0;
+}
+
+static int cmd_new(char *l) {
+  char *v = arg_of(l, 4);
+  reset_current_session(*v ? v : 0);
+  puts("New session started.");
+  return 0;
+}
+
+static int cmd_clear(char *l) {
+  (void)l;
+  reset_current_session(0);
+  puts("Session cleared.");
+  return 0;
+}
+
+static int cmd_resume(char *l) {
+  char *v = arg_of(l, 7);
+  if(!*v) list_sessions();
+  else if(resume_session(v)) { puts("Session resumed."); print_resume_summary(); }
+  else printf("no session: %s\n", v);
+  return 0;
+}
+
+static int cmd_fork(char *l) {
+  char *v = arg_of(l, 5);
+  fork_session(*v ? v : 0);
+  const char *s = GS(SSN, "session_id");
+  printf("Forked session: %s\n", s ? s : "");
+  return 0;
+}
+
+static int cmd_export(char *l) {
+  char *v = arg_of(l, 7);
+  const char *path = *v ? v : "soloua-session.html";
+  if(export_session(path) == 0) printf("exported to %s\n", path);
+  else printf("export failed: %s\n", path);
+  return 0;
+}
+
+static int cmd_usage(char *l) {
+  (void)l;
+  usage_info();
+  return 0;
+}
+
+static int cmd_skills(char *l) {
+  (void)l;
+  list_skills();
+  return 0;
+}
+
+static int cmd_mcp(char *l) {
+  (void)l;
+  mcp_list_info();
+  return 0;
+}
+
+static int cmd_compact(char *l) {
+  (void)l;
+  if(!tuck_compact(1)) puts("Nothing to compact.");
+  return 0;
+}
+
+static int cmd_context(char *l) {
+  (void)l;
+  tuck_context_info();
+  return 0;
+}
+
+static int cmd_models(char *l) {
+  (void)l;
+  json_object *r = hq("GET", "/models", 0);
+  if(provider_check(r, "GET", "/models")) {
+    json_object *d = 0, *arr;
+    const char *s = GS(r, "content");
+    if(s) d = json_tokener_parse(s);
+    arr = d ? G(d, "data") : 0;
+    if(arr && json_object_get_type(arr) == json_type_array) {
+      size_t n = json_object_array_length(arr);
+      if(!n) puts("(no models)");
+      for(size_t i = 0; i < n; i++) {
+        s = GS(json_object_array_get_idx(arr, (int)i), "id");
+        if(s) puts(s);
+      }
+    } else provider_error_msg("GET", "/models", "invalid response", s);
+    if(d) json_object_put(d);
+  }
+  if(r) json_object_put(r);
+  return 0;
+}
+
+static int cmd_name(char *l) {
+  char *v = arg_of(l, 5);
+  if(*v) {
+    A(SSN, "name", S(v));
+    session_save();
+    printf("name = %s\n", v);
+  } else {
+    const char *s = GS(SSN, "name");
+    puts(s && *s ? s : "unset");
+  }
+  return 0;
+}
+
+static int cmd_model(char *l) {
+  char *v = arg_of(l, 6);
+  if(*v) {
+    setstr(&MOD, v);
+    A(SSN, "model", S(MOD));
+    tuck_reset_cache();
+    session_save();
+    printf("model = %s\n", MOD);
+  } else puts(MOD && *MOD ? MOD : "unset");
+  return 0;
+}
+
+static int cmd_reasoning(char *l) {
+  char *v = arg_of(l, is_cmd(l, "/reasoning") ? 10 : 17);
+  if(*v) {
+    setstr(&RSN, v);
+    A(SSN, "reasoning_effort", S(RSN));
+    session_save();
+    printf("reasoning_effort = %s\n", RSN);
+  } else puts(RSN && *RSN ? RSN : "unset");
+  return 0;
+}
+
+static int cmd_temperature(char *l) {
+  char *v = arg_of(l, 12);
+  if(*v) {
+    TEMP = atof(v);
+    A(SSN, "temperature", D(TEMP));
+    session_save();
+    printf("temperature = %s\n", v);
+  } else printf("%g\n", TEMP);
+  return 0;
+}
+
+static int cmd_api_key(char *l) {
+  char *v = arg_of(l, 8);
+  if(*v && (!strcmp(v, "null") || !strcmp(v, "none") || !strcmp(v, "off") || !strcmp(v, "-"))) { free(KEY); KEY = 0; }
+  else if(*v) setstr(&KEY, v);
+  if(*v) tuck_reset_cache();
+  if(KEY) printf("api_key = set, %d chars\n", (int)strlen(KEY));
+  else puts("api_key = unset");
+  return 0;
+}
+
+static int cmd_endpoint(char *l) {
+  char *v = arg_of(l, 9);
+  if(*v) {
+    setstr(&EP, v);
+    for(char *e = EP + strlen(EP); e > EP && e[-1] == '/'; e--) *e = 0;
+    tuck_reset_cache();
+  }
+  printf("endpoint = %s\n", EP);
+  return 0;
+}
+
+static int cmd_bang(char *l) {
+  char *v = l + 1;
+  while(*v == ' ') v++;
+  printf("%s--- $ %s%s\n", CLR ? YEL : "", v, CLR ? OF : "");
+  char *out = 0;
+  int rc = 0, timed_out = 0, interrupted = 0;
+  double wall = 0;
+  tool_run_shell(v, TO > 0 ? (double)TO : 0, &out, &rc, &timed_out, &wall, &interrupted);
+  if(out && *out) printf("%s%s%s\n", CLR ? GRY DIM : "", out, CLR ? OF : "");
+  char mk[96];
+  marker_str(mk, sizeof mk, rc, timed_out, interrupted);
+  printf("%s%s%s\n", CLR ? GRY : "", mk, CLR ? OF : "");
+  free(out);
+  return rc;
+}
+
+static const CMD *find_command(const char *l) {
+  if(!l || *l != '/') return 0;
+  const char *name = l + 1;
+  const char *sp = strchr(name, ' ');
+  size_t n = sp ? (size_t)(sp - name) : strlen(name);
+  for(int i = 0; CMDS[i].name; i++)
+    if(strlen(CMDS[i].name) == n && !strncmp(CMDS[i].name, name, n)) return &CMDS[i];
+  return 0;
+}
+
+static int run_dynamic_command(char *l) {
+  const char *cn = l + 1;
+  const char *sp = strchr(cn, ' ');
+  size_t n = sp ? (size_t)(sp - cn) : strlen(cn);
+  UCMD *uc = find_user_command_n(cn, n);
+  if(uc) {
+    char *v = arg_of(l, 1 + n);
+    BUF b; bg(&b);
+    const char *p = uc->body, *q;
+    int used = 0;
+    while((q = strstr(p, "$ARGUMENTS"))) {
+      ba(&b, p, (size_t)(q - p));
+      bs(&b, v);
+      p = q + 10;
+      used = 1;
+    }
+    bs(&b, p);
+    if(!used && *v) {
+      if(b.n) ba(&b, "\n\n", 2);
+      bs(&b, v);
+    }
+    int r = ask(b.p ? b.p : "");
+    bfree(&b);
+    return r;
+  }
+  SKILL *sk = find_skill_n(cn, n);
+  if(sk) {
+    char *v = arg_of(l, 1 + n);
+    BUF b; bg(&b);
+    bf(&b, "Use the skill \"%s\". Read %s with the read tool and follow its instructions.", sk->name, sk->path);
+    if(*v) bf(&b, "\n\nTask input:\n%s", v);
+    int r = ask(b.p ? b.p : "");
+    bfree(&b);
+    return r;
+  }
+  printf("unknown command: %s\n", l);
+  return 0;
+}
+
 static int command(char *l) {
-  char *v;
-  const char *s;
-  int rc;
-  if(!strcmp(l, "/help")) {
-    puts(HELP);
-    if(NUCMD) {
-      puts("\nCustom commands:");
-      for(int i = 0; i < NUCMD; i++)
-        printf("  /%-18s %s\n", UCMDS[i].name, UCMDS[i].desc);
-    }
-    return 0;
-  }
-  if(!strcmp(l, "/quit")) { QUIT = 1; return 0; }
-  if(is_cmd(l, "/new")) {
-    v = arg_of(l, 4);
-    reset_current_session(*v ? v : 0);
-    puts("New session started.");
-    return 0;
-  }
-  if(!strcmp(l, "/clear")) {
-    reset_current_session(0);
-    puts("Session cleared.");
-    return 0;
-  }
-  if(is_cmd(l, "/resume")) {
-    v = arg_of(l, 7);
-    if(!*v) list_sessions();
-    else if(resume_session(v)) { puts("Session resumed."); print_resume_summary(); }
-    else printf("no session: %s\n", v);
-    return 0;
-  }
-  if(is_cmd(l, "/fork")) {
-    v = arg_of(l, 5);
-    fork_session(*v ? v : 0);
-    s = GS(SSN, "session_id");
-    printf("Forked session: %s\n", s ? s : "");
-    return 0;
-  }
-  if(is_cmd(l, "/export")) {
-    v = arg_of(l, 7);
-    const char *path = *v ? v : "soloua-session.html";
-    if(export_session(path) == 0) printf("exported to %s\n", path);
-    else printf("export failed: %s\n", path);
-    return 0;
-  }
-  if(is_cmd(l, "/usage")) { usage_info(); return 0; }
-  if(!strcmp(l, "/compact")) {
-    if(!tuck_compact(1)) puts("Nothing to compact.");
-    return 0;
-  }
-  if(!strcmp(l, "/context")) { tuck_context_info(); return 0; }
-  if(!strcmp(l, "/models")) {
-    json_object *r = hq("GET", "/models", 0);
-    if(provider_check(r, "GET", "/models")) {
-      json_object *d = 0, *arr;
-      s = GS(r, "content");
-      if(s) d = json_tokener_parse(s);
-      arr = d ? G(d, "data") : 0;
-      if(arr && json_object_get_type(arr) == json_type_array) {
-        size_t n = json_object_array_length(arr);
-        if(!n) puts("(no models)");
-        for(size_t i = 0; i < n; i++) {
-          s = GS(json_object_array_get_idx(arr, (int)i), "id");
-          if(s) puts(s);
-        }
-      } else provider_error_msg("GET", "/models", "invalid response", s);
-      if(d) json_object_put(d);
-    }
-    if(r) json_object_put(r);
-    return 0;
-  }
-  if(!strncmp(l, "/api_key", 8)) {
-    for(v = l + 8; *v == ' '; v++);
-    if(*v && (!strcmp(v, "null") || !strcmp(v, "none") || !strcmp(v, "off") || !strcmp(v, "-"))) { free(KEY); KEY = 0; }
-    else if(*v) setstr(&KEY, v);
-    if(*v) tuck_reset_cache();
-    if(KEY) printf("api_key = set, %d chars\n", (int)strlen(KEY));
-    else puts("api_key = unset");
-    return 0;
-  }
-  if(!strncmp(l, "/endpoint", 9)) {
-    for(v = l + 9; *v == ' '; v++);
-    if(*v) {
-      setstr(&EP, v);
-      for(char *e = EP + strlen(EP); e > EP && e[-1] == '/'; e--) *e = 0;
-      tuck_reset_cache();
-    }
-    printf("endpoint = %s\n", EP);
-    return 0;
-  }
-  if(*l == '!') {
-    for(v = l + 1; *v == ' '; v++);
-    printf("%s--- $ %s%s\n", CLR ? YEL : "", v, CLR ? OF : "");
-    char *out = 0;
-    int timed_out = 0, interrupted = 0;
-    double wall = 0;
-    tool_run_shell(v, TO > 0 ? (double)TO : 0, &out, &rc, &timed_out, &wall, &interrupted);
-    if(out && *out) printf("%s%s%s\n", CLR ? GRY DIM : "", out, CLR ? OF : "");
-    char mk[96];
-    marker_str(mk, sizeof mk, rc, timed_out, interrupted);
-    printf("%s%s%s\n", CLR ? GRY : "", mk, CLR ? OF : "");
-    free(out);
-    return rc;
-  }
-  if(is_cmd(l, "/name")) {
-    v = arg_of(l, 5);
-    if(*v) {
-      A(SSN, "name", S(v));
-      session_save();
-      printf("name = %s\n", v);
-    } else {
-      s = GS(SSN, "name");
-      puts(s && *s ? s : "unset");
-    }
-    return 0;
-  }
-  if(is_cmd(l, "/model")) {
-    v = arg_of(l, 6);
-    if(*v) {
-      setstr(&MOD, v);
-      A(SSN, "model", S(MOD));
-      tuck_reset_cache();
-      session_save();
-      printf("model = %s\n", MOD);
-    } else puts(MOD && *MOD ? MOD : "unset");
-    return 0;
-  }
-  if(is_cmd(l, "/reasoning") || is_cmd(l, "/reasoning_effort")) {
-    v = arg_of(l, is_cmd(l, "/reasoning") ? 10 : 17);
-    if(*v) {
-      setstr(&RSN, v);
-      A(SSN, "reasoning_effort", S(RSN));
-      session_save();
-      printf("reasoning_effort = %s\n", RSN);
-    } else puts(RSN && *RSN ? RSN : "unset");
-    return 0;
-  }
-  if(is_cmd(l, "/temperature")) {
-    v = arg_of(l, 12);
-    if(*v) {
-      TEMP = atof(v);
-      A(SSN, "temperature", D(TEMP));
-      session_save();
-      printf("temperature = %s\n", v);
-    } else printf("%g\n", TEMP);
-    return 0;
-  }
+  if(*l == '!') return cmd_bang(l);
   if(*l == '/') {
-    const char *cn = l + 1;
-    const char *sp = strchr(cn, ' ');
-    size_t n = sp ? (size_t)(sp - cn) : strlen(cn);
-    UCMD *uc = find_user_command_n(cn, n);
-    if(uc) {
-      v = arg_of(l, 1 + n);
-      BUF b; bg(&b);
-      const char *p = uc->body, *q;
-      int used = 0;
-      while((q = strstr(p, "$ARGUMENTS"))) {
-        ba(&b, p, (size_t)(q - p));
-        bs(&b, v);
-        p = q + 10;
-        used = 1;
-      }
-      bs(&b, p);
-      if(!used && *v) {
-        if(b.n) ba(&b, "\n\n", 2);
-        bs(&b, v);
-      }
-      int r = ask(b.p ? b.p : "");
-      bfree(&b);
-      return r;
-    }
-    printf("unknown command: %s\n", l);
-    return 0;
+    const CMD *c = find_command(l);
+    if(c) return c->fn(l);
+    return run_dynamic_command(l);
   }
   return 0;
 }
@@ -1717,7 +2036,7 @@ int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IOLBF, 0);
   if(argc > 1) {
     if(!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
-      printf("%s", USAGE);
+      print_usage();
       return 0;
     }
     if(!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V")) {
@@ -1766,9 +2085,11 @@ int main(int argc, char **argv) {
     SDIR = path_join(cwd, ".soloua_sessions");
   }
   if(stat(TMP, &st)) mkdir_p(TMP);
-  load_user_commands();
   signal(SIGINT, onint);
   signal(SIGPIPE, SIG_IGN);
+  load_user_commands();
+  load_skills();
+  mcp_init();
   rl_signal_event_hook = ci_hook;
   rl_attempted_completion_function = command_completion;
 
@@ -1780,7 +2101,7 @@ int main(int argc, char **argv) {
   session_load();
   ensure_session_id(0);
   sync_globals_from_session();
-  /* Config/env overrides saved settings when explicitly present at startup, as in Solo-C. */
+  /* Config/env overrides saved settings when explicitly present at startup. */
   if(ov_model) { setstr(&MOD, ov_model); A(SSN, "model", S(ov_model)); free(ov_model); }
   if(ov_temp) { TEMP = ov_temp_val; A(SSN, "temperature", D(TEMP)); }
   if(ov_reason) { setstr(&RSN, ov_reason); A(SSN, "reasoning_effort", S(ov_reason)); free(ov_reason); }
@@ -1799,8 +2120,9 @@ int main(int argc, char **argv) {
   BN = one ? stderr : stdout;
   fprintf(BN, "%sAgent Soloua ready%s%s [%s | %s | %s]%s\n", CLR ? BLD : "", CLR ? OF : "", CLR ? GRY : "", EP, MOD, RSN, CLR ? OF : "");
   if(!one) {
-    fprintf(BN, "%sCommands: /help  /quit  /clear  /new  /resume  /fork  /export  /usage  /compact  /context  /models  /model  /reasoning  /api_key  /endpoint  /name%s\n",
-            CLR ? GRY : "", CLR ? OF : "");
+    char *gcmd = greeting_commands();
+    fprintf(BN, "%s%s%s\n", CLR ? GRY : "", gcmd, CLR ? OF : "");
+    free(gcmd);
     fprintf(BN, "%s  !cmd   run a shell command directly%s\n", CLR ? GRY : "", CLR ? OF : "");
     fprintf(BN, "%sAnything else is sent to the agent as a task.%s\n", CLR ? GRY : "", CLR ? OF : "");
     fflush(BN);
@@ -1835,6 +2157,7 @@ int main(int argc, char **argv) {
     free(ac);
   }
   free_user_commands();
+  free_skills();
   free(EP); free(KEY); free(MOD); free(RSN); free(SF); free(SDIR); free(TMP); free(SELF); free(UA); free(SESS_HDR); free(SYS);
   if(SSN) json_object_put(SSN);
   return 0;

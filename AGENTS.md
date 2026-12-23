@@ -19,6 +19,7 @@ make test     # mock provider, no network/API key required
 - `util.c` — buffers, filesystem, temp files, truncation helpers.
 - `tools.c` — built-in tools, custom tool definitions/schema, bash runner.
 - `codemode.c` — LuaJIT sandbox, fork worker IPC, tool bridge, store, discovery, output format.
+- `mcp.c` — minimal MCP stdio client: config discovery, initialize/tools/list/tools/call, exposed as `mcp__<server>__<tool>`.
 - `soloua.h` — shared types/API.
 - `docs/codemode.md` — codemode contract; keep it in sync with behavior.
 - `tests/soloua_tests.py` — end-to-end tests against a scripted mock server.
@@ -30,5 +31,5 @@ make test     # mock provider, no network/API key required
 - Preserve the codemode contract: `-- @options` first-line parsing, globals, discovery APIs, output/error formats, store rollback-on-failure and commit-on-success, limits, and hidden globals (`io`, `os`, `package`, `require`, `debug`, `ffi`, `jit`, `coroutine`, `dofile`, `loadfile`, `loadstring`, `getfenv`, `setfenv`).
 - Tools run in a fork worker with JIT enabled. Timeout and Ctrl-C kill/reap the worker; never rely on Lua hooks. Tools execute in the parent and may have real side effects; only codemode store writes roll back on failure.
 - Custom tools are session state: persist them in `.soloua_sess.json` (`custom_tools`), never send definitions to the provider, refresh schema/system prompt on change, and keep them across `/clear`.
-- Update `README.md`, `docs/codemode.md`, and tests together with user-visible behavior changes.
+- Keep documentation and code comments in English. Update `README.md`, `README.zh.md` (Chinese README), `docs/codemode.md`, and tests together with user-visible behavior changes.
 - Never commit `.soloua_sess.json` or generated artifacts; leave the build/test result verifiable.

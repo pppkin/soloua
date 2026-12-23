@@ -1,85 +1,85 @@
-# Soloua 配置示例（所有支持的配置项）
+# Soloua example configuration (all supported settings)
 #
-# 使用方式：
+# Usage:
 #   mkdir -p ~/.config/soloua
 #   cp config.example ~/.config/soloua/config
-# 或者用 SOLOUA_CONFIG=/path/to/config 指定任意路径。
+# Or point SOLOUA_CONFIG=/path/to/config at any path.
 #
-# 格式：每行 key = value，'#' 之后是注释；环境变量优先级高于本文件。
-# 留空表示不设置（使用默认值或自动探测），session_header 例外：
-# 留空表示禁用该请求头。
+# Format: one key = value per line; '#' starts a comment. Environment variables
+# override this file. An empty value means unset (use the default or auto-detect),
+# except session_header: an empty value disables that request header.
 
 # --- HTTP / provider ---
 
-# OpenAI-compatible API base URL（必须换成你自己的 endpoint）。
-# 环境变量：SOLOUA_ENDPOINT
+# OpenAI-compatible API base URL (you must replace this with your own endpoint).
+# Environment variable: SOLOUA_ENDPOINT
 endpoint = https://example.com
 
-# API key，作为 Authorization: Bearer ... 发送。
-# 环境变量：SOLOUA_API_KEY
-# 注意：不要把真实 key 提交到版本控制；建议 chmod 600 本文件。
+# API key, sent as Authorization: Bearer ...
+# Environment variable: SOLOUA_API_KEY
+# Note: never commit a real key; chmod 600 this file is recommended.
 api_key =
 
-# 默认模型 ID，换成你的 endpoint 支持的模型（启动时显式设置会覆盖会话文件里的值）。
-# 环境变量：SOLOUA_MODEL
+# Default model ID; use one supported by your endpoint (explicit startup values override the session file).
+# Environment variable: SOLOUA_MODEL
 model = model-id
 
-# reasoning_effort（启动时显式设置会覆盖会话文件里的值）。
-# 环境变量：SOLOUA_REASON
+# reasoning_effort (explicit startup values override the session file).
+# Environment variable: SOLOUA_REASON
 reasoning_effort = high
 
-# 采样温度（启动时显式设置会覆盖会话文件里的值）。
-# 环境变量：SOLOUA_TEMP
+# Sampling temperature (explicit startup values override the session file).
+# Environment variable: SOLOUA_TEMP
 temperature = 0.7
 
-# 单条 shell 命令默认超时（秒）；<=0 不限制。
-# 环境变量：SOLOUA_TIMEOUT
+# Default timeout for a single shell command (seconds); <=0 disables the limit.
+# Environment variable: SOLOUA_TIMEOUT
 timeout = 120
 
-# 完全替换内置 system prompt（单行；留空使用内置 prompt）。
-# 环境变量：SOLOUA_SYSPROMPT
+# Fully replace the built-in system prompt (single line; empty uses the built-in prompt).
+# Environment variable: SOLOUA_SYSPROMPT
 system_prompt =
 
-# --- 客户端身份与会话路由 ---
+# --- Client identity and session routing ---
 
-# HTTP User-Agent，自报客户端身份（不要用 libcurl 默认值）。
-# 环境变量：SOLOUA_USER_AGENT
+# HTTP User-Agent identifying the client (avoid libcurl's default).
+# Environment variable: SOLOUA_USER_AGENT
 user_agent = soloua/1.0
 
-# 承载稳定会话 ID 的请求头名；留空禁用。
-# 环境变量：SOLOUA_SESSION_HEADER
+# Request header carrying the stable session ID; empty disables it.
+# Environment variable: SOLOUA_SESSION_HEADER
 session_header = x-opencode-session
 
-# --- 上下文压缩 ---
+# --- Context compaction ---
 
-# 模型上下文窗口（tokens，支持 k/m 后缀；auto 从 /models 读取，失败回退 128000）。
-# 环境变量：SOLOUA_CONTEXT_WINDOW
+# Model context window (tokens, k/m suffixes supported; auto reads /models, falling back to 128000).
+# Environment variable: SOLOUA_CONTEXT_WINDOW
 context_window = auto
 
-# 为模型回复预留的 tokens。
-# 环境变量：SOLOUA_RESERVE_TOKENS
+# Tokens reserved for the model's reply.
+# Environment variable: SOLOUA_RESERVE_TOKENS
 reserve_tokens = 16384
 
-# 压缩触发比例，必须满足 0 < cut_at <= 1。
-# 环境变量：SOLOUA_CUT_AT
+# Compaction trigger ratio; must satisfy 0 < cut_at <= 1.
+# Environment variable: SOLOUA_CUT_AT
 cut_at = 1.0
 
-# --- 运行环境 ---
+# --- Runtime environment ---
 
-# 临时文件目录（bash 截断输出、codemode 完整输出）；留空使用 $TMPDIR/soloua 或 /tmp/soloua。
-# 环境变量：SOLOUA_TMPDIR
+# Temp directory (truncated bash output, full codemode output); empty uses $TMPDIR/soloua or /tmp/soloua.
+# Environment variable: SOLOUA_TMPDIR
 tmpdir =
 
-# bash 工具使用的 shell；留空默认 /bin/bash，没有时回退 $SHELL、/bin/sh。
-# 环境变量：SOLOUA_SHELL 覆盖本项。
+# Shell used by the bash tool; empty defaults to /bin/bash, falling back to $SHELL, /bin/sh.
+# Environment variable: SOLOUA_SHELL overrides this setting.
 shell =
 
-# 关闭 ANSI 颜色（true/false）；NO_COLOR 环境变量存在时强制关闭。
+# Disable ANSI color (true/false); NO_COLOR in the environment forces it off.
 no_color = false
 
 
 # ---------------------------------------------------------------------------
-# 配置文件位置（仅环境变量）
+# Config file location (environment variable only)
 # ---------------------------------------------------------------------------
-# SOLOUA_CONFIG 指定本文件路径；未设置时读取
-# $XDG_CONFIG_HOME/soloua/config 或 ~/.config/soloua/config。
+# SOLOUA_CONFIG sets this file's path; when unset Soloua reads
+# $XDG_CONFIG_HOME/soloua/config or ~/.config/soloua/config.

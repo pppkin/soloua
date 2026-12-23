@@ -1,180 +1,219 @@
 # Soloua
 
-一个参考 [Solo-C](https://github.com/luxferre/solo-c) 的极简 coding agent，同时吸收了
-[pi](https://github.com/earendil-works/pi) 的 codemode 设计哲学：**模型写一小段脚本，在沙盒里组合工具、筛选大输出，只有脚本的结果回到上下文**。
+A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provider, built-in tools, and a LuaJIT codemode sandbox. In codemode the model writes a small Lua script that composes tool calls and filters large outputs inside the sandbox; only the script's output enters the conversation context.
 
-与 pi 的 codemode 的关键不同：Soloua 的 codemode 基于 **LuaJIT**（Lua 5.1 运行时），不是 QuickJS。
+[Chinese README](README.zh.md)
 
-- 核心循环和 Solo-C 一脉相承：readline REPL、OpenAI-compatible chat-completions provider shim、工具调用循环、`.soloua_sess.json` 会话、Ctrl-C / 超时 / 子代理约定。
-- 提供 pi 风格的基础工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`。
-- 提供 `define_tool`：模型可以在会话中定义/更新自己的 LuaJIT 工具，新工具立即出现在工具 schema 和 codemode 的 `tools.*` 中，持久化在会话里，让极简 agent 越用越强。
-- 额外提供核心工具 `codemode`：嵌入 LuaJIT 的沙盒，提供 `tools.*`、`text()`、`return`、`print`/`console.*`、`exit()`、`store()`/`load()`、`api()`、`ALL_TOOLS`、`searchTools()`、`describeTool()`、结果截断/超时/内存限制/成功才提交的 store。
-- `codemode` 在 fork 出的独立 LuaJIT worker 中运行：JIT 保持开启，`timeout_ms` 和 Ctrl-C 由父进程直接 kill worker 实现，不需要指令 hook。
-- 内置确定性的上下文压缩（tuck 风格，不调用模型）：完整历史留在会话里，请求时用摘要替换旧消息；摘要保留首/当前用户请求、文件与动作台账、kept read、工作集整文件，cut 之后模型可用 `recall` 取回原始消息和工具输出。
+## Documentation
 
-没有框架、没有运行时依赖管理、没有守护进程：一个 C 二进制，链接 `libcurl`、`json-c`、`readline`、`LuaJIT`。
+- [`docs/config.md`](docs/config.md) — config file, environment variables, and precedence
+- [`docs/instructions.md`](docs/instructions.md) — AGENTS.md / CLAUDE.md instructions and custom slash commands
+- [`docs/skills.md`](docs/skills.md) — Agent Skills discovery and invocation
+- [`docs/mcp.md`](docs/mcp.md) — MCP stdio servers and per-project configuration
+- [`docs/codemode.md`](docs/codemode.md) — LuaJIT codemode reference
 
-## 构建
+- Single C99 binary linked against `libcurl`, `json-c`, `readline`, and `LuaJIT`; no framework, runtime dependency management, or daemon.
+- readline REPL with slash commands and Tab completion; a prompt argument runs once and exits (non-interactive).
+- OpenAI-compatible chat-completions provider; sessions live in `.soloua_sess.json` in the working directory.
+- Basic tools: `read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`.
+- Agent Skills support (`SKILL.md` discovery, name/description/path injected into the system prompt, `/<skill>` invocation) and MCP stdio servers (`mcp.json` configuration; tools exposed to the model and codemode as `mcp__<server>__<tool>`).
+- `define_tool`: the model can define/update its own LuaJIT tools during a session. New tools immediately appear in the tool schema and codemode's `tools.*`, persist in the session, and expand the toolkit over time.
+- `codemode`: an embedded LuaJIT sandbox providing `tools.*`, `text()`, `return`, `print`/`console.*`, `exit()`, `store()`/`load()`, `api()`, `ALL_TOOLS`, `searchTools()`, `describeTool()`, output truncation, timeouts, memory limits, and commit-on-success store writes.
+- `codemode` runs in a forked LuaJIT worker: JIT stays enabled, while `timeout_ms` and Ctrl-C kill the worker from the parent process without instruction hooks.
+- Deterministic context compaction (no model call): the full history stays in the session; requests replace old messages with a summary. The summary preserves the first/current user request, file and action ledgers, kept reads, and whole working-set files; after a cut the model can use `recall` to retrieve original messages and tool outputs.
 
-依赖：
+## Build
 
-- C99 编译器（GCC / Clang）、GNU make、`pkg-config`
-- 开发头文件：libcurl、json-c、readline、LuaJIT 2.1
+Dependencies:
+
+- C99 compiler (GCC / Clang), GNU make, `pkg-config`
+- Development headers: libcurl, json-c, readline, LuaJIT 2.1
   - Debian / Ubuntu:
     `sudo apt install build-essential pkg-config libcurl4-openssl-dev libjson-c-dev libreadline-dev libluajit-5.1-dev`
   - Alpine: `sudo apk add build-base pkgconf curl-dev json-c-dev readline-dev luajit-dev`
   - Void: `sudo xbps-install -S gcc make pkg-config curl-devel json-c-devel readline-devel luajit-devel`
 
 ```sh
-make                # 生成 ./soloua
-make test           # 离线端到端测试，不需要网络或 API key
-make install        # 默认 $(PREFIX)/bin/soloua
+make                # build ./soloua
+make test           # offline end-to-end tests; no network or API key needed
+make install        # default $(PREFIX)/bin/soloua
 make install DIR=$HOME/.local/bin
 make clean
 ```
 
-默认编译参数为 `-Wall -Wextra -O2 -std=c99 -march=native`。在不支持 `-march=native` 的机器上：
+Default compiler flags are `-Wall -Wextra -O2 -std=c99 -march=native`. On a machine that does not support `-march=native`:
 
 ```sh
 make CFLAGS="-Wall -Wextra -O2 -std=c99"
 ```
 
-## 运行
+## Run
 
 ```sh
-# 推荐：复制示例配置并填入自己的 endpoint / api_key（见 config.example）
+# Recommended: copy the example config and fill in your endpoint / api_key
 mkdir -p ~/.config/soloua
 cp config.example ~/.config/soloua/config
 ./soloua
 
-# 也可以用环境变量临时覆盖：
+# Or override temporarily with environment variables:
 # export SOLOUA_ENDPOINT=https://your-endpoint/v1
 # export SOLOUA_API_KEY=your-key-here
 ```
 
-在你想让 agent 工作的目录启动。会话保存在当前目录的 `.soloua_sess.json`，所以不同目录天然隔离；删除它即可开新会话。
+Start in the directory where you want the agent to work. The session lives in `.soloua_sess.json` in that directory, so different directories are naturally isolated; delete it to start fresh.
 
-也可以直接给一个任务参数，跑完一轮就退出（stdout 输出答案和进度，stderr 输出 banner，适合管道/脚本）：
+You can also pass one task as an argument and exit after one turn (answers and progress on stdout, banner on stderr; useful for pipes and scripts):
 
 ```sh
-soloua "列出所有 TODO，并修复简单的那些" | tee report.txt
-soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
+soloua "list every TODO and fix the easy ones" | tee report.txt
+soloua '!make test'      # run a shell command directly; exit code is the command's
 ```
 
-非交互模式退出码：`0` 成功，`1` 请求/模型失败，`130` Ctrl-C，`!cmd` 返回命令自己的退出码。
+Non-interactive exit codes: `0` success, `1` request/model failure, `130` Ctrl-C, and `!cmd` returns the command's own exit code.
 
-命令行选项：`--help` / `-h` 打印用法和 REPL 命令列表后退出；`--version` / `-V` 打印版本后退出。
+CLI options: `--help` / `-h` print usage and the REPL command list and exit; `--version` / `-V` print the version and exit.
 
-### 环境变量
+### Environment variables
 
-| 变量 | 含义 | 默认值 |
+| Variable | Meaning | Default |
 | --- | --- | --- |
-| `SOLOUA_API_KEY` | `Authorization: Bearer ...` | 未设置 |
-| `SOLOUA_ENDPOINT` | OpenAI-compatible API base URL（默认占位地址，需自行配置） | `https://example.com` |
-| `SOLOUA_MODEL` | 模型 ID（默认占位值，需自行配置） | `model-id` |
+| `SOLOUA_API_KEY` | Sent as `Authorization: Bearer ...` | unset |
+| `SOLOUA_ENDPOINT` | OpenAI-compatible API base URL (placeholder default; configure your own) | `https://example.com` |
+| `SOLOUA_MODEL` | Model ID (placeholder default; configure your own) | `model-id` |
 | `SOLOUA_REASON` | `reasoning_effort` | `high` |
-| `SOLOUA_TEMP` | 采样温度 | `0.7` |
-| `SOLOUA_TIMEOUT` | 单条 shell 命令默认超时（秒）；`<=0` 不限制 | `120` |
-| `SOLOUA_SYSPROMPT` | 完全替换内置 system prompt | 内置 |
-| `SOLOUA_TMPDIR` | 临时文件目录（bash 截断输出、codemode 完整输出） | `$TMPDIR/soloua` 或 `/tmp/soloua` |
-| `NO_COLOR` | 任意值关闭 ANSI 颜色 | 未设置 |
-| `SOLOUA_SHELL` | bash 工具使用的 shell（覆盖配置文件 `shell`） | 配置文件/自动 |
-| `SHELL` | 未配置 `shell` 且系统没有 `/bin/bash` 时的回退 | `/bin/bash` |
-| `SOLOUA_CONFIG` | 配置文件路径；未设置时读 `$XDG_CONFIG_HOME/soloua/config` 或 `~/.config/soloua/config` | 未设置 |
-| `SOLOUA_CONTEXT_WINDOW` | 模型上下文窗口（tokens，或 `64k` 形式；`auto` 从 `/models` 获取，失败回退 128000） | 配置文件/auto |
-| `SOLOUA_RESERVE_TOKENS` | 为回复预留的 tokens | `16384` |
-| `SOLOUA_CUT_AT` | 压缩触发比例（0 < cut_at <= 1） | `1.0` |
-| `SOLOUA_USER_AGENT` | 请求的 `User-Agent`，用于自报客户端身份 | `soloua/1.0` |
-| `SOLOUA_SESSION_HEADER` | 承载稳定会话 ID 的请求头名；设为空字符串禁用 | `x-opencode-session` |
+| `SOLOUA_TEMP` | Sampling temperature | `0.7` |
+| `SOLOUA_TIMEOUT` | Default timeout for one shell command (seconds); `<=0` disables the limit | `120` |
+| `SOLOUA_SYSPROMPT` | Fully replaces the built-in system prompt | built-in |
+| `SOLOUA_TMPDIR` | Temp directory (truncated bash output, full codemode output) | `$TMPDIR/soloua` or `/tmp/soloua` |
+| `NO_COLOR` | Any value disables ANSI color | unset |
+| `SOLOUA_SHELL` | Shell used by the bash tool (overrides config `shell`) | config/automatic |
+| `SHELL` | Fallback when `shell` is unset and `/bin/bash` is unavailable | `/bin/bash` |
+| `SOLOUA_CONFIG` | Config file path; when unset reads `$XDG_CONFIG_HOME/soloua/config` or `~/.config/soloua/config` | unset |
+| `SOLOUA_MCP_CONFIG` | Extra MCP `mcpServers` JSON config file (loaded last, can override other config) | unset |
+| `SOLOUA_CONTEXT_WINDOW` | Model context window (tokens or `64k`; `auto` reads `/models`, falling back to 128000) | config/auto |
+| `SOLOUA_RESERVE_TOKENS` | Tokens reserved for the reply | `16384` |
+| `SOLOUA_CUT_AT` | Compaction trigger ratio (0 < cut_at <= 1) | `1.0` |
+| `SOLOUA_USER_AGENT` | Request `User-Agent` identifying the client | `soloua/1.0` |
+| `SOLOUA_SESSION_HEADER` | Header carrying the stable session ID; empty string disables it | `x-opencode-session` |
 
-所有常规设置都可以写在配置文件里（默认 `~/.config/soloua/config`，或由 `SOLOUA_CONFIG` 指定），包括 `endpoint`、`api_key`、`model`、`reasoning_effort`、`temperature`、`timeout`、`system_prompt`、`tmpdir`、`user_agent`、`session_header`、`context_window`、`reserve_tokens`、`cut_at`、`shell`、`no_color`。完整可复制模板见 [`config.example`](config.example)，同名环境变量（以及 `NO_COLOR` / `SHELL` / `TMPDIR`）用于覆盖配置文件。
+All regular settings can be put in the config file (default `~/.config/soloua/config`, or `SOLOUA_CONFIG`): `endpoint`, `api_key`, `model`, `reasoning_effort`, `temperature`, `timeout`, `system_prompt`, `tmpdir`, `user_agent`, `session_header`, `context_window`, `reserve_tokens`, `cut_at`, `shell`, `no_color`. See the copyable template in [`config.example`](config.example) and the full reference in [`docs/config.md`](docs/config.md); matching environment variables (plus `NO_COLOR` / `SHELL` / `TMPDIR`) override the config file.
 
-启动时通过配置文件或环境变量显式设置的 `model` / `temperature` / `reasoning_effort` 会覆盖会话文件里的对应值；否则会话文件里的设置优先。`/endpoint`、`/api_key` 只改当前进程。
+Explicit `model` / `temperature` / `reasoning_effort` values from the config file or environment override the session file at startup; otherwise the session file wins. `/endpoint` and `/api_key` only change the current process.
 
-每个会话在 `.soloua_sess.json` 中保存一个稳定的 `session_id`（UUID），请求时通过 `x-opencode-session` 头发送（同时作用于 `/chat/completions` 和 `/models` 等 provider 请求）；它不会出现在请求体里。恢复同一会话文件时 ID 不变，`/clear` 开始新对话时轮换新 ID。请求 `User-Agent` 默认为 `soloua/1.0`（不是 libcurl 默认值），两者都可在配置文件或环境变量中设置。
+Each session stores a stable `session_id` (UUID) in `.soloua_sess.json` and sends it with the `x-opencode-session` header (for `/chat/completions` and `/models` provider requests alike); it is never put in the request body. Resuming the same session file keeps the ID; `/clear` rotates it when starting a new conversation. The request `User-Agent` defaults to `soloua/1.0` (not libcurl's default). Both are configurable in the config file or environment.
 
-### REPL 与命令
+### REPL and commands
 
 ```text
 > /help
 > /quit
-> /clear                 # 清空对话、codemode store 和压缩状态，保留 system prompt 和自定义工具
-> /new [name]            # 开始新 session（可带显示名称），旧 session 保留在 .soloua_sessions/
-> /resume [id|name]      # 列出或用 id / 名称恢复 session
-> /fork [name]           # 复制当前 session 继续（旧 session 保持不变）
-> /export [path]         # 导出 session：默认 HTML，按扩展名支持 .md / .json
-> /usage                 # 显示当前 session 累计 token 用量
-> /compact               # 立即确定性压缩旧对话（不调用模型）
-> /context               # 显示 context_window、预算、当前估算和压缩状态
-> /models                # 列出 endpoint 的模型
-> /model [id]            # 查看或切换模型（同一会话内自由切换）
-> /reasoning [level]     # 查看或设置 reasoning_effort（如 minimal/low/medium/high）
-> /api_key your-key      # 设置/查看 key（不回显明文）
-> /endpoint https://...  # 设置/查看 endpoint
-> /temperature 0.3       # 查看或设置采样温度
-> /name my-session       # 查看或设置当前 session 的显示名称
-> !git status            # 本地 shell，不经过模型
-> 长任务可以以反斜杠结尾 \
-  接着写下一行
+> /clear                 # clear conversation, codemode store, and compaction; keep system prompt and custom tools
+> /new [name]            # start a new session (optional display name); old session stays in .soloua_sessions/
+> /resume [id|name]      # list sessions or resume one by id / name
+> /fork [name]           # continue in a copy of the current session (original unchanged)
+> /export [path]         # export session: HTML by default; .md / .json by extension
+> /usage                 # show accumulated token usage for this session
+> /skills                # list discovered Agent Skills
+> /mcp                   # list MCP servers and tools
+> /compact               # compact old conversation deterministically now (no model call)
+> /context               # show context_window, budget, current estimate, and compaction state
+> /models                # list models offered by the endpoint
+> /model [id]            # show or switch the model (free switching within the session)
+> /reasoning [level]     # show or set reasoning_effort (e.g. minimal/low/medium/high)
+> /api_key your-key      # set/show key (never echoes the plaintext)
+> /endpoint https://...  # set/show endpoint
+> /temperature 0.3       # show or set sampling temperature
+> /name my-session       # show or set the current session display name
+> !git status            # local shell, bypassing the model
+> Long tasks can end with a backslash \
+  and continue on the next line
 ```
 
-- `/model [id]` 查看或切换当前会话使用的模型；切换后下一次请求立即生效，自动 context_window 会重新按新模型探测，对话历史保留。
-- `/reasoning [level]` 查看或设置 `reasoning_effort`（服务端支持的值，如 `minimal`、`low`、`medium`、`high`）；它是 `/reasoning_effort` 的别名。
-- `/temperature [value]` 查看或设置采样温度，随请求发送给 endpoint。
-- `/name [name]` 查看或设置 session 的显示名称，保存在 `.soloua_sess.json` 的 `name` 字段中，不会发送给 endpoint；`/new` 和 `/clear` 会清除旧名称。
-- `/new [name]`、`/resume [id|name]`、`/fork [name]` 和 `/export [path]` 管理 session；每个 session 除当前 `.soloua_sess.json` 外还会镜像保存在 `.soloua_sessions/<session_id>.json`。`/resume` 不带参数时列出所有 session，恢复成功后会显示 session id/名称以及最后一轮用户消息和 assistant 回复的最后几行；`/fork` 生成新的 session_id 并沿用当前消息、工具和设置；`/export` 按扩展名写出 `.json`、`.md`，否则写出独立 HTML。
-- `/usage` 显示当前 session 累计的 `requests`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`（保存在会话的 `usage` 字段，不发送给 endpoint；`/new` 和 `/clear` 会重置）。
-- 不支持任意 `/参数` 设置；未知斜杠命令会输出 `unknown command: ...`。
-- 启动时会把环境块注入内置 system prompt：`cwd`、`OS`、当前 shell、日期和 git root；并自动读取配置目录的 `AGENTS.md`（默认 `~/.config/soloua/AGENTS.md`）以及 git root 到当前目录各层的 `AGENTS.md`（没有时回退 `CLAUDE.md`）。单文件最多 32KB、总预算 64KB。设置 `system_prompt` / `SOLOUA_SYSPROMPT` 完全替换内置 prompt 时不会注入这些内容。
-- 自定义斜杠命令：在配置目录的 `commands/NAME.md`（默认 `~/.config/soloua/commands/`）和项目 `.soloua/commands/NAME.md`（git root 与当前目录）放入 Markdown 文件即可新增 `/NAME` 命令；文件开头可用 `---` front matter 写 `description: ...`，正文中的 `$ARGUMENTS` 会替换为命令后的参数（没有 `$ARGUMENTS` 时参数追加在正文后）。自定义命令会出现在 `/help` 和 Tab 补全中，不能覆盖内置命令。
-- 配置来自配置文件（经典 Unix 风格的行式 `key = value`，`#` 注释；完整示例见 [`config.example`](config.example)），环境变量优先级高于配置文件；上下文相关键为 `context_window`、`reserve_tokens`、`cut_at`。`context_window` 默认 `auto`：启动后首次需要时从 `/models` 读取当前模型的 `context_length`（也识别 `context_window`、`max_context_length`、`max_model_len`、`context_size` 及 `top_provider.context_length`），取不到则回退 128000。
-- 所有 provider 请求（`POST /chat/completions`、`GET /models`，包括 `context_window=auto` 的自动探测）失败时统一输出一行诊断：`--- provider error: <METHOD> <URL> -> HTTP <状态码>: <响应体片段>`；网络错误显示 curl 原因，成功但解析失败显示 `invalid response`。`/models` 失败或返回空列表不再静默。
-- REPL 使用 readline，`/` 开头的命令支持 Tab 补全（例如 `/he<Tab>` 补全为 `/help`；多个匹配时列出候选）；其他输入仍按 readline 默认文件名补全处理。
-- 行首空格开头的任务不进入 readline 历史，适合临时任务。
-- Ctrl-C 不会杀掉 agent：运行命令时杀进程组并报告 130；等 API 时放弃本次请求；输入一半时清空当前行。
+- `/model [id]` shows or switches the model for the current session; the next request uses it immediately, the auto context_window cache is probed again, and conversation history is kept.
+- `/reasoning [level]` shows or sets `reasoning_effort` (server-supported values such as `minimal`, `low`, `medium`, `high`); it is an alias for `/reasoning_effort`.
+- `/temperature [value]` shows or sets the sampling temperature sent with requests.
+- `/name [name]` shows or sets the session display name, saved in `.soloua_sess.json` (`name`) and never sent to the endpoint; `/new` and `/clear` clear the old name.
+- `/new [name]`, `/resume [id|name]`, `/fork [name]`, and `/export [path]` manage sessions. Besides the active `.soloua_sess.json`, each session is mirrored to `.soloua_sessions/<session_id>.json`. `/resume` without arguments lists sessions; after a successful resume it shows the session id/name plus the last few lines of the last user message and assistant reply. `/fork` creates a new session_id with the current messages, tools, and settings. `/export` writes `.json` or `.md` by extension, otherwise a standalone HTML page.
+- `/usage` shows accumulated `requests`, `prompt_tokens`, `completion_tokens`, `total_tokens`, and `cached_tokens` in the session's `usage` field (never sent to the endpoint; reset by `/new` and `/clear`).
+- Arbitrary `/parameter` settings are not supported; unknown slash commands print `unknown command: ...`.
+- At startup, the built-in system prompt gets an environment block: `cwd`, `OS`, current shell, date, and git root. It also auto-loads the config dir's `AGENTS.md` (default `~/.config/soloua/AGENTS.md`) and `AGENTS.md` from each directory between git root and cwd (falling back to `CLAUDE.md` where absent). Each file is capped at 32KB and the total at 64KB. Setting `system_prompt` / `SOLOUA_SYSPROMPT` to fully replace the built-in prompt skips this injection. See [`docs/instructions.md`](docs/instructions.md).
+- Custom slash commands: put a Markdown file in the config dir's `commands/NAME.md` (default `~/.config/soloua/commands/`) or project `.soloua/commands/NAME.md` (git root and cwd) to add `/NAME`. Front matter between `---` lines may set `description:`; `$ARGUMENTS` in the body is replaced with the command arguments (without `$ARGUMENTS`, arguments are appended after the body). Custom commands appear in `/help` and Tab completion and cannot override built-ins. See [`docs/instructions.md`](docs/instructions.md).
+- Config comes from a classic Unix-style line-based `key = value` file with `#` comments (see [`config.example`](config.example)); environment variables override the file. Context keys are `context_window`, `reserve_tokens`, `cut_at`. `context_window` defaults to `auto`: on first need it reads the current model's `context_length` from `/models` (also recognizing `context_window`, `max_context_length`, `max_model_len`, `context_size`, and `top_provider.context_length`), falling back to 128000.
+- All provider request failures (`POST /chat/completions`, `GET /models`, including `context_window=auto` probing) emit one diagnostic line: `--- provider error: <METHOD> <URL> -> HTTP <status>: <body snippet>`; network errors show the curl reason, and a success that fails to parse shows `invalid response`. `/models` failures or empty lists no longer stay silent.
+- The REPL uses readline; `/` commands support Tab completion (e.g. `/he<Tab>` becomes `/help`; multiple matches list candidates). Other input still uses readline's default filename completion.
+- Tasks starting with a leading space bypass readline history, handy for temporary tasks.
+- Ctrl-C never kills the agent: while a command runs it kills the process group and reports 130; while waiting on the API it abandons that request; halfway through a line it clears the current line.
 
-## 工具
+## Skills and MCP
 
-模型直接可调用 9 个基础内置工具（外加通过 `define_tool` 定义的任意自定义工具）；发生上下文压缩（cut）后会额外暴露 `recall` 工具。codemode 脚本可调用除 `codemode` 外的所有工具（包括 `define_tool`、自定义工具和 cut 后的 `recall`）：
+### Skills
 
-| 工具 | 参数 | 行为 |
+Soloua supports the Agent Skills `SKILL.md` format. At startup it scans:
+
+- Config dir `skills/<name>/SKILL.md` (default `~/.config/soloua/skills/`)
+- `.agents/skills/<name>/SKILL.md` and `.soloua/skills/<name>/SKILL.md` at git root and cwd
+
+The directory name is the default skill name; `SKILL.md` may open with `---` front matter providing `name:` and `description:`. The system prompt only injects each skill's name, description, and `SKILL.md` path without preloading the body; the model reads it with the `read` tool when relevant. `/skills` lists discovered skills; `/<skill-name> [arguments]` sends a task asking the model to use that skill with the arguments. A project skill overrides a same-named user skill. See [`docs/skills.md`](docs/skills.md) for the full discovery order and format.
+
+### MCP
+
+Soloua includes a minimal MCP stdio client. Configuration uses the standard `mcpServers` JSON format. It reads, in order, config dir `mcp.json`, git root and cwd `.mcp.json` / `.soloua/mcp.json`, then the file named by `SOLOUA_MCP_CONFIG` (later definitions override same-named servers):
+
+```json
+{
+  "mcpServers": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/notes"],
+      "env": {"SOME_VAR": "value"}
+    }
+  }
+}
+```
+
+At startup it spawns all configured stdio servers, performs the `initialize` / `notifications/initialized` handshake, and calls `tools/list`. Each server tool's inputSchema goes into the model tool schema, with names normalized to `mcp__<server>__<tool>`. The model can call these tools directly, and codemode scripts can call `tools.mcp__<server>__<tool>(args)`; `/mcp` lists servers and tools. Server stderr is inherited by the terminal; startup or protocol failures print diagnostics without blocking soloua from starting. MCP HTTP/SSE transport, resources/prompts, and internal sampling/roots are not implemented yet. See [`docs/mcp.md`](docs/mcp.md) for per-project config, naming, results, and limitations.
+
+## Tools
+
+The model can directly call 9 built-in tools (plus any custom tools defined via `define_tool`); after context compaction (`cut`) the extra `recall` tool becomes available. Codemode scripts can call every tool except `codemode` (including `define_tool`, custom tools, and post-cut `recall`):
+
+| Tool | Parameters | Behavior |
 | --- | --- | --- |
-| `read` | `path`, `offset?`, `limit?` | 读文本文件，1-indexed 行偏移；输出截断到 2000 行或 50KB，并给出继续读取的 offset 提示 |
-| `write` | `path`, `content` | 覆盖/创建文件，自动建父目录 |
-| `edit` | `path`, `edits:[{oldText,newText}]` | 在原始文件上做精确替换；每个 `oldText` 必须唯一且各替换不重叠；保留 BOM 和 CRLF；兼容顶层单个 `oldText/newText` 写法 |
-| `bash` | `command`, `timeout?` | `$SHELL -c`，合并 stdout/stderr，独立进程组，超时杀组；模型看到最后 2000 行/50KB，完整输出存临时文件；子进程环境会剔除名称含 `KEY`、`SECRET`、`TOKEN`、`PASSWORD` 的变量（不区分大小写） |
-| `grep` | `pattern`, `path?`, `glob?`, `ignoreCase?`, `literal?`, `context?`, `limit?` | POSIX regex（或字面量）逐行搜索，遵守 `.gitignore`，跳过 `.git` 和二进制文件，长行截断 500 字符 |
-| `find` | `pattern`, `path?`, `limit?` | 按 glob 查找文件/目录，遵守 `.gitignore`，输出相对路径 |
-| `ls` | `path?`, `limit?` | 按名称排序列出目录，目录带 `/`，包含 dotfiles |
-| `define_tool` | `name`, `description`, `parameters?`, `code` | 定义或替换一个会话级自定义 LuaJIT 工具；立即加入模型工具 schema 和 codemode 的 `tools.*`，持久化到会话 |
-| `codemode` | `code` | 在 fork 出的 LuaJIT 沙盒中执行脚本，见下文与 [`docs/codemode.md`](docs/codemode.md) |
-| `recall` | `query?`, `index?`, `offset?`, `limit?` | 仅在上下文压缩后可用：按关键词搜索完整历史，或按 `#index` 读取单条原始消息/工具输出；`offset/limit` 分页，默认 8000 字符、上限 16000 |
+| `read` | `path`, `offset?`, `limit?` | Read a text file; 1-indexed line offset; output truncated to 2000 lines or 50KB with a continuation offset hint |
+| `write` | `path`, `content` | Overwrite/create a file, creating parent directories |
+| `edit` | `path`, `edits:[{oldText,newText}]` | Exact replacement on the original file; each `oldText` must be unique and edits non-overlapping; preserves BOM and CRLF; also accepts a top-level single `oldText/newText` |
+| `bash` | `command`, `timeout?` | `$SHELL -c`, merged stdout/stderr, separate process group killed on timeout; model sees the last 2000 lines/50KB and full output is saved to a temp file; subprocess environment drops names containing `KEY`, `SECRET`, `TOKEN`, `PASSWORD` (case-insensitive) |
+| `grep` | `pattern`, `path?`, `glob?`, `ignoreCase?`, `literal?`, `context?`, `limit?` | POSIX regex (or literal) line search respecting `.gitignore`, skipping `.git` and binary files; long lines truncated to 500 chars |
+| `find` | `pattern`, `path?`, `limit?` | Glob file/directory search respecting `.gitignore`, printing relative paths |
+| `ls` | `path?`, `limit?` | Sorted directory listing, directories suffixed `/`, includes dotfiles |
+| `define_tool` | `name`, `description`, `parameters?`, `code` | Define/replace a session-level custom LuaJIT tool; immediately added to the model tool schema and codemode `tools.*`, persisted in the session |
+| `codemode` | `code` | Run a script in a forked LuaJIT sandbox; see below and [`docs/codemode.md`](docs/codemode.md) |
+| `recall` | `query?`, `index?`, `offset?`, `limit?` | Only after context compaction: keyword-search the full history or read one original message/tool output by `#index`; `offset/limit` paginate, default 8000 chars, max 16000 |
 
-截断策略和 pi 对齐：`read` 保留头部（行/字节双限）、`bash` 保留尾部，两者超过 50KB 时都会把完整内容写入 `$SOLOUA_TMPDIR` 并在提示中给出路径；`bash` 在 codemode 中返回结构化值：
+Truncation: `read` keeps the head (line/byte limits), `bash` keeps the tail, and either writes the full content to `$SOLOUA_TMPDIR` with a path hint when over 50KB. `bash` inside codemode returns a structured value:
 
 ```lua
 { output = "...", truncated = false, full_output_path = "...", full_output_error = "...",
   exit_code = 0, wall_time_seconds = 0.0 }
 ```
 
-其中 `output` 最多 1MiB（超过时保留首尾各 512KiB，中间放省略标记，`truncated=true` 并给出 `full_output_path`）。非零退出码仍然返回结构化值（`exit_code != 0`），脚本可自行判断；超时/中断则作为工具错误抛出。
+`output` is at most 1MiB (keeping the first/last 512KiB with an omission marker in the middle, `truncated=true`, and `full_output_path`). Non-zero exit codes still return the structured value (`exit_code != 0`) so scripts can decide; timeout/interrupt raises a tool error.
 
-`.gitignore` 支持常见模式：`#` 注释、`!` 取反、尾 `/` 目录匹配、前导 `/` 锚定、`*.ext` 任意深度、`dir/**` 等；遍历时跳过 `.git`。
+`.gitignore` supports common patterns: `#` comments, `!` negation, trailing `/` directory matching, leading `/` anchoring, `*.ext` at any depth, `dir/**`, etc.; traversal skips `.git`.
 
-### 上下文压缩与 recall
+### Context compaction and recall
 
-Soloua 内置确定性的上下文压缩（参考 pi-tuck 的核心设计，不调用模型）：
+Soloua has deterministic context compaction (no model call):
 
-- 会话文件的 `messages` 始终保留完整原始历史；`compaction` 字段保存 `summary` 和 `first_kept_index`（以及 `tokens_before`），不会发送给 provider。
-- 每次请求前按 `context_window - reserve_tokens` 计算输入预算，再按 `cut_at` 和 2% 触发余量得到 band；当前估算（system prompt + tools schema + 投影消息，按字符数 / 4 估算）超过 band 时自动 cut。`/compact` 可手动强制 cut。
-- 请求投影为：system prompt + 确定性摘要（user 消息）+ 从 `first_kept_index` 开始的原始消息尾部。cut 边界只落在 user/assistant 消息上，不会拆开 assistant 的 `tool_calls` 与其 tool 结果。
-- 摘要由历史确定性构造：首个与当前 user 请求（长文本保留头尾）、文件台账（read/write/edit，按最后操作倒序，最多 60 行，写/编辑失败不列）、动作台账（其他工具调用，最多 30 行，参数压平截断，bash 附最后 3 行输出尾部）、kept read（未再被写/编辑的最近整文件读取）、**工作集整文件**（上次 user 请求以来成功写/编辑的文件，以及读过两次以上且磁盘内容仍一致的整文件；能完整放进摘要预算才携带）、以及剩余预算内的对话摘录。所有定位符都是完整 `messages` 数组的 `#index`。
-- cut 后 `recall` 工具自动出现在工具 schema、codemode 的 `tools.recall` 和 `ALL_TOOLS` 中；`/clear` 会清掉 `compaction` 并移除 `recall`。`recall({query})` 做大小写不敏感的关键词搜索（排除 recall 自身调用，最多 20 条、默认 8000 字符）；`recall({index, offset?, limit?})` 读取单条消息，超出时给出继续读取的 offset 提示。
-- 未实现 pi-tuck 的模型调用、后台软超时、模型配置探测、footer/成本显示和 llama.cpp cache 探测等外围特性。
+- The session's `messages` always keeps the full original history; the `compaction` field stores `summary`, `first_kept_index` (and `tokens_before`) and is never sent to the provider.
+- Before each request the input budget is `context_window - reserve_tokens`, then `cut_at` plus a 2% trigger margin forms a band; when the current estimate (system prompt + tools schema + projected messages, estimated at chars / 4) exceeds the band, it cuts automatically. `/compact` forces a manual cut.
+- Request projection: system prompt + deterministic summary (user message) + original message tail from `first_kept_index`. Cut boundaries only fall on user/assistant messages, never splitting an assistant's `tool_calls` from their tool results.
+- The summary is built deterministically from history: first and current user request (long text keeps head/tail), file ledger (read/write/edit, latest operation first, at most 60 lines, failed writes/edits omitted), action ledger (other tool calls, at most 30 lines, flattened/truncated arguments, bash includes the last 3 output lines), kept reads (recent whole-file reads not later written/edited), **whole working-set files** (files successfully written/edited since the last user request, plus files read twice or more whose disk contents still match; only included if they fit the summary budget), and dialogue excerpts within the remaining budget. All locators use `#index` into the full `messages` array.
+- After a cut, `recall` automatically appears in the tool schema, codemode `tools.recall`, and `ALL_TOOLS`; `/clear` removes `compaction` and `recall`. `recall({query})` does case-insensitive keyword search (excluding recall's own calls, max 20 matches, default 8000 chars); `recall({index, offset?, limit?})` reads one message and provides a continuation offset hint when truncated.
 
-### 自定义工具（define_tool）
+### Custom tools (`define_tool`)
 
-模型可以随时调用 `define_tool` 把重复工作流固化成一个命名工具：
+The model can call `define_tool` at any time to turn a repeated workflow into a named tool:
 
 ```json
 {
@@ -189,18 +228,18 @@ Soloua 内置确定性的上下文压缩（参考 pi-tuck 的核心设计，不�
 }
 ```
 
-- `name` 必须是合法标识符（字母/数字/下划线，字母或下划线开头，最长 64），且不能与内置工具或其他自定义工具重名/仅大小写标点不同；同名自定义工具可覆盖更新。
-- 新工具立即写入会话的 `custom_tools`、更新 `tools` schema 并刷新 system prompt。下一次模型请求就能直接调用它，codemode 脚本也能用 `tools.<name>(args)` 调用。
-- 自定义工具代码是 LuaJIT chunk，参数通过全局 table `args` 传入；可用 `tools.*`（不能调 codemode 或 store/load；cut 后包括 `tools.recall`）、`text()`、`return`、`print`/`console.*`、`exit()`、`api()` 和发现接口。它运行在同一套 fork 沙盒里，同样有 256MB 内存/16MiB 输出限制、首行 `-- @options`（可设 `timeout_ms`/`max_output_tokens`）、以及 8 层递归深度保护。
-- 自定义工具直接调用的结果就是脚本主体文本（`return`/`text()` 项按行连接，console 输出附在 `<console_output>` 块中）；失败时返回带错误和工具调用摘要的错误文本。
-- 自定义工具定义保存在 `.soloua_sess.json` 的 `custom_tools` 字段中，不会发送给 provider；`/clear` 保留自定义工具。
+- `name` must be a valid identifier (letters/digits/underscore, starting with a letter or underscore, max 64) and must not collide with a built-in or another custom tool except for case/punctuation differences; redefining a same-named custom tool updates it.
+- A new tool is immediately saved in the session's `custom_tools`, updates the `tools` schema, and refreshes the system prompt. The next model request can call it directly, and codemode scripts can call `tools.<name>(args)`.
+- Custom tool code is a LuaJIT chunk with arguments in the global `args` table; it can use `tools.*` (not codemode or store/load; post-cut `tools.recall` included), `text()`, `return`, `print`/`console.*`, `exit()`, `api()`, and discovery APIs. It runs in the same fork sandbox with the same 256MB memory / 16MiB output limits, first-line `-- @options` (`timeout_ms`/`max_output_tokens`), and an 8-level recursion guard.
+- Direct custom tool results are the script body text (`return`/`text()` items joined by lines, console output in a `<console_output>` block); failures include the error and a tool-call summary.
+- Definitions are saved in `.soloua_sess.json` (`custom_tools`) and never sent to the provider; `/clear` keeps custom tools.
 
 ## LuaJIT codemode
 
-`codemode` 的 `code` 参数是**原始 Lua 源码**（不是代码围栏、不是 JSON 字符串再套一层脚本）。它作为 Lua chunk 执行，顶层 `return` 直接把值作为输出。
+The `codemode` `code` parameter is **raw Lua source** (not a code fence, not a JSON-encoded script string). It runs as a Lua chunk, and a top-level `return` becomes the output.
 
 ```lua
--- 示例：读文件、筛选、只把汇总返回给模型
+-- Example: read a file, filter, and return only the summary to the model
 local txt = tools.read({path = "src/main.c"})
 local lines = {}
 for line in txt:gmatch("[^\n]+") do
@@ -210,7 +249,7 @@ return {count = #lines, lines = lines}
 ```
 
 ```lua
--- 示例：组合工具 + 持久化游标（只在脚本成功时提交）
+-- Example: compose tools + a persistent cursor (committed only on success)
 local page = load("page") or 1
 local r = tools.bash({command = "seq " .. page .. " " .. (page + 4)})
 store("page", page + 5)
@@ -219,55 +258,55 @@ text(r.output)
 console.log("next page", page + 5, "missing?", not ok)
 ```
 
-核心约定（详见 [`docs/codemode.md`](docs/codemode.md)）：
+Core contract (see [`docs/codemode.md`](docs/codemode.md) for details):
 
-- **全局函数 / 变量**：`tools.<name>(args)`（含内置工具、`define_tool` 和自定义工具）、`text(value)`、`return value`、`print(...)`、`console.log/info/warn/error/debug(...)`、`exit()`、`store(key, value)` / `load(key)`、`api(...)`、`ALL_TOOLS`、`searchTools(query, opts)`、`describeTool(name)`、`describeNamespace(name)`。
-- **首行选项**：
+- **Globals**: `tools.<name>(args)` (built-ins, `define_tool`, custom tools, and MCP tools), `text(value)`, `return value`, `print(...)`, `console.log/info/warn/error/debug(...)`, `exit()`, `store(key, value)` / `load(key)`, `api(...)`, `ALL_TOOLS`, `searchTools(query, opts)`, `describeTool(name)`, `describeNamespace(name)`.
+- **First-line options**:
   ```lua
   -- @options: {"max_output_tokens": 10000, "timeout_ms": 60000}
   ```
-  `max_output_tokens` 默认 10000（按 4 字符/token 估算）；`timeout_ms` 默认不设（模型自己决定是否/等多久），设置后是整个脚本（含阻塞中的 `tools.bash`）的硬截止时间。选项行必须在第一行，否则直接失败。
-- **只有脚本输出回到模型**：`text()` / `return` 文本项按顺序输出（多于一个时带 `==> text N/M <==`），`print`/`console.*` 汇总到 `<console_output>` 块；嵌套工具调用的原始结果不会进入对话。
-- **结果格式**：`Script completed` / `Script failed` + `Wall time X seconds` + `Output:`；失败时保留部分输出，并附 `Script error:` 和已执行工具调用摘要（工具副作用不会回滚）。
-- **沙盒**：每次执行全新 Lua state；可用 base（`assert/error/ipairs/next/pairs/pcall/rawequal/rawget/rawset/select/setmetatable/getmetatable/tonumber/tostring/type/unpack/xpcall`）、`string`、`table`、`math`、`bit`；**没有** `io`、`os`、`package`、`require`、`debug`、`ffi`、`jit`、`coroutine`、`dofile/loadfile/loadstring/getfenv/setfenv`。外部世界只能通过工具访问。`print` 是安全的，只进入 `<console_output>`，不会直接污染终端。
-- **限制**：256MB 内存（自定义分配器）；最多 16MiB / 100000 个输出项；store 单值 ≤ 256KiB JSON、总量 ≤ 1MiB；嵌套调用的脚本崩溃/超时不会带走主进程。
-- **fork worker + JIT 开启**：每次脚本在 fork 出的独立进程中运行，父进程通过管道处理 `tools.*` 和流式输出；`timeout_ms` 或 Ctrl-C 由父进程直接 `SIGKILL` worker（Lua 沙盒内隐藏 `jit` 全局，但 LuaJIT 编译引擎保持开启）。不设 `timeout_ms` 时不主动杀 worker；模型自己决定截止时间。
-- **同步模型 / 与 pi 的差异**：Lua 没有 Promise，`tools.*` 是同步函数调用，因此没有 `Promise.allSettled` 这样的并行原语；可以用 `pcall` 收集成功的调用。Soloua 只有文本 chat provider，没有 pi 的 `models.*`（分类/图像模型目录）和图片工具，所以也没有 `image()` 与 MCP namespace；`describeNamespace()` 始终返回 `nil`。除这些与平台相关的裁剪、以及语言/同步差异外，选项行、全局 API、store、发现接口、输出格式和限制哲学与 pi codemode 对齐。
+  `max_output_tokens` defaults to 10000 (estimated at 4 chars/token); `timeout_ms` is unset by default (the model decides whether/how long to wait). When set, it is a hard deadline for the whole script including blocking `tools.bash`. The option line must be first, otherwise the script fails before running.
+- **Only script output returns to the model**: `text()` / `return` text items are emitted in order (with `==> text N/M <==` when multiple), `print`/`console.*` go into `<console_output>`; raw nested tool results never enter the conversation.
+- **Result format**: `Script completed` / `Script failed` + `Wall time X seconds` + `Output:`; failures keep partial output and add `Script error:` plus a summary of executed tool calls (tool side effects are not rolled back).
+- **Sandbox**: fresh Lua state per run; available base functions (`assert/error/ipairs/next/pairs/pcall/rawequal/rawget/rawset/select/setmetatable/getmetatable/tonumber/tostring/type/unpack/xpcall`), `string`, `table`, `math`, `bit`; **no** `io`, `os`, `package`, `require`, `debug`, `ffi`, `jit`, `coroutine`, `dofile/loadfile/loadstring/getfenv/setfenv`. The outside world is reachable only through tools. `print` is safe and goes only to `<console_output>`.
+- **Limits**: 256MB memory (custom allocator); up to 16MiB / 100000 output items; store value ≤ 256KiB JSON and total ≤ 1MiB; a crash/timeout in a nested script cannot take down the main process.
+- **Fork worker + JIT enabled**: each script runs in a forked process; the parent handles `tools.*` over a pipe and collects streamed output. `timeout_ms` or Ctrl-C makes the parent `SIGKILL` the worker (the Lua sandbox hides `jit`, but the LuaJIT compiler stays enabled). Without `timeout_ms` no active deadline is imposed (Ctrl-C still interrupts).
+- **Synchronous tools**: `tools.*` calls are synchronous; use `pcall` to keep successful results when one call fails. Soloua has a text-only chat provider; there is no image tool, no model directory, and no namespace object for MCP. MCP server tools appear individually as `mcp__<server>__<tool>` in `tools.*`, `ALL_TOOLS`, and the discovery APIs, while `describeNamespace()` always returns `nil`.
 
-## 会话与子代理
+## Sessions and subagents
 
-`.soloua_sess.json` 保存当前 session：`session_id` 会话标识（用于 `x-opencode-session` 请求头，`/new`、`/clear` 时轮换）、`name` 显示名称、模型参数、完整消息列表（含 assistant `tool_calls`、reasoning 字段、tool 结果）、`usage` token 累计、`compaction` 压缩状态、`codemode_store` 以及 `custom_tools` 自定义工具定义。每次消息/工具结果/store/define_tool/压缩/usage 更新后都会写盘，并镜像到 `.soloua_sessions/<session_id>.json` 供 `/resume`、`/fork` 使用。它包含完整对话，可能含敏感内容，**不要提交到版本控制**（仓库 `.gitignore` 已排除 `.soloua_sess.json` 和 `.soloua_sessions/`）。同一目录不要并发跑两个 `soloua`。
+`.soloua_sess.json` stores the current session: `session_id` (for the `x-opencode-session` header, rotated by `/new` and `/clear`), `name`, model parameters, full message list (including assistant `tool_calls`, reasoning fields, tool results), `usage` token totals, `compaction` state, `codemode_store`, and `custom_tools`. It is written after every message, tool result, store change, `define_tool`, compaction, or usage update, and mirrored to `.soloua_sessions/<session_id>.json` for `/resume` and `/fork`. It contains the full conversation and may include secrets; **do not commit it** (the repo `.gitignore` excludes `.soloua_sess.json` and `.soloua_sessions/`). Do not run two `soloua` processes in the same directory concurrently.
 
-内置 system prompt 告诉模型可以把自己拆成子代理：把 `.soloua_sess.json` 复制到 `$SOLOUA_TMPDIR` 下的新目录，在那里运行
+The built-in system prompt tells the model it can split work into subagents: copy `.soloua_sess.json` into a fresh directory under `$SOLOUA_TMPDIR` and run soloua there:
 
 ```sh
-SOLOUA_ENDPOINT=... /path/to/soloua '子任务描述'
+SOLOUA_ENDPOINT=... /path/to/soloua 'the subtask, stated in full'
 ```
 
-子代理继承模型、工具、system prompt 和会话，只向自己的会话追加；答案/进度/token 统计走 stdout，banner 走 stderr，方便用 `&` 并行且不污染主上下文。
+A subagent inherits the model, tools, system prompt, and session, and only appends to its own session; answers/progress/token stats go to stdout and the banner to stderr, so parallel `&` runs do not pollute the main context.
 
-## 测试
+## Tests
 
 ```sh
 make test
 ```
 
-`test.sh` 运行 `tests/soloua_tests.py`：在本地启动 mock OpenAI endpoint，把模型响应脚本化，覆盖 provider 请求 schema、REPL 命令、会话恢复/清空、基础工具、`define_tool` 自定义工具（直接调用、codemode 调用、schema 更新、持久化、超时、递归保护）、LuaJIT codemode（fork worker 工具桥接、store、发现接口、选项、超时/内存/输出限制、错误格式、沙盒逃逸面、SIGINT）、bash 截断/超时、上下文配置（文件/环境变量/API context_window 与 128K 回退）、自动/手动压缩、工作集整文件携带、recall（query/index/codemode）等。无需网络和 API key。
+`test.sh` runs `tests/soloua_tests.py`: it starts a local mock OpenAI endpoint and scripts model responses, covering provider request schema, REPL commands, session resume/clear, basic tools, `define_tool` custom tools (direct calls, codemode calls, schema updates, persistence, timeout, recursion guard), LuaJIT codemode (fork worker tool bridge, store, discovery, options, timeout/memory/output limits, error format, sandbox escape surface, SIGINT), bash truncation/timeout, context configuration (file/env/API context_window and 128K fallback), automatic/manual compaction, whole working-set carrying, recall (query/index/codemode), Agent Skills discovery and invocation, MCP stdio servers (initialize/tools/list/tools/call, codemode invocation), etc. No network or API key required.
 
-## 故障排查
+## Troubleshooting
 
-| 现象 | 原因 / 处理 |
+| Symptom | Cause / fix |
 | --- | --- |
-| 编译报缺头文件或 `pkg-config` 找不到包 | 安装 libcurl / json-c / readline / LuaJIT 的开发包 |
-| `Illegal instruction` | 默认 `-march=native`；用 `make CFLAGS="-Wall -Wextra -O2 -std=c99"` 重编 |
-| 请求失败 | 看输出的 `--- provider error: <METHOD> <URL> -> ...` 行（含状态码/响应体/curl 原因）；再检查 `SOLOUA_ENDPOINT`（含 `/v1` 等版本前缀）、`SOLOUA_API_KEY`、`SOLOUA_MODEL`，或用 `/models` 验证 |
-| 模型一直触发超时 | 调大 `SOLOUA_TIMEOUT`，或让模型把长任务放后台 `nohup ... &` 后轮询 |
-| codemode 超时/内存不足 | 用 `-- @options` 调整 `timeout_ms`/`max_output_tokens`，或在脚本中过滤/聚合大结果；单脚本内存硬上限 256MB |
-| 会话看起来是旧的 | 状态在 `.soloua_sess.json`；换目录、`/clear`、`/new`，或用 `/resume` 切换 |
-| 无法写临时文件 | 检查 `SOLOUA_TMPDIR` 权限；`/tmp` 满时完整输出无法保存 |
+| Missing headers or `pkg-config` can't find packages | Install libcurl / json-c / readline / LuaJIT development packages |
+| `Illegal instruction` | Default `-march=native`; rebuild with `make CFLAGS="-Wall -Wextra -O2 -std=c99"` |
+| Request fails | Check the printed `--- provider error: <METHOD> <URL> -> ...` line (status/body/curl reason); verify `SOLOUA_ENDPOINT` (including a version prefix such as `/v1`), `SOLOUA_API_KEY`, `SOLOUA_MODEL`, or use `/models` |
+| Model keeps hitting timeouts | Raise `SOLOUA_TIMEOUT`, or have the model run long jobs in the background with `nohup ... &` and poll |
+| codemode timeout / out of memory | Adjust `timeout_ms`/`max_output_tokens` via `-- @options`, or filter/aggregate large results inside the script; hard memory limit is 256MB per script |
+| Session looks stale | State is in `.soloua_sess.json`; change directory, use `/clear` / `/new`, or switch with `/resume` |
+| Cannot write temp files | Check `SOLOUA_TMPDIR` permissions; if `/tmp` is full, full output cannot be saved |
 
-## 致谢
+## Credits
 
-- [Solo-C](https://github.com/luxferre/solo-c)（Luxferre，public domain）：单文件 coding agent、readline REPL、fork+curl provider shim、会话与 Ctrl-C 处理的设计来源。
-- [pi](https://github.com/earendil-works/pi)（earendil-works）：codemode 的工具桥接、选项行、输出格式、发现接口、store 与限制哲学。
-- [LuaJIT](https://luajit.org/)（Mike Pall）：嵌入式 Lua 运行时。
+- [Solo-C](https://github.com/luxferre/solo-c) (Luxferre, public domain): design source for single-file coding agent, readline REPL, fork+curl provider shim, sessions, and Ctrl-C handling.
+- [pi](https://github.com/earendil-works/pi) (earendil-works): codemode tool bridge, options line, output format, discovery API, store, and limits philosophy.
+- [LuaJIT](https://luajit.org/) (Mike Pall): embedded Lua runtime.

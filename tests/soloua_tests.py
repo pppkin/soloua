@@ -435,6 +435,8 @@ def test_models_and_repl_commands():
     contains(r["out"], "0.2\n", "temperature get");
     contains(r["out"], "mock/one", "/models lists endpoint models")
     contains(r["out"], "mock/two", "/models lists second model")
+    contains(r["out"], "/skills", "greeting lists /skills")
+    contains(r["out"], "/mcp", "greeting lists /mcp")
     contains(r["out"], "direct-2", "!cmd runs shell directly")
     contains(r["out"], "[exit 0]", "!cmd reports exit marker")
 
@@ -627,6 +629,125 @@ def test_tool_shell_scrubs_sensitive_env():
     out = last_tool(r)
     check("CLEAN_ENV" in out and "supersecret" not in out and "hidden-secret" not in out
           and "hidden-token" not in out, "tool shell scrubs sensitive environment variables", repr(out))
+
+
+def test_tool_call_display():
+    srv = Server([
+        tool_call("bash", {"command": "echo display-marker"}, "call_secret_id"),
+        {"role": "assistant", "content": "done"},
+    ])
+    r = run(None, server=srv)
+    srv.close()
+    contains(r["out"], "--- bash: echo display-marker", "bash call displays toolname: command")
+    check("call_secret_id" not in r["out"], "bash call display omits call_id", r["out"])
+
+    srv2 = Server([
+        tool_call("read", {"path": "a.txt"}, "call_read_id"),
+        {"role": "assistant", "content": "done"},
+    ])
+    r2 = run(None, server=srv2, files={"a.txt": "hello"})
+    srv2.close()
+    contains(r2["out"], '--- read: {"path":"a.txt"}', "other tools display toolname: arguments")
+    check("call_read_id" not in r2["out"], "other call display omits call_id", r2["out"])
+
+
+def test_skills_discovery_and_invocation():
+    d = make_workdir({
+        "config/config": "# empty test config\n",
+        "config/skills/release/SKILL.md": "---\nname: release\ndescription: Cut a release safely.\n---\n# Release\nRun the tests first.\n",
+        ".agents/skills/deploy/SKILL.md": "---\nname: deploy\ndescription: Deploy the service.\n---\n# Deploy\nDeploy it.\n",
+        ".soloua/skills/check/SKILL.md": "# Check\nCheck the repository.\n",
+    })
+    srv = Server([{"role": "assistant", "content": "release done"},
+                  {"role": "assistant", "content": "deploy done"}])
+    r = run(None, args=[], server=srv, workdir=d,
+            input_text="/skills\n/release 1.2.3\n/deploy prod\n/quit\n",
+            env={"SOLOUA_CONFIG": os.path.join(d, "config", "config")})
+    srv.close()
+    check(r["rc"] == 0, "skills REPL exits 0", r)
+    contains(r["out"], "release", "/skills lists user skill")
+    contains(r["out"], "Cut a release safely.", "/skills shows skill description")
+    contains(r["out"], "deploy", "/skills lists project skill")
+    sysmsg = r["requests"][0]["messages"][0]["content"]
+    contains(sysmsg, "## Skills", "system prompt has skills section")
+    contains(sysmsg, "release", "system prompt lists skill name")
+    contains(sysmsg, "Cut a release safely.", "system prompt lists skill description")
+    contains(sysmsg, os.path.join(d, "config", "skills", "release", "SKILL.md"),
+             "system prompt lists SKILL.md path")
+    contains(sysmsg, "check", "project .soloua/skills is discovered")
+    u1 = [m["content"] for m in r["requests"][0]["messages"] if m.get("role") == "user"][-1]
+    contains(u1, 'Use the skill "release"', "direct /skill invocation expands")
+    contains(u1, os.path.join(d, "config", "skills", "release", "SKILL.md"),
+             "direct skill invocation includes SKILL.md path")
+    contains(u1, "1.2.3", "direct skill invocation includes arguments")
+    u2 = [m["content"] for m in r["requests"][1]["messages"] if m.get("role") == "user"][-1]
+    contains(u2, 'Use the skill "deploy"', "project skill can be invoked directly")
+    contains(u2, "prod", "project skill arguments are passed")
+
+
+def test_mcp_stdio_tools():
+    script = 'import json\nimport sys\n\ntools = [\n    {"name": "echo", "description": "Echo text back.", "inputSchema": {\n        "type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},\n    {"name": "add", "description": "Add two numbers.", "inputSchema": {\n        "type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}, "required": ["a", "b"]}},\n]\n\nfor line in sys.stdin:\n    line = line.strip()\n    if not line:\n        continue\n    try:\n        msg = json.loads(line)\n    except Exception:\n        continue\n    if "id" not in msg:\n        continue\n    method = msg.get("method")\n    if method == "initialize":\n        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},\n                  "serverInfo": {"name": "mock", "version": "0.1"}}\n    elif method == "tools/list":\n        result = {"tools": tools}\n    elif method == "tools/call":\n        p = msg.get("params") or {}\n        name = p.get("name")\n        args = p.get("arguments") or {}\n        if name == "echo":\n            result = {"content": [{"type": "text", "text": "echo:" + str(args.get("text", ""))}],\n                      "isError": False}\n        elif name == "add":\n            result = {"content": [{"type": "text", "text": str(args.get("a", 0) + args.get("b", 0))}],\n                      "isError": False}\n        else:\n            result = {"content": [{"type": "text", "text": "unknown tool"}], "isError": True}\n    else:\n        result = {}\n    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)\n'
+    d = make_workdir({
+        "mcp_mock.py": script,
+        ".mcp.json": json.dumps({"mcpServers": {"mock": {
+            "command": "python3", "args": ["mcp_mock.py"]}}}),
+    })
+    srv = Server([
+        tool_call("mcp__mock__echo", {"text": "hello"}, "m1"),
+        tool_call("mcp__mock__add", {"a": 2, "b": 3}, "m2"),
+        tool_call("codemode", {"code": 'local r = tools.mcp__mock__echo({text="lua"}); return r'}, "m3"),
+        {"role": "assistant", "content": "mcp done"},
+    ])
+    r = run(None, server=srv, workdir=d)
+    srv.close()
+    check(r["rc"] == 0, "MCP turn exits 0", r)
+    names = [t["function"]["name"] for t in r["requests"][0].get("tools", [])]
+    check("mcp__mock__echo" in names and "mcp__mock__add" in names,
+          "MCP tools are declared to the model", str(names))
+    msgs = tool_messages(r)
+    contains(msgs[0], "echo:hello", "MCP echo tool returns text")
+    contains(msgs[1], "5", "MCP add tool returns result")
+    contains(msgs[2], "echo:lua", "codemode can call MCP tools via tools.*")
+    contains(r["out"], '--- mcp__mock__echo: {"text":"hello"}', "MCP call display uses toolname")
+    # /mcp lists the configured server and its namespaced tools.
+    r2 = run(None, args=[], server=Server([]), workdir=d, input_text="/mcp\n/quit\n")
+    r2["server"].close()
+    contains(r2["out"], "mock", "/mcp lists server name")
+    contains(r2["out"], "mcp__mock__echo -> echo", "/mcp lists MCP tools")
+
+
+def test_command_table_consistency():
+    srv = Server([])
+    r = run(None, args=[], server=srv,
+            input_text="/help\n/reasoning_effort low\n/quit\n")
+    srv.close()
+    lines = r["out"].splitlines()
+    greet_names = set()
+    for line in lines:
+        if line.startswith("Commands:"):
+            for tok in line.split():
+                if tok.startswith("/"):
+                    greet_names.add(tok[1:])
+            break
+    help_names = set()
+    in_help = False
+    for line in lines:
+        if line.strip() == "Commands:":
+            in_help = True
+            continue
+        if in_help:
+            if line.startswith("Anything not"):
+                break
+            parts = line.strip().split()
+            if parts and parts[0].startswith("/"):
+                help_names.add(parts[0][1:])
+    check(greet_names == help_names and "skills" in greet_names and "mcp" in greet_names,
+          "greeting and help are generated from the same command table",
+          f"{sorted(greet_names)} vs {sorted(help_names)}")
+    check("reasoning_effort" not in greet_names and "reasoning_effort" not in help_names,
+          "hidden command alias is not shown in greeting or help",
+          f"{sorted(greet_names)} {sorted(help_names)}")
+    contains(r["out"], "reasoning_effort = low", "hidden command alias still executes")
 
 
 def test_provider_errors_reported():
@@ -1430,6 +1551,10 @@ def main():
         test_context_agents_and_custom_commands,
         test_usage_and_session_management,
         test_tool_shell_scrubs_sensitive_env,
+        test_tool_call_display,
+        test_skills_discovery_and_invocation,
+        test_mcp_stdio_tools,
+        test_command_table_consistency,
         test_provider_errors_reported,
         test_session_persistence_and_clear,
         test_basic_tools_direct,
