@@ -311,6 +311,10 @@ def test_schemas_and_provider():
     check("codemode_store" not in req, "session store is not sent to provider")
     check("Agent Soloua ready" in r["err"], "non-interactive banner goes to stderr")
     contains(r["out"], "hello", "assistant content printed")
+    sysmsg = req["messages"][0]["content"]
+    contains(sysmsg, "soloua config schema", "system prompt advertises config schema")
+    contains(sysmsg, "/config", "system prompt advertises /config")
+    contains(sysmsg, "config-file edits apply on restart", "system prompt explains config reload behavior")
 
 
 def test_client_identity_headers():
