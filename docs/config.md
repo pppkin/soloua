@@ -31,7 +31,7 @@ Malformed lines, invalid values, and unknown keys print a diagnostic to stderr a
 | `api_key` | `SOLOUA_API_KEY` | unset | Sent as `Authorization: Bearer ...`; never sent in the request body |
 | `model` | `SOLOUA_MODEL` | `model-id` | Model ID sent to `/chat/completions` and `/models` |
 | `reasoning_effort` | `SOLOUA_REASON` | `high` | `reasoning_effort` request field |
-| `temperature` | `SOLOUA_TEMP` | `0.7` | Sampling temperature |
+| `temperature` | `SOLOUA_TEMP` | `0.7` | Sampling temperature (finite number) |
 | `timeout` | `SOLOUA_TIMEOUT` | `120` | Default timeout in seconds for one shell command (`bash`); `<= 0` disables the shell timeout. MCP `tools/call` uses this value, or 600 seconds when it is `<= 0` |
 | `system_prompt` | `SOLOUA_SYSPROMPT` | built-in | Fully replaces the built-in system prompt and skips environment/instruction injection |
 | `tmpdir` | `SOLOUA_TMPDIR` | `$TMPDIR/soloua` or `/tmp/soloua` | Directory for truncated bash output and full codemode output; created if missing |

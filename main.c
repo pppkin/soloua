@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <ctype.h>
 #include <limits.h>
+#include <math.h>
 #include <strings.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -124,6 +125,18 @@ static int parse_bool_value(const char *s, int *out) {
   return 0;
 }
 
+static int parse_double_value(const char *s, double *out) {
+  if(!s || !*s) return 0;
+  char *end = 0;
+  errno = 0;
+  double d = strtod(s, &end);
+  if(end == s || errno || !isfinite(d)) return 0;
+  while(*end == ' ' || *end == '\t') end++;
+  if(*end) return 0;
+  *out = d;
+  return 1;
+}
+
 static void apply_setting(const char *where, const char *key, const char *val) {
   if(!strcmp(key, "endpoint")) {
     if(*val) setstr(&EP, val);
@@ -134,11 +147,8 @@ static void apply_setting(const char *where, const char *key, const char *val) {
   } else if(!strcmp(key, "reasoning_effort")) {
     if(*val) { setstr(&RSN, val); CFG_SET_REASON = 1; }
   } else if(!strcmp(key, "temperature")) {
-    char *end = 0;
-    errno = 0;
-    double d = strtod(val, &end);
-    while(end && (*end == ' ' || *end == '\t')) end++;
-    if(end == val || errno || (end && *end)) {
+    double d = 0;
+    if(!parse_double_value(val, &d)) {
       fprintf(stderr, "soloua: %s: invalid temperature \"%s\"\n", where, val);
       return;
     }
@@ -193,11 +203,8 @@ static void apply_setting(const char *where, const char *key, const char *val) {
     }
     CFG_RESERVE_TOKENS = v;
   } else if(!strcmp(key, "cut_at")) {
-    char *end = 0;
-    errno = 0;
-    double d = strtod(val, &end);
-    while(end && (*end == ' ' || *end == '\t')) end++;
-    if(end == val || errno || (end && *end) || !(d > 0.0 && d <= 1.0)) {
+    double d = 0;
+    if(!parse_double_value(val, &d) || !(d > 0.0 && d <= 1.0)) {
       fprintf(stderr, "soloua: %s: invalid cut_at \"%s\" (must be > 0 and <= 1)\n", where, val);
       return;
     }
@@ -211,15 +218,9 @@ static void load_config_file(void) {
   const char *path = getenv("SOLOUA_CONFIG");
   char *built = 0;
   if(!path || !*path) {
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    const char *home = getenv("HOME");
-    if(xdg && *xdg) {
-      built = path_join(xdg, "soloua/config");
-    } else if(home && *home) {
-      char *base = path_join(home, ".config");
-      built = path_join(base, "soloua/config");
-      free(base);
-    }
+    char *d = config_dir();
+    if(d) built = path_join(d, "config");
+    free(d);
     path = built;
   }
   if(!path || !*path) { free(built); return; }
@@ -397,10 +398,6 @@ static json_object *hq_to(const char *m, const char *p, const char *body, int ti
   return r;
 }
 
-static json_object *hq(const char *m, const char *p, const char *body) {
-  return hq_to(m, p, body, 0);
-}
-
 json_object *provider_get(const char *path) { return hq_to("GET", path, 0, 10); }
 const char *provider_model_id(void) { return MOD; }
 const char *provider_endpoint(void) { return EP; }
@@ -472,25 +469,20 @@ void session_save(void) {
 }
 
 static int session_load_file(const char *path) {
-  FILE *f = path ? fopen(path, "r") : 0;
-  long n;
-  char *b;
-  json_object *o, *m;
-  if(!f) return 0;
-  fseek(f, 0, SEEK_END);
-  n = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  if(n < 1) { fclose(f); return 0; }
-  b = malloc((size_t)n + 1);
-  if(!b) { fclose(f); return 0; }
-  size_t got = fread(b, 1, (size_t)n, f);
-  b[got] = 0;
-  fclose(f);
-  o = json_tokener_parse(b);
+  if(!path) return 0;
+  size_t len = 0;
+  int err = 0;
+  char *b = read_file_all(path, &len, &err);
+  if(!b) return 0;
+  json_object *o = json_tokener_parse(b);
   free(b);
-  m = o ? G(o, "messages") : 0;
-  if(!m || json_object_get_type(m) != json_type_array) {
+  if(!o || json_object_get_type(o) != json_type_object) {
     if(o) json_object_put(o);
+    return 0;
+  }
+  json_object *m = G(o, "messages");
+  if(!m || json_object_get_type(m) != json_type_array) {
+    json_object_put(o);
     return 0;
   }
   if(SSN) json_object_put(SSN);
@@ -499,38 +491,6 @@ static int session_load_file(const char *path) {
 }
 
 static void session_load(void) { session_load_file(SF); }
-
-static char *config_dir(void) {
-  const char *cfg = getenv("SOLOUA_CONFIG");
-  if(cfg && *cfg) return path_dirname(cfg);
-  const char *xdg = getenv("XDG_CONFIG_HOME");
-  const char *home = getenv("HOME");
-  if(xdg && *xdg) return path_join(xdg, "soloua");
-  if(home && *home) {
-    char *base = path_join(home, ".config");
-    char *d = path_join(base, "soloua");
-    free(base);
-    return d;
-  }
-  return 0;
-}
-
-static char *find_git_root(const char *cwd) {
-  char *dir = xstrdup(cwd && *cwd ? cwd : ".");
-  for(;;) {
-    char *g = path_join(dir, ".git");
-    int found = path_exists(g);
-    free(g);
-    if(found) return dir;
-    if(!strcmp(dir, "/") || !strcmp(dir, ".")) break;
-    char *parent = path_dirname(dir);
-    if(!parent || !strcmp(parent, dir)) { free(parent); break; }
-    free(dir);
-    dir = parent;
-  }
-  free(dir);
-  return 0;
-}
 
 static void append_agents_file(BUF *b, const char *dir, size_t *budget) {
   if(!b || !dir || !budget || !*budget) return;
@@ -647,6 +607,8 @@ static char *build_system_prompt(void) {
     "When writing code: two-space indent, no tabs (Makefiles excepted); no space between a keyword and `(` in C-like languages; fewest third-party dependencies; always test; no emojis; respect AGENTS.md.\n"
     "Reply in concise, human-formatted plain text, not Markdown.\n"
     "\n## codemode\n"
+    "Write Lua 5.1 (LuaJIT) code, not Python, JavaScript, or Lua 5.2+/5.3/5.4. "
+    "Lua 5.1 rules: use `bit.band/bor/bxor/bnot/lshift/rshift` (no `& | ~ << >>` operators); `/` only (no `//`); global `unpack(t, i, j)` (no `table.unpack`); no `goto`, `table.move`, `math.type`, `utf8`, or `string.pack`; tables are 1-based (`#t`, `ipairs`, `t[1]`); `nil`/`true`/`false` (not `None`/`True`/`False`/`null`); concat with `..` (not `+`); inequality is `~=` (not `!=`); call methods with `:` and format with `string.format`.\n"
     "LuaJIT scripts can call every tool in your tool list except `codemode` through `tools.<name>(args)` (including `define_tool` and custom tools).\n"
     "Globals: `text(value)`, `print(...)`, `console.log/info/warn/error/debug(...)`, `exit()`, `store(key, value)`/`load(key)` across calls, `api(...)`, `ALL_TOOLS`, `searchTools(query, opts)`, `describeTool(name)`, `describeNamespace(name)`.\n"
     "Optional first line: `-- @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`. The timeout is a hard deadline enforced by killing the forked LuaJIT worker; omit it for no deadline (Ctrl-C still interrupts). The sandbox has no io, os, package, require, debug, ffi or jit.",
@@ -871,7 +833,7 @@ static int ask(const char *in) {
     fflush(stdout);
     tuck_maybe_compact();
     char *body = request_body();
-    d = hq("POST", "/chat/completions", body);
+    d = hq_to("POST", "/chat/completions", body, 0);
     free(body);
     raw = d ? GS(d, "content") : 0;
     p = raw ? json_tokener_parse(raw) : 0;
@@ -1117,69 +1079,95 @@ static int ucmd_cmp(const void *a, const void *b) {
   return strcmp(((const UCMD *)a)->name, ((const UCMD *)b)->name);
 }
 
-static void load_command_file(const char *path, const char *name) {
-  size_t len = 0;
-  int err = 0;
-  char *data = read_file_all(path, &len, &err);
-  if(!data) return;
-  if(!len) { free(data); return; }
-  char *body = data;
-  size_t blen = len;
-  char *desc = 0;
+typedef struct {
+  char *name;
+  char *desc;
+  const char *body;
+  size_t blen;
+} META;
+
+static char *meta_trim(const char *s, size_t n, int unquote) {
+  while(n && (s[0] == ' ' || s[0] == '\t' || s[0] == '\r' || s[0] == '\n')) { s++; n--; }
+  while(n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) n--;
+  if(unquote && n >= 2 && ((s[0] == '"' && s[n - 1] == '"') || (s[0] == '\'' && s[n - 1] == '\''))) { s++; n -= 2; }
+  return xstrndup(s, n);
+}
+
+static char *meta_body_desc(const char *body, size_t blen, int strip_hash) {
+  const char *p = body, *end = body + blen;
+  while(p < end) {
+    const char *ln = memchr(p, '\n', (size_t)(end - p));
+    size_t ll = ln ? (size_t)(ln - p) : (size_t)(end - p);
+    while(ll && (p[ll - 1] == '\r' || p[ll - 1] == ' ' || p[ll - 1] == '\t')) ll--;
+    size_t st = 0;
+    while(st < ll && isspace((unsigned char)p[st])) st++;
+    if(strip_hash && st < ll && p[st] == '#') {
+      st++;
+      while(st < ll && isspace((unsigned char)p[st])) st++;
+    }
+    if(ll > st) {
+      size_t take = ll - st;
+      if(take > 200) take = 200;
+      return xstrndup(p + st, take);
+    }
+    if(!ln) break;
+    p = ln + 1;
+  }
+  return 0;
+}
+
+static void parse_meta(const char *data, size_t len, int for_skill, META *m) {
+  memset(m, 0, sizeof *m);
+  m->body = data;
+  m->blen = len;
   if(len >= 3 && !strncmp(data, "---", 3) && (len == 3 || data[3] == '\n' || data[3] == '\r')) {
-    char *nl = memchr(data, '\n', len);
+    const char *nl = memchr(data, '\n', len);
     if(nl) {
-      char *p = nl + 1;
-      char *end = data + len;
+      const char *p = nl + 1, *end = data + len;
       while(p < end) {
-        char *ln = memchr(p, '\n', (size_t)(end - p));
+        const char *ln = memchr(p, '\n', (size_t)(end - p));
         size_t ll = ln ? (size_t)(ln - p) : (size_t)(end - p);
         size_t l2 = ll;
         if(l2 && p[l2 - 1] == '\r') l2--;
         if(l2 == 3 && !strncmp(p, "---", 3)) {
-          body = ln ? ln + 1 : end;
-          blen = (size_t)(end - body);
+          m->body = ln ? ln + 1 : end;
+          m->blen = (size_t)(end - m->body);
           break;
         }
-        if(ll >= 12 && !strncmp(p, "description:", 12)) {
-          size_t st = 12;
-          while(st < l2 && isspace((unsigned char)p[st])) st++;
-          size_t en = l2;
-          while(en > st && isspace((unsigned char)p[en - 1])) en--;
-          free(desc);
-          desc = xstrndup(p + st, en - st);
+        if(for_skill && ll >= 5 && !strncmp(p, "name:", 5)) {
+          free(m->name);
+          m->name = meta_trim(p + 5, l2 > 5 ? l2 - 5 : 0, 1);
+        } else if(ll >= 12 && !strncmp(p, "description:", 12)) {
+          free(m->desc);
+          m->desc = meta_trim(p + 12, l2 > 12 ? l2 - 12 : 0, for_skill);
         }
         if(!ln) break;
         p = ln + 1;
       }
     }
   }
-  if(!desc) {
-    const char *p = body, *end = body + blen;
-    while(p < end) {
-      const char *ln = memchr(p, '\n', (size_t)(end - p));
-      size_t ll = ln ? (size_t)(ln - p) : (size_t)(end - p);
-      while(ll && (p[ll - 1] == '\r' || p[ll - 1] == ' ' || p[ll - 1] == '\t')) ll--;
-      size_t st = 0;
-      while(st < ll && isspace((unsigned char)p[st])) st++;
-      if(ll > st) {
-        size_t take = ll - st;
-        if(take > 200) take = 200;
-        desc = xstrndup(p + st, take);
-        break;
-      }
-      if(!ln) break;
-      p = ln + 1;
-    }
+  if(!m->desc || (for_skill && !*m->desc)) {
+    free(m->desc);
+    m->desc = meta_body_desc(m->body, m->blen, for_skill);
   }
-  if(!desc) desc = xstrdup("");
-  if(blen > 65536) blen = 65536;
-  char *bodydup = xstrndup(body, blen);
+  if(!m->desc) m->desc = xstrdup("");
+}
+
+static void load_command_file(const char *path, const char *name) {
+  size_t len = 0;
+  int err = 0;
+  char *data = read_file_all(path, &len, &err);
+  if(!data) return;
+  if(!len) { free(data); return; }
+  META m;
+  parse_meta(data, len, 0, &m);
+  size_t blen = m.blen > 65536 ? 65536 : m.blen;
+  char *bodydup = xstrndup(m.body, blen);
   for(int i = 0; i < NUCMD; i++) {
     if(!strcmp(UCMDS[i].name, name)) {
       free(UCMDS[i].desc);
       free(UCMDS[i].body);
-      UCMDS[i].desc = desc;
+      UCMDS[i].desc = m.desc;
       UCMDS[i].body = bodydup;
       free(data);
       return;
@@ -1190,7 +1178,7 @@ static void load_command_file(const char *path, const char *name) {
     UCMDS = realloc(UCMDS, (size_t)CUCMD * sizeof *UCMDS);
   }
   UCMDS[NUCMD].name = xstrdup(name);
-  UCMDS[NUCMD].desc = desc;
+  UCMDS[NUCMD].desc = m.desc;
   UCMDS[NUCMD].body = bodydup;
   NUCMD++;
   free(data);
@@ -1265,13 +1253,6 @@ static void free_user_commands(void) {
 /* ------------------------------------------------------------------------- */
 /* Skills (Agent Skills SKILL.md discovery)                                  */
 
-static char *skill_trim(const char *s, size_t n) {
-  while(n && (s[0] == ' ' || s[0] == '\t' || s[0] == '\r' || s[0] == '\n')) { s++; n--; }
-  while(n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) n--;
-  if(n >= 2 && ((s[0] == '"' && s[n - 1] == '"') || (s[0] == '\'' && s[n - 1] == '\''))) { s++; n -= 2; }
-  return xstrndup(s, n);
-}
-
 static int skill_cmp(const void *a, const void *b) {
   return strcmp(((const SKILL *)a)->name, ((const SKILL *)b)->name);
 }
@@ -1281,54 +1262,11 @@ static void load_skill_file(const char *path, const char *dir_name) {
   int err = 0;
   char *data = read_file_all(path, &len, &err);
   if(!data || !len) { free(data); return; }
-  char *name = 0, *desc = 0;
-  char *body = data;
-  size_t blen = len;
-  if(len >= 3 && !strncmp(data, "---", 3) && (len == 3 || data[3] == '\n' || data[3] == '\r')) {
-    char *nl = memchr(data, '\n', len);
-    if(nl) {
-      char *p = nl + 1;
-      char *end = data + len;
-      while(p < end) {
-        char *ln = memchr(p, '\n', (size_t)(end - p));
-        size_t ll = ln ? (size_t)(ln - p) : (size_t)(end - p);
-        size_t l2 = ll;
-        if(l2 && p[l2 - 1] == '\r') l2--;
-        if(l2 == 3 && !strncmp(p, "---", 3)) {
-          body = ln ? ln + 1 : end;
-          blen = (size_t)(end - body);
-          break;
-        }
-        if(ll >= 5 && !strncmp(p, "name:", 5)) {
-          free(name);
-          name = skill_trim(p + 5, l2 > 5 ? l2 - 5 : 0);
-        } else if(ll >= 12 && !strncmp(p, "description:", 12)) {
-          free(desc);
-          desc = skill_trim(p + 12, l2 > 12 ? l2 - 12 : 0);
-        }
-        if(!ln) break;
-        p = ln + 1;
-      }
-    }
-  }
+  META m;
+  parse_meta(data, len, 1, &m);
+  char *name = m.name;
   if(!name || !*name) { free(name); name = xstrdup(dir_name); }
-  if(!desc || !*desc) {
-    free(desc);
-    desc = 0;
-    const char *p = body, *end = body + blen;
-    while(p < end) {
-      const char *ln = memchr(p, '\n', (size_t)(end - p));
-      size_t ll = ln ? (size_t)(ln - p) : (size_t)(end - p);
-      while(ll && (p[ll - 1] == '\r' || p[ll - 1] == ' ' || p[ll - 1] == '\t')) ll--;
-      size_t st = 0;
-      while(st < ll && isspace((unsigned char)p[st])) st++;
-      if(st < ll && p[st] == '#') { st++; while(st < ll && isspace((unsigned char)p[st])) st++; }
-      if(ll > st) { size_t take = ll - st; if(take > 200) take = 200; desc = xstrndup(p + st, take); break; }
-      if(!ln) break;
-      p = ln + 1;
-    }
-  }
-  if(!desc) desc = xstrdup("");
+  char *desc = m.desc;
   // Replace an existing skill with the same name (project overrides user).
   int found = -1;
   for(int i = 0; i < NSKILL; i++) if(!strcmp(SKILLS[i].name, name)) { found = i; break; }
@@ -1469,6 +1407,7 @@ static void usage_info(void) {
 
 static void sync_session_defaults(void) {
   if(!SSN) return;
+  tuck_init();
   A(SSN, "tools", tool_build_schema());
   if(!G(SSN, "codemode_store") || json_object_get_type(G(SSN, "codemode_store")) != json_type_object)
     A(SSN, "codemode_store", json_object_new_object());
@@ -1477,7 +1416,6 @@ static void sync_session_defaults(void) {
   A(SSN, "stream", B(0));
   A(SSN, "tool_choice", S("auto"));
   refresh_system_message();
-  tuck_init();
   session_save();
 }
 
@@ -1620,7 +1558,7 @@ static void print_tail_block(const char *label, const char *text, int max_lines,
   printf("%s:\n", label);
   if(start > 0) puts("...");
   fwrite(text + start, 1, len - start, stdout);
-  if(text[len - 1] != '\n') putchar('\n');
+  putchar('\n');
 }
 
 static void print_resume_summary(void) {
@@ -1848,7 +1786,7 @@ static int cmd_context(char *l) {
 
 static int cmd_models(char *l) {
   (void)l;
-  json_object *r = hq("GET", "/models", 0);
+  json_object *r = provider_get("/models");
   if(provider_check(r, "GET", "/models")) {
     json_object *d = 0, *arr;
     const char *s = GS(r, "content");
@@ -1907,10 +1845,15 @@ static int cmd_reasoning(char *l) {
 static int cmd_temperature(char *l) {
   char *v = arg_of(l, 12);
   if(*v) {
-    TEMP = atof(v);
+    double d = 0;
+    if(!parse_double_value(v, &d)) {
+      fprintf(stderr, "soloua: /temperature: invalid temperature \"%s\"\n", v);
+      return 0;
+    }
+    TEMP = d;
     A(SSN, "temperature", D(TEMP));
     session_save();
-    printf("temperature = %s\n", v);
+    printf("temperature = %g\n", TEMP);
   } else printf("%g\n", TEMP);
   return 0;
 }
@@ -1929,7 +1872,7 @@ static int cmd_endpoint(char *l) {
   char *v = arg_of(l, 9);
   if(*v) {
     setstr(&EP, v);
-    for(char *e = EP + strlen(EP); e > EP && e[-1] == '/'; e--) *e = 0;
+    strip_trailing_slashes(EP);
     tuck_reset_cache();
   }
   printf("endpoint = %s\n", EP);
@@ -2064,7 +2007,7 @@ int main(int argc, char **argv) {
   SH[0] = 0;
   load_config_file();
   load_env_overrides();
-  for(char *z = EP + strlen(EP); z > EP && z[-1] == '/'; z--) *z = 0;
+  strip_trailing_slashes(EP);
   if(!TMP) {
     e = getenv("TMPDIR");
     e = e ? e : "/tmp";
@@ -2105,16 +2048,7 @@ int main(int argc, char **argv) {
   if(ov_model) { setstr(&MOD, ov_model); A(SSN, "model", S(ov_model)); free(ov_model); }
   if(ov_temp) { TEMP = ov_temp_val; A(SSN, "temperature", D(TEMP)); }
   if(ov_reason) { setstr(&RSN, ov_reason); A(SSN, "reasoning_effort", S(ov_reason)); free(ov_reason); }
-  tuck_init();
-  A(SSN, "tools", tool_build_schema());
-  if(!G(SSN, "codemode_store") || json_object_get_type(G(SSN, "codemode_store")) != json_type_object)
-    A(SSN, "codemode_store", json_object_new_object());
-  if(!G(SSN, "custom_tools") || json_object_get_type(G(SSN, "custom_tools")) != json_type_array)
-    A(SSN, "custom_tools", json_object_new_array());
-  A(SSN, "stream", B(0));
-  A(SSN, "tool_choice", S("auto"));
-  refresh_system_message();
-  session_save();
+  sync_session_defaults();
 
   if(!isatty(1) || CFG_NO_COLOR) CLR = 0;
   BN = one ? stderr : stdout;
@@ -2146,9 +2080,10 @@ int main(int argc, char **argv) {
         if(nx) free(nx);
         break;
       }
-      ac = realloc(ac, l + strlen(nx) + 2);
-      strcpy(ac + l, "\n");
-      strcat(ac, nx);
+      size_t nl = strlen(nx);
+      ac = realloc(ac, l + nl + 1);
+      ac[l - 1] = '\n';
+      memcpy(ac + l, nx, nl + 1);
       free(nx);
     }
     if(!ac || IN || !*ac) continue;

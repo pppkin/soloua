@@ -129,9 +129,11 @@ Each session stores a stable `session_id` (UUID) in `.soloua_sess.json` and send
   and continue on the next line
 ```
 
+A trailing backslash joins the next input line with a newline.
+
 - `/model [id]` shows or switches the model for the current session; the next request uses it immediately, the auto context_window cache is probed again, and conversation history is kept.
 - `/reasoning [level]` shows or sets `reasoning_effort` (server-supported values such as `minimal`, `low`, `medium`, `high`); it is an alias for `/reasoning_effort`.
-- `/temperature [value]` shows or sets the sampling temperature sent with requests.
+- `/temperature [value]` shows or sets the sampling temperature sent with requests; non-numeric or non-finite values are rejected with a diagnostic.
 - `/name [name]` shows or sets the session display name, saved in `.soloua_sess.json` (`name`) and never sent to the endpoint; `/new` and `/clear` clear the old name.
 - `/new [name]`, `/resume [id|name]`, `/fork [name]`, and `/export [path]` manage sessions. Besides the active `.soloua_sess.json`, each session is mirrored to `.soloua_sessions/<session_id>.json`. `/resume` without arguments lists sessions; after a successful resume it shows the session id/name plus the last few lines of the last user message and assistant reply. `/fork` creates a new session_id with the current messages, tools, and settings. `/export` writes `.json` or `.md` by extension, otherwise a standalone HTML page.
 - `/usage` shows accumulated `requests`, `prompt_tokens`, `completion_tokens`, `total_tokens`, and `cached_tokens` in the session's `usage` field (never sent to the endpoint; reset by `/new` and `/clear`).
@@ -236,7 +238,7 @@ The model can call `define_tool` at any time to turn a repeated workflow into a 
 
 ## LuaJIT codemode
 
-The `codemode` `code` parameter is **raw Lua source** (not a code fence, not a JSON-encoded script string). It runs as a Lua chunk, and a top-level `return` becomes the output.
+The `codemode` `code` parameter is **raw Lua 5.1 (LuaJIT) source** (not a code fence, not a JSON-encoded script string, not Python or Lua 5.2+). The system prompt and tool schema state the Lua 5.1 rules explicitly (no `//`, `&`, `|`, `~`, `<<`, `>>`, `goto`, or `table.unpack`; use `bit.*` and global `unpack`), and syntax errors repeat a short Lua 5.1 hint. It runs as a Lua chunk, and a top-level `return` becomes the output.
 
 ```lua
 -- Example: read a file, filter, and return only the summary to the model
@@ -310,3 +312,7 @@ make test
 - [Solo-C](https://github.com/luxferre/solo-c) (Luxferre, public domain): design source for single-file coding agent, readline REPL, fork+curl provider shim, sessions, and Ctrl-C handling.
 - [pi](https://github.com/earendil-works/pi) (earendil-works): codemode tool bridge, options line, output format, discovery API, store, and limits philosophy.
 - [LuaJIT](https://luajit.org/) (Mike Pall): embedded Lua runtime.
+
+## License
+
+Soloua is licensed under the GNU General Public License v3.0 (GPLv3). See [`LICENSE`](LICENSE).

@@ -39,38 +39,6 @@ static int NSRV = 0, CSRV = 0;
 static int MCP_STARTED = 0;
 static int RPC_ID = 0;
 
-static char *config_dir_path(void) {
-  const char *cfg = getenv("SOLOUA_CONFIG");
-  if(cfg && *cfg) return path_dirname(cfg);
-  const char *xdg = getenv("XDG_CONFIG_HOME");
-  const char *home = getenv("HOME");
-  if(xdg && *xdg) return path_join(xdg, "soloua");
-  if(home && *home) {
-    char *base = path_join(home, ".config");
-    char *d = path_join(base, "soloua");
-    free(base);
-    return d;
-  }
-  return 0;
-}
-
-static char *find_git_root(const char *cwd) {
-  char *dir = xstrdup(cwd && *cwd ? cwd : ".");
-  for(;;) {
-    char *g = path_join(dir, ".git");
-    int found = path_exists(g);
-    free(g);
-    if(found) return dir;
-    if(!strcmp(dir, "/") || !strcmp(dir, ".")) break;
-    char *parent = path_dirname(dir);
-    if(!parent || !strcmp(parent, dir)) { free(parent); break; }
-    free(dir);
-    dir = parent;
-  }
-  free(dir);
-  return 0;
-}
-
 static void msvr_clear(MSRV *s) {
   if(!s) return;
   free(s->name);
@@ -97,7 +65,7 @@ static MSRV *msvr_find(const char *name) {
   return 0;
 }
 
-static MSRV *msvr_get(const char *name) {
+static MSRV *msvr_get(void) {
   if(NSRV == CSRV) {
     CSRV = CSRV ? CSRV * 2 : 4;
     SRVS = realloc(SRVS, (size_t)CSRV * sizeof *SRVS);
@@ -106,7 +74,6 @@ static MSRV *msvr_get(const char *name) {
   MSRV *s = &SRVS[NSRV++];
   memset(s, 0, sizeof *s);
   s->in_fd = s->out_fd = -1;
-  (void)name;
   return s;
 }
 
@@ -146,7 +113,7 @@ static void parse_mcp_json(const char *path) {
       if(s) {
         if(s->pid > 0 || s->ready) continue;
         msvr_clear(s);
-      } else s = msvr_get(name);
+      } else s = msvr_get();
       s->name = xstrdup(name);
       s->command = xstrdup(cmd);
       s->in_fd = s->out_fd = -1;
@@ -179,7 +146,7 @@ static void parse_mcp_json(const char *path) {
 static void load_all_configs(void) {
   char cwd[4096] = "";
   if(!getcwd(cwd, sizeof cwd)) strcpy(cwd, ".");
-  char *cdir = config_dir_path();
+  char *cdir = config_dir();
   if(cdir) {
     char *p = path_join(cdir, "mcp.json");
     parse_mcp_json(p);
@@ -316,23 +283,29 @@ static void send_notification(MSRV *s, const char *method, json_object *params) 
   json_object_put(req);
 }
 
+static void stop_server(MSRV *s) {
+  if(s->in_fd >= 0) { close(s->in_fd); s->in_fd = -1; }
+  if(s->out_fd >= 0) { close(s->out_fd); s->out_fd = -1; }
+  if(s->pid <= 0) return;
+  kill(-s->pid, SIGTERM);
+  kill(s->pid, SIGTERM);
+  int st = 0;
+  for(int i = 0; i < 20; i++) {
+    if(waitpid(s->pid, &st, WNOHANG) == s->pid) { s->pid = 0; return; }
+    struct timespec ts = { 0, 10000000 };
+    nanosleep(&ts, 0);
+  }
+  kill(-s->pid, SIGKILL);
+  kill(s->pid, SIGKILL);
+  waitpid(s->pid, &st, 0);
+  s->pid = 0;
+}
+
 static void fail_server(MSRV *s, const char *msg) {
   fprintf(stderr, "soloua: mcp server \"%s\": %s\n", s->name, msg ? msg : "failed");
   s->failed = 1;
   s->ready = 0;
-  if(s->in_fd >= 0) { close(s->in_fd); s->in_fd = -1; }
-  if(s->out_fd >= 0) { close(s->out_fd); s->out_fd = -1; }
-  if(s->pid > 0) {
-    kill(-s->pid, SIGTERM);
-    kill(s->pid, SIGTERM);
-    int st = 0;
-    for(int i = 0; i < 10; i++) {
-      if(waitpid(s->pid, &st, WNOHANG) == s->pid) { s->pid = 0; break; }
-      struct timespec ts = { 0, 10000000 };
-      nanosleep(&ts, 0);
-    }
-    if(s->pid > 0) { kill(-s->pid, SIGKILL); kill(s->pid, SIGKILL); waitpid(s->pid, &st, 0); s->pid = 0; }
-  }
+  stop_server(s);
 }
 
 static void sanitize_name(char *dst, size_t n, const char *src, size_t max) {
@@ -355,14 +328,13 @@ static char *build_exposed(const char *server, const char *tool) {
   return xstrdup(out);
 }
 
-static int add_mcp_tool(MSRV *s, const char *orig, const char *desc, const char *schema) {
+static void add_mcp_tool(MSRV *s, const char *orig, const char *desc, const char *schema) {
   MTOOL *t = &s->tools[s->ntools];
   t->orig = xstrdup(orig);
   t->name = build_exposed(s->name, orig);
   t->desc = xstrdup(desc ? desc : "");
   t->schema = xstrdup(schema ? schema : "{\"type\":\"object\",\"properties\":{}}");
   s->ntools++;
-  return 1;
 }
 
 static int load_server_tools(MSRV *s) {
@@ -442,6 +414,10 @@ static int start_server(MSRV *s) {
   if(pid == 0) {
     close(pin[1]);
     close(pout[0]);
+    for(int i = 0; i < NSRV; i++) {
+      if(SRVS[i].in_fd >= 0) close(SRVS[i].in_fd);
+      if(SRVS[i].out_fd >= 0) close(SRVS[i].out_fd);
+    }
     setpgid(0, 0);
     signal(SIGPIPE, SIG_DFL);
     signal(SIGINT, SIG_DFL);
@@ -520,21 +496,8 @@ void mcp_shutdown(void) {
   if(!MCP_STARTED) return;
   MCP_STARTED = 0;
   for(int i = 0; i < NSRV; i++) {
-    MSRV *s = &SRVS[i];
-    if(s->in_fd >= 0) { close(s->in_fd); s->in_fd = -1; }
-    if(s->out_fd >= 0) { close(s->out_fd); s->out_fd = -1; }
-    if(s->pid > 0) {
-      kill(-s->pid, SIGTERM);
-      kill(s->pid, SIGTERM);
-      int st = 0;
-      for(int j = 0; j < 20; j++) {
-        if(waitpid(s->pid, &st, WNOHANG) == s->pid) { s->pid = 0; break; }
-        struct timespec ts = { 0, 10000000 };
-        nanosleep(&ts, 0);
-      }
-      if(s->pid > 0) { kill(-s->pid, SIGKILL); kill(s->pid, SIGKILL); waitpid(s->pid, &st, 0); s->pid = 0; }
-    }
-    msvr_clear(s);
+    stop_server(&SRVS[i]);
+    msvr_clear(&SRVS[i]);
   }
   free(SRVS);
   SRVS = 0;

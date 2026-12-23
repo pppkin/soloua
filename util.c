@@ -111,6 +111,44 @@ void read_fd_until(int fd, BUF *b, double deadline, int *status) {
   }
 }
 
+char *config_dir(void) {
+  const char *cfg = getenv("SOLOUA_CONFIG");
+  if(cfg && *cfg) return path_dirname(cfg);
+  const char *xdg = getenv("XDG_CONFIG_HOME");
+  const char *home = getenv("HOME");
+  if(xdg && *xdg) return path_join(xdg, "soloua");
+  if(home && *home) {
+    char *base = path_join(home, ".config");
+    char *d = path_join(base, "soloua");
+    free(base);
+    return d;
+  }
+  return 0;
+}
+
+char *find_git_root(const char *cwd) {
+  char *dir = xstrdup(cwd && *cwd ? cwd : ".");
+  for(;;) {
+    char *g = path_join(dir, ".git");
+    int found = path_exists(g);
+    free(g);
+    if(found) return dir;
+    if(!strcmp(dir, "/") || !strcmp(dir, ".")) break;
+    char *parent = path_dirname(dir);
+    if(!parent || !strcmp(parent, dir)) { free(parent); break; }
+    free(dir);
+    dir = parent;
+  }
+  free(dir);
+  return 0;
+}
+
+void strip_trailing_slashes(char *path) {
+  if(!path) return;
+  size_t n = strlen(path);
+  while(n > 1 && path[n - 1] == '/') path[--n] = 0;
+}
+
 int mkdir_p(const char *path) {
   if(!path || !*path) return 0;
   char *p = xstrdup(path);
@@ -140,7 +178,7 @@ char *read_file_all(const char *path, size_t *len_out, int *err_out) {
   char tmp[65536];
   size_t r;
   while((r = fread(tmp, 1, sizeof tmp, f)) > 0) ba(&b, tmp, r);
-  int e = ferror(f) ? errno : 0;
+  int e = ferror(f) ? (errno ? errno : EIO) : 0;
   fclose(f);
   if(e) { bfree(&b); if(err_out) *err_out = e; if(len_out) *len_out = 0; return 0; }
   if(!b.p) { b.p = calloc(1, 1); b.c = 1; }
@@ -252,7 +290,7 @@ char *format_size(size_t bytes, char *buf, size_t n) {
   return buf;
 }
 
-int line_count(const char *s, size_t len) {
+static int line_count(const char *s, size_t len) {
   if(len == 0) return 0;
   int n = 0;
   for(size_t i = 0; i < len; i++) if(s[i] == '\n') n++;
@@ -346,7 +384,6 @@ void truncate_tail(const char *s, size_t len, int max_lines, size_t max_bytes, T
         partial = 1;
         partial_len = take;
         partial_start = end - take;
-        out_bytes = take;
         nkeep = 1;
       }
       break;

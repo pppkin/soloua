@@ -62,7 +62,7 @@ static const char LS_PARAMS[] =
   "\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of entries (default: 500)\"}}}";
 static const char CODEMODE_PARAMS[] =
   "{\"type\":\"object\",\"properties\":{"
-  "\"code\":{\"type\":\"string\",\"description\":\"Raw LuaJIT source.\"}},"
+  "\"code\":{\"type\":\"string\",\"description\":\"Raw Lua 5.1 (LuaJIT) source, not Python or Lua 5.2+ syntax: no //, &, |, ~, <<, >>, goto, or table.unpack; use /, bit.*, and global unpack.\"}},"
   "\"required\":[\"code\"]}";
 static const char RECALL_PARAMS[] =
   "{\"type\":\"object\",\"properties\":{"
@@ -75,11 +75,11 @@ static const char DEFINE_TOOL_PARAMS[] =
   "\"name\":{\"type\":\"string\",\"description\":\"Unique tool name: letters, digits and underscores, starting with a letter or underscore; cannot shadow a built-in tool.\"},"
   "\"description\":{\"type\":\"string\",\"description\":\"What the tool does and when to use it.\"},"
   "\"parameters\":{\"type\":\"object\",\"description\":\"JSON Schema object (type object) describing the tool arguments. Defaults to an empty object schema.\"},"
-  "\"code\":{\"type\":\"string\",\"description\":\"LuaJIT source for the tool. Receives arguments in global table args. Return the result (string as-is, other values JSON), or emit text()/print/console. First-line -- @options can set timeout_ms and max_output_tokens.\"}},"
+  "\"code\":{\"type\":\"string\",\"description\":\"Lua 5.1 (LuaJIT) source for the tool, not Python or Lua 5.2+ syntax: no //, &, |, ~, <<, >>, goto, or table.unpack; use /, bit.*, and global unpack. Receives arguments in global table args. Return the result (string as-is, other values JSON), or emit text()/print/console. First-line -- @options can set timeout_ms and max_output_tokens.\"}},"
   "\"required\":[\"name\",\"description\",\"code\"]}";
 
 static const char CODEMODE_DESC[] =
-  "Run LuaJIT in a sandbox: the input is raw Lua source (not JSON, no code fence) executed as a chunk; a top-level `return` returns a value. "
+  "Run Lua 5.1 (LuaJIT) in a sandbox: the input is raw Lua 5.1 source (not JSON, no code fence, not Python or Lua 5.2+; no `//`, `&`, `|`, `~`, `<<`, `>>`, `goto`, or `table.unpack`, use `/`, `bit.*`, and global `unpack`) executed as a chunk; a top-level `return` returns a value. "
   "Tools are `tools.<name>(args)`: every tool offered to you except `codemode` (including `define_tool` and custom tools). Arguments are one Lua table; calls are synchronous. "
   "`tools.bash(args)` returns a table `{ output, truncated, full_output_path?, full_output_error?, exit_code, wall_time_seconds }`; the other tools return text strings. "
   "A failed call raises a Lua error, use `pcall` to keep the results of calls that succeed. "
@@ -107,7 +107,7 @@ static const TOOL_DEF DEFS[] = {
     NULL, FIND_PARAMS, "string" },
   { "ls", "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever is hit first).",
     NULL, LS_PARAMS, "string" },
-  { "define_tool", "Define or replace a custom LuaJIT tool stored in the session. The new tool is immediately added to your tool list and to codemode's tools.<name>(args) for future calls. Its script runs in the sandbox (no store/load, no codemode) with the call arguments in global table args; return the result (string as-is, other values JSON) or emit text()/print/console. An optional first line -- @options can set timeout_ms and max_output_tokens. parameters is a JSON Schema object.",
+  { "define_tool", "Define or replace a custom Lua 5.1 (LuaJIT) tool stored in the session. The new tool is immediately added to your tool list and to codemode's tools.<name>(args) for future calls. Its script runs in the sandbox (no store/load, no codemode) with the call arguments in global table args; return the result (string as-is, other values JSON) or emit text()/print/console. An optional first line -- @options can set timeout_ms and max_output_tokens. parameters is a JSON Schema object.",
     "Use define_tool to turn a repeated workflow into a reusable named tool; custom tools persist across turns and are available inside codemode scripts.",
     DEFINE_TOOL_PARAMS, "string" },
   { "codemode", CODEMODE_DESC,
@@ -152,10 +152,21 @@ int tool_custom_count(void) {
   return a ? (int)json_object_array_length(a) : 0;
 }
 
-static int tool_build_schema_append_custom(json_object *arr) {
+static void schema_append(json_object *arr, const char *name, const char *desc, json_object *params) {
+  json_object *fn = json_object_new_object();
+  A(fn, "name", S(name));
+  A(fn, "description", S(desc ? desc : ""));
+  A(fn, "parameters", params);
+  json_object *o = json_object_new_object();
+  A(o, "type", S("function"));
+  A(o, "function", fn);
+  json_object_array_add(arr, o);
+}
+
+static void tool_build_schema_append_custom(json_object *arr) {
   json_object *cust = tool_custom_array(0);
-  int added = 0;
-  if(cust) for(size_t i = 0; i < json_object_array_length(cust); i++) {
+  if(!cust) return;
+  for(size_t i = 0; i < json_object_array_length(cust); i++) {
     json_object *d = json_object_array_get_idx(cust, (int)i);
     if(!d || json_object_get_type(d) != json_type_object) continue;
     const char *name = GS(d, "name");
@@ -163,17 +174,8 @@ static int tool_build_schema_append_custom(json_object *arr) {
     const char *desc = GS(d, "description");
     json_object *p = G(d, "parameters");
     json_object *params = (p && json_object_get_type(p) == json_type_object) ? json_object_get(p) : json_object_new_object();
-    json_object *fn = json_object_new_object();
-    A(fn, "name", S(name));
-    A(fn, "description", S(desc ? desc : ""));
-    A(fn, "parameters", params);
-    json_object *o = json_object_new_object();
-    A(o, "type", S("function"));
-    A(o, "function", fn);
-    json_object_array_add(arr, o);
-    added++;
+    schema_append(arr, name, desc, params);
   }
-  return added;
 }
 
 json_object *tool_build_schema(void) {
@@ -183,14 +185,7 @@ json_object *tool_build_schema(void) {
     if(!strcmp(d->name, "recall") && !tuck_has_compaction()) continue;
     json_object *params = json_tokener_parse(d->params_json);
     if(!params) params = json_object_new_object();
-    json_object *fn = json_object_new_object();
-    A(fn, "name", S(d->name));
-    A(fn, "description", S(d->description));
-    A(fn, "parameters", params);
-    json_object *o = json_object_new_object();
-    A(o, "type", S("function"));
-    A(o, "function", fn);
-    json_object_array_add(arr, o);
+    schema_append(arr, d->name, d->description, params);
   }
   tool_build_schema_append_custom(arr);
   for(int i = 0; i < mcp_tool_count(); i++) {
@@ -204,14 +199,7 @@ json_object *tool_build_schema(void) {
       params = json_object_new_object();
       A(params, "type", S("object"));
     }
-    json_object *fn = json_object_new_object();
-    A(fn, "name", S(name));
-    A(fn, "description", S(desc ? desc : ""));
-    A(fn, "parameters", params);
-    json_object *o = json_object_new_object();
-    A(o, "type", S("function"));
-    A(o, "function", fn);
-    json_object_array_add(arr, o);
+    schema_append(arr, name, desc, params);
   }
   return arr;
 }
@@ -832,7 +820,7 @@ static int list_dir_sorted(const char *path, int follow, ENTRY **out, size_t *co
     }
     free(full);
   }
-  qsort(v, n, sizeof *v, entry_cmp);
+  if(n > 1) qsort(v, n, sizeof *v, entry_cmp);
   *out = v; *count = n;
   return 0;
 }
@@ -991,7 +979,7 @@ static void do_find(json_object *args, TOOLRES *res) {
   walk_tree(path, find_cb, &c);
   int limit_reached = c.n > (size_t)limit;
   size_t n = c.n > (size_t)limit ? (size_t)limit : c.n;
-  qsort(c.matches, n, sizeof *c.matches, str_cmp);
+  if(n > 1) qsort(c.matches, n, sizeof *c.matches, str_cmp);
   if(n == 0) {
     for(size_t i = 0; i < c.n; i++) free(c.matches[i]);
     free(c.matches);

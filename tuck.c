@@ -279,7 +279,7 @@ static char *flatten_clip(const char *s, size_t max) {
     unsigned char c = (unsigned char)*p;
     if(c == '\n' || c == '\r' || c == '\t' || c == ' ') {
       if(!last_space && b.n) { ba(&b, " ", 1); last_space = 1; }
-    } else { ba(&b, (const char *)&c, 1); last_space = 0; }
+    } else { ba(&b, p, 1); last_space = 0; }
   }
   if(b.n >= max && max > 3) {
     if(!b.p) return xstrdup("");
@@ -290,23 +290,24 @@ static char *flatten_clip(const char *s, size_t max) {
   return b.p ? b.p : xstrdup("");
 }
 
-static char *output_tail_dup(const char *s, int max_lines, size_t max_chars) {
+static char *output_tail_dup(const char *s, size_t max_chars) {
   if(!s || !*s) return 0;
-  const char *lines[3] = {0, 0, 0};
+  typedef struct { const char *s; size_t n; } SLICE;
+  SLICE lines[3];
   int n = 0;
   const char *p = s;
   while(*p) {
     const char *nl = strchr(p, '\n');
     size_t ll = nl ? (size_t)(nl - p) : strlen(p);
-    while(ll && (p[ll - 1] == '\r' || p[ll - 1] == ' ' || p[ll - 1] == '\t')) ll--;
     size_t start = 0;
     while(start < ll && (p[start] == ' ' || p[start] == '\t')) start++;
-    if(ll > start) {
-      if(n < max_lines) { lines[n++] = p + start; }
-      else {
-        lines[0] = lines[1]; lines[1] = lines[2]; lines[2] = p + start;
-      }
-      /* Store lengths separately below via re-scan is awkward; keep last lines by pointers and lengths. */
+    size_t end = ll;
+    while(end > start && (p[end - 1] == '\r' || p[end - 1] == ' ' || p[end - 1] == '\t')) end--;
+    if(end > start) {
+      if(n == 3) { lines[0] = lines[1]; lines[1] = lines[2]; n = 2; }
+      lines[n].s = p + start;
+      lines[n].n = end - start;
+      n++;
     }
     if(!nl) break;
     p = nl + 1;
@@ -314,12 +315,8 @@ static char *output_tail_dup(const char *s, int max_lines, size_t max_chars) {
   if(!n) return 0;
   BUF b; bg(&b);
   for(int i = 0; i < n; i++) {
-    const char *ln = lines[i];
-    const char *nl = strchr(ln, '\n');
-    size_t ll = nl ? (size_t)(nl - ln) : strlen(ln);
-    while(ll && (ln[ll - 1] == '\r' || ln[ll - 1] == ' ' || ln[ll - 1] == '\t')) ll--;
     if(b.n) ba(&b, "\n", 1);
-    ba(&b, ln, ll);
+    ba(&b, lines[i].s, lines[i].n);
   }
   if(b.n > max_chars) {
     size_t start = b.n - max_chars;
@@ -334,12 +331,16 @@ static char *output_tail_dup(const char *s, int max_lines, size_t max_chars) {
 
 static int result_is_error(const char *s) {
   if(!s) return 0;
-  if(!strncmp(s, "Could not ", 10)) return 1;
-  if(!strncmp(s, "edit:", 5) || !strncmp(s, "define_tool:", 12)) return 1;
-  if(!strncmp(s, "bash:", 5) || !strncmp(s, "read:", 5) || !strncmp(s, "grep:", 5)) return 1;
-  if(!strncmp(s, "find:", 5) || !strncmp(s, "ls:", 3) || !strncmp(s, "codemode:", 9)) return 1;
-  if(!strncmp(s, "Custom tool", 11) || !strncmp(s, "Script failed", 13)) return 1;
-  if(!strncmp(s, "Unknown tool", 12) || !strncmp(s, "error:", 6) || !strncmp(s, "tool call", 9)) return 1;
+  static const char *const prefixes[] = {
+    "Could not ", "edit:", "define_tool:", "bash:", "read:", "grep:", "find:", "ls:",
+    "codemode:", "Custom tool", "Script failed", "Script error:", "Script timed out",
+    "Unknown tool", "error:", "tool call",
+    "Path not found:", "Not a directory:", "Cannot read directory:", "Invalid regex:",
+    "recall:", "No compacted history",
+    "MCP error", "MCP call", "MCP tool not found", "MCP server", NULL
+  };
+  for(int i = 0; prefixes[i]; i++)
+    if(!strncmp(s, prefixes[i], strlen(prefixes[i]))) return 1;
   if(strstr(s, "Command exited with code") || strstr(s, "Command timed out") || strstr(s, "Command interrupted")) return 1;
   return 0;
 }
@@ -476,7 +477,7 @@ static char *build_summary(json_object *ms, size_t len, size_t boundary, size_t 
         free(flat);
         char *tail = 0;
         if(!strcmp(name, "bash") && r && r->content && !r->error)
-          tail = output_tail_dup(r->content, 3, MAX_ACTION_CHARS);
+          tail = output_tail_dup(r->content, MAX_ACTION_CHARS);
         acts[nacts].text = line.p ? line.p : xstrdup("");
         acts[nacts].tail = tail;
         acts[nacts].locator = r ? r->index : (int)i;
@@ -1024,9 +1025,10 @@ int tuck_recall_tool(json_object *args, TOOLRES *res) {
     }
     BUF txt; bg(&txt);
     message_readable(&txt, m);
-    char *pos = ci_strstr(txt.p ? txt.p : "", query);
+    const char *tp = txt.p ? txt.p : "";
+    char *pos = ci_strstr(tp, query);
     if(pos) {
-      size_t at = (size_t)(pos - txt.p);
+      size_t at = (size_t)(pos - tp);
       size_t start = at > 120 ? at - 120 : 0;
       size_t avail = txt.n - start;
       size_t take = avail > 600 ? 600 : avail;
@@ -1035,7 +1037,7 @@ int tuck_recall_tool(json_object *args, TOOLRES *res) {
       if(out.n < (size_t)limit) {
         size_t left = (size_t)limit - out.n;
         if(take > left) take = left;
-        ba(&out, txt.p + start, take);
+        ba(&out, tp + start, take);
       }
       hits++;
     }

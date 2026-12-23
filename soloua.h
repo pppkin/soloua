@@ -52,6 +52,9 @@ void read_fd_until(int fd, BUF *b, double deadline, int *status);
 
 /* Filesystem helpers */
 int mkdir_p(const char *path);
+char *config_dir(void);
+char *find_git_root(const char *cwd);
+void strip_trailing_slashes(char *path);
 char *read_file_all(const char *path, size_t *len_out, int *err_out);
 int write_file_all(const char *path, const char *data, size_t len, int mkparents);
 int path_exists(const char *path);

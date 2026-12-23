@@ -286,7 +286,7 @@ static json_object *lua2json(L2J *st, int idx) {
         kvs[nkv].val = v;
         nkv++;
       }
-      qsort(kvs, nkv, sizeof *kvs, kv_cmp);
+      if(nkv > 1) qsort(kvs, nkv, sizeof *kvs, kv_cmp);
       json_object *obj = json_object_new_object();
       for(size_t i = 0; i < nkv; i++) {
         json_object_object_add(obj, kvs[i].key, kvs[i].val);
@@ -1182,7 +1182,10 @@ static void sandbox_child(const char *code, json_object *args, const char *chunk
     int lstatus = luaL_loadbuffer(L, code, strlen(code), chunkname);
     if(lstatus != 0) {
       const char *m = lua_tostring(L, -1);
-      error = xstrdup(m ? m : "syntax error");
+      BUF eb; bg(&eb);
+      bs(&eb, m && *m ? m : "syntax error");
+      bs(&eb, "\nHint: scripts are Lua 5.1 (LuaJIT), not Python or Lua 5.2+; use bit.* for bitwise ops, unpack not table.unpack, .. for concat, ~= for inequality, and 1-based tables.");
+      error = eb.p ? eb.p : xstrdup("syntax error");
     } else {
       lua_pushvalue(L, env);
       lua_setfenv(L, -2);

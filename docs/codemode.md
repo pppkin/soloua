@@ -4,6 +4,19 @@
 
 Soloua uses LuaJIT (Lua 5.1 + the `bit` library) as the language, with synchronous tool calls. This document describes the concrete interface.
 
+## Lua 5.1 syntax
+
+Scripts are Lua 5.1, not Python, JavaScript, or Lua 5.2/5.3/5.4:
+
+- Bitwise operators (`&`, `|`, `~`, `<<`, `>>`) do not exist; use `bit.band`, `bit.bor`, `bit.bxor`, `bit.bnot`, `bit.lshift`, `bit.rshift`, and `bit.arshift`.
+- `/` is the only division operator; there is no `//` integer division.
+- Table unpacking is the global `unpack(t, i, j)`; `table.unpack` is `nil`.
+- No `goto`, `table.move`, `math.type`, `utf8`, or `string.pack`.
+- Arrays are 1-based (`#t`, `ipairs`, `t[1]`); use `~=` for inequality, `..` for concatenation, and `nil`/`true`/`false` (not `None`/`True`/`False`/`null`).
+- String formatting is `string.format`; method calls use `:`.
+
+A syntax error is reported as `Script error:`; the exact LuaJIT error message is kept so the model can fix the script.
+
 ## Input and options line
 
 Tool parameters:

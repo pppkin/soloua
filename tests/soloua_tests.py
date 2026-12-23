@@ -821,6 +821,44 @@ def test_session_persistence_and_clear():
 # Basic tools
 # ---------------------------------------------------------------------------
 
+def test_repl_multiline_continuation():
+    r = run([{"role": "assistant", "content": "ok"}], args=[], input_text="line one\\\nline two\n/quit\n")
+    users = [m.get("content") for m in last_request_messages(r) if m.get("role") == "user"]
+    check(users and users[-1] == "line one\nline two",
+          "backslash continuation joins lines with a newline", repr(users))
+
+
+def test_temperature_validation():
+    srv = Server([])
+    r = run(None, args=[], server=srv,
+            input_text="/temperature 0.5\n/temperature nan\n/temperature abc\n/temperature 0.5junk\n/temperature\n/quit\n",
+            env={"SOLOUA_TEMP": None})
+    srv.close()
+    contains(r["out"], "temperature = 0.5", "/temperature accepts a valid number")
+    contains(r["out"], "0.5\n", "/temperature keeps the last valid value", r["out"])
+    contains(r["err"], 'invalid temperature "nan"', "/temperature rejects nan")
+    contains(r["err"], 'invalid temperature "abc"', "/temperature rejects non-numbers")
+    contains(r["err"], 'invalid temperature "0.5junk"', "/temperature rejects trailing junk")
+    check(session(r).get("temperature") == 0.5, "valid temperature persisted",
+          str(session(r).get("temperature")))
+    r2 = run(None, args=[], server=Server([]), input_text="/temperature\n/quit\n",
+             env={"SOLOUA_TEMP": "nan"})
+    r2["server"].close()
+    contains(r2["err"], 'invalid temperature "nan"', "config temperature rejects nan")
+    contains(r2["out"], "0.7\n", "invalid temperature keeps the default", r2["out"])
+
+
+def test_compaction_marks_failed_actions():
+    srv = Server([tool_call("ls", {"path": "nope"}, "l1"),
+                  {"role": "assistant", "content": "after failure"},
+                  {"role": "assistant", "content": "D" * 12000}])
+    r = run(None, args=[], server=srv, input_text="first task\nsecond task\n/compact\n/quit\n",
+            env={"SOLOUA_CONTEXT_WINDOW": "8000", "SOLOUA_RESERVE_TOKENS": "0", "SOLOUA_CUT_AT": "1"})
+    srv.close()
+    summary = session(r).get("compaction", {}).get("summary", "")
+    contains(summary, 'ls: {"path":"nope"} (failed)', "summary marks failed tool actions", summary[:1000])
+
+
 def test_basic_tools_direct():
     calls = [
         ("write", {"path": "dir/a.txt", "content": "one\ntwo\nthree\n"}),
@@ -1004,6 +1042,18 @@ def test_codemode_core():
     # multiple top-level returns
     r = cm('return "a", {b=2}')
     check("==> text 1/2 <==\na" in r["result"] and '{"b":2}' in r["result"], "multiple returns become text items")
+    # Prompt and schema explicitly tell the model to write Lua 5.1 (LuaJIT).
+    r = cm('local u = {unpack({1,2})}; return {u=u, b=bit.band(6,3)}')
+    contains(r["result"], '"u":[1,2]', "global unpack works (Lua 5.1)")
+    req = r["requests"][0]
+    contains(req["messages"][0]["content"], "Write Lua 5.1 (LuaJIT) code",
+             "system prompt requires Lua 5.1")
+    tools = {t["function"]["name"]: t["function"] for t in req.get("tools", [])}
+    contains(tools["codemode"]["description"], "Lua 5.1", "codemode description states Lua 5.1")
+    contains(tools["codemode"]["parameters"]["properties"]["code"]["description"], "Lua 5.1",
+             "codemode code parameter states Lua 5.1")
+    contains(tools["define_tool"]["parameters"]["properties"]["code"]["description"], "Lua 5.1",
+             "define_tool code parameter states Lua 5.1")
     # exit stops script and keeps partial output
     r = cm('text("before"); exit(); text("after"); return "no"')
     contains(r["result"], "Script completed", "exit() completes successfully")
@@ -1173,6 +1223,11 @@ def test_codemode_errors_and_failures():
     r = cm("this is not lua")
     contains(r["result"], "Script failed", "syntax error fails script")
     contains(r["result"], "Script error:", "syntax error has Script error")
+    contains(r["result"], "Hint: scripts are Lua 5.1 (LuaJIT)", "syntax error hints Lua 5.1")
+    # Lua 5.3 integer division is not Lua 5.1
+    r = cm("return 7 // 2")
+    contains(r["result"], "Script failed", "Lua 5.3 // is rejected")
+    contains(r["result"], "Hint: scripts are Lua 5.1 (LuaJIT)", "// error hints Lua 5.1")
     # partial output kept on error + tool call summary
     r = cm('text("partial"); local x = tools.read({path="nope"})')
     res = r["result"]
@@ -1545,6 +1600,8 @@ def main():
         test_default_endpoint_placeholder,
         test_config_file_all_settings,
         test_models_and_repl_commands,
+        test_repl_multiline_continuation,
+        test_temperature_validation,
         test_model_and_reasoning_commands,
         test_repl_command_completion,
         test_session_name_and_no_generic_params,
@@ -1572,6 +1629,7 @@ def main():
         test_malformed_and_dead_rounds,
         test_context_config_and_api,
         test_compaction_and_recall,
+        test_compaction_marks_failed_actions,
         test_resume_compacted_session_recall,
         test_manual_compact_and_clear,
         test_interrupts,

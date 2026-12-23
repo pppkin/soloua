@@ -129,9 +129,11 @@ soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
   接着写下一行
 ```
 
+行尾反斜杠会把下一行用换行符连接起来。
+
 - `/model [id]` 查看或切换当前会话使用的模型；切换后下一次请求立即生效，自动 context_window 会重新按新模型探测，对话历史保留。
 - `/reasoning [level]` 查看或设置 `reasoning_effort`（服务端支持的值，如 `minimal`、`low`、`medium`、`high`）；它是 `/reasoning_effort` 的别名。
-- `/temperature [value]` 查看或设置采样温度，随请求发送给 endpoint。
+- `/temperature [value]` 查看或设置采样温度，随请求发送给 endpoint；非数字或非有限值会被拒绝并给出提示。
 - `/name [name]` 查看或设置 session 的显示名称，保存在 `.soloua_sess.json` 的 `name` 字段中，不会发送给 endpoint；`/new` 和 `/clear` 会清除旧名称。
 - `/new [name]`、`/resume [id|name]`、`/fork [name]` 和 `/export [path]` 管理 session；每个 session 除当前 `.soloua_sess.json` 外还会镜像保存在 `.soloua_sessions/<session_id>.json`。`/resume` 不带参数时列出所有 session，恢复成功后会显示 session id/名称以及最后一轮用户消息和 assistant 回复的最后几行；`/fork` 生成新的 session_id 并沿用当前消息、工具和设置；`/export` 按扩展名写出 `.json`、`.md`，否则写出独立 HTML。
 - `/usage` 显示当前 session 累计的 `requests`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`（保存在会话的 `usage` 字段，不发送给 endpoint；`/new` 和 `/clear` 会重置）。
@@ -236,7 +238,7 @@ Soloua 内置确定性的上下文压缩（不调用模型）：
 
 ## LuaJIT codemode
 
-`codemode` 的 `code` 参数是**原始 Lua 源码**（不是代码围栏、不是 JSON 字符串再套一层脚本）。它作为 Lua chunk 执行，顶层 `return` 直接把值作为输出。
+`codemode` 的 `code` 参数是**原始 Lua 5.1 (LuaJIT) 源码**（不是代码围栏、不是 JSON 字符串再套一层脚本，也不是 Python 或 Lua 5.2+）。系统提示和工具 schema 明确写出 Lua 5.1 规则（没有 `//`、`&`、`|`、`~`、`<<`、`>>`、`goto`、`table.unpack`；用 `bit.*` 与全局 `unpack`），语法错误也会附带一条简短的 Lua 5.1 提示。它作为 Lua chunk 执行，顶层 `return` 直接把值作为输出。
 
 ```lua
 -- 示例：读文件、筛选、只把汇总返回给模型
@@ -310,3 +312,7 @@ make test
 - [Solo-C](https://github.com/luxferre/solo-c)（Luxferre，public domain）：单文件 coding agent、readline REPL、fork+curl provider shim、会话与 Ctrl-C 处理的设计来源。
 - [pi](https://github.com/earendil-works/pi)（earendil-works）：codemode 的工具桥接、选项行、输出格式、发现接口、store 与限制哲学。
 - [LuaJIT](https://luajit.org/)（Mike Pall）：嵌入式 Lua 运行时。
+
+## 许可协议
+
+Soloua 以 GNU General Public License v3.0（GPLv3）发布，详见 [`LICENSE`](LICENSE)。
