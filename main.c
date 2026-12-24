@@ -1194,7 +1194,18 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
 /* ------------------------------------------------------------------------- */
 /* Agent loop                                                                */
 
+static void turn_end(double t0, int reqs, long long pt, long long ct, long long tt) {
+  if(reqs)
+    printf("%s--- turn: %.2fs, %d reqs, tokens: %lld (prompt %lld, completion %lld)%s\n",
+           CLR ? GRY : "", now_mono() - t0, reqs, tt, pt, ct, CLR ? OF : "");
+  else printf("%s--- turn: %.2fs%s\n", CLR ? GRY : "", now_mono() - t0, CLR ? OF : "");
+  fflush(stdout);
+}
+
 static int ask(const char *in) {
+  double t0 = now_mono();
+  int treq = 0;
+  long long tpt = 0, tct = 0, ttt = 0;
   json_object *ms, *d, *p, *ch, *m, *as, *tc, *u;
   const char *raw, *co, *rs, *rc2, *mn;
   int dead_rounds = 0;
@@ -1222,23 +1233,30 @@ static int ask(const char *in) {
     fflush(stdout);
     if(IN) {
       puts("interrupted");
+      turn_end(t0, treq, tpt, tct, ttt);
       if(p) json_object_put(p);
       if(d) json_object_put(d);
       return 130;
     }
     if(!provider_check(d, "POST", "/chat/completions")) {
+      turn_end(t0, treq, tpt, tct, ttt);
       if(p) json_object_put(p);
       if(d) json_object_put(d);
       return 1;
     }
     if(!p || json_object_get_type(p) != json_type_object || !m || json_object_get_type(m) != json_type_object) {
       provider_error_msg("POST", "/chat/completions", "invalid response", raw);
+      turn_end(t0, treq, tpt, tct, ttt);
       if(p) json_object_put(p);
       if(d) json_object_put(d);
       return 1;
     }
     u = G(p, "usage");
-    if(u && json_object_get_type(u) == json_type_object) record_usage(u);
+    if(u && json_object_get_type(u) == json_type_object) {
+      long long q = jll(u, "prompt_tokens"), c = jll(u, "completion_tokens"), t = jll(u, "total_tokens");
+      record_usage(u);
+      treq++; tpt += q; tct += c; ttt += t ? t : q + c;
+    }
     rs = GS(m, "reasoning");
     if(!rs) rs = GS(m, "reasoning_content");
     if(rs && *rs)
@@ -1263,10 +1281,11 @@ static int ask(const char *in) {
       int r = execute_tool_calls(tc, &ran);
       if(p) json_object_put(p);
       if(d) json_object_put(d);
-      if(r) return r;
+      if(r) { turn_end(t0, treq, tpt, tct, ttt); return r; }
       if(ran > 0) dead_rounds = 0;
       else if(++dead_rounds >= 3) {
         puts("no valid tool call in three consecutive rounds, stopping the turn");
+        turn_end(t0, treq, tpt, tct, ttt);
         return 1;
       }
       continue;
@@ -1276,6 +1295,7 @@ static int ask(const char *in) {
       printf("%s--- [%s] tokens: %lld (prompt %lld, completion %lld)%s\n", CLR ? GRY : "", mn ? mn : "?",
              jll(u, "total_tokens"), jll(u, "prompt_tokens"), jll(u, "completion_tokens"), CLR ? OF : "");
     else printf("%s--- [%s]%s\n", CLR ? GRY : "", mn ? mn : "?", CLR ? OF : "");
+    turn_end(t0, treq, tpt, tct, ttt);
     fflush(stdout);
     if(p) json_object_put(p);
     if(d) json_object_put(d);
