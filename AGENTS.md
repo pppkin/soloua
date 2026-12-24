@@ -33,3 +33,4 @@ make test     # mock provider, no network/API key required
 - Custom tools are session state: persist them in `.soloua_sess.json` (`custom_tools`), never send definitions to the provider, refresh schema/system prompt on change, and keep them across `/clear`.
 - Keep documentation and code comments in English. Update `README.md`, `README.zh.md` (Chinese README), `docs/codemode.md`, and tests together with user-visible behavior changes.
 - Never commit `.soloua_sess.json` or generated artifacts; leave the build/test result verifiable.
+- Release tags always use a `v` prefix (`v0.1.0`, `v0.1.1`), never bare version numbers.
