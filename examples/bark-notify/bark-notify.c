@@ -14,7 +14,6 @@
   Config lookup:
     1. $SOLOUA_BARK_CONFIG
     2. <config dir>/bark-notify.json (default ~/.config/soloua/)
-    3. ~/.pi/agent/bark-notify.json (pi fallback)
 
   Supported fields: enabled, server, key, group, minRunSeconds, onSettled,
   showProject. delaySeconds/onQuestion/timeSensitive from the pi config are
@@ -150,19 +149,6 @@ static void load_config(CFG *c) {
     dir = soloua_config_dir();
     path = dir ? join_path(dir, "bark-notify.json") : 0;
     f = open_existing(path);
-    if(!f && home && *home) {
-      char *pibase = join_path(home, ".pi/agent");
-      if(pibase) {
-        pi_path = join_path(pibase, "bark-notify.json");
-        free(pibase);
-        f = open_existing(pi_path);
-        if(f) {
-          free(path);
-          path = pi_path;
-          pi_path = 0;
-        }
-      }
-    }
   }
   free(dir);
   free(pi_path);
