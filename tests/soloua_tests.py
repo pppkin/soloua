@@ -816,6 +816,8 @@ def test_usage_and_session_management():
     contains(r["out"], "total_tokens = 15", "/usage reports accumulated total tokens")
     contains(r["out"], "prompt_tokens = 10", "/usage reports prompt tokens")
     contains(r["out"], "completion_tokens = 5", "/usage reports completion tokens")
+    contains(r["out"], "--- [mock/model] turn: ", "turn summary includes model")
+    check(r["out"].count("tokens:") == 1, "turn summary prints tokens once", r["out"])
     s = session(r)
     check(s.get("usage", {}).get("total_tokens") == 15, "usage persisted in session",
           str(s.get("usage")))

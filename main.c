@@ -1197,11 +1197,13 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
 /* ------------------------------------------------------------------------- */
 /* Agent loop                                                                */
 
-static void turn_end(double t0, int reqs, long long pt, long long ct, long long tt) {
+static void turn_end(double t0, int reqs, long long pt, long long ct, long long tt, const char *model) {
+  char tag[160] = "";
+  if(model && *model) snprintf(tag, sizeof tag, "[%s] ", model);
   if(reqs)
-    printf("%s--- turn: %.2fs, %d reqs, tokens: %lld (prompt %lld, completion %lld)%s\n",
-           CLR ? GRY : "", now_mono() - t0, reqs, tt, pt, ct, CLR ? OF : "");
-  else printf("%s--- turn: %.2fs%s\n", CLR ? GRY : "", now_mono() - t0, CLR ? OF : "");
+    printf("%s--- %sturn: %.2fs, %d reqs, tokens: %lld (prompt %lld, completion %lld)%s\n",
+           CLR ? GRY : "", tag, now_mono() - t0, reqs, tt, pt, ct, CLR ? OF : "");
+  else printf("%s--- %sturn: %.2fs%s\n", CLR ? GRY : "", tag, now_mono() - t0, CLR ? OF : "");
   fflush(stdout);
 }
 
@@ -1209,6 +1211,7 @@ static int ask(const char *in) {
   double t0 = now_mono();
   int treq = 0, dead_rounds = 0, rc = 0;
   long long tpt = 0, tct = 0, ttt = 0;
+  char model[128] = "";
   char *last_reply = 0;
   json_object *ms = G(SSN, "messages");
   if(!ms) return 1;
@@ -1291,15 +1294,12 @@ static int ask(const char *in) {
       continue;
     }
     const char *mn = GS(p, "model");
-    if(u && json_object_get_type(u) == json_type_object)
-      printf("%s--- [%s] tokens: %lld (prompt %lld, completion %lld)%s\n", CLR ? GRY : "", mn ? mn : "?",
-             jll(u, "total_tokens"), jll(u, "prompt_tokens"), jll(u, "completion_tokens"), CLR ? OF : "");
-    else printf("%s--- [%s]%s\n", CLR ? GRY : "", mn ? mn : "?", CLR ? OF : "");
+    if(mn) snprintf(model, sizeof model, "%s", mn);
     json_object_put(p);
     json_object_put(d);
     break;
   }
-  turn_end(t0, treq, tpt, tct, ttt);
+  turn_end(t0, treq, tpt, tct, ttt, model);
   plugin_turn_end_hook(rc == 0 ? "ok" : (rc == 130 ? "interrupted" : "error"),
                        last_reply ? last_reply : "",
                        (long long)((now_mono() - t0) * 1000.0));
