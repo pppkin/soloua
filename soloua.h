@@ -6,7 +6,7 @@
 #ifndef SOLOUA_H
 #define SOLOUA_H
 
-#define SOLOUA_VERSION "0.1.0"
+#define SOLOUA_VERSION "0.1.1"
 
 #define _GNU_SOURCE
 #include <stdio.h>

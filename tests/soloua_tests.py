@@ -325,7 +325,7 @@ def test_client_identity_headers():
     check(len(r["requests"]) == 2, "tool loop sends two requests", str(len(r["requests"])))
     h0, h1 = r["server"].post_headers[0], r["server"].post_headers[1]
     ua = h0.get("user-agent", "")
-    check(ua == "soloua/0.1.0", "User-Agent identifies client", ua)
+    check(ua == "soloua/0.1.1", "User-Agent identifies client", ua)
     check(not ua.lower().startswith("curl/"), "User-Agent is not libcurl default", ua)
     sid = h0.get("x-opencode-session")
     check(bool(sid), "x-opencode-session present", str(h0))
@@ -402,6 +402,33 @@ def test_startup_does_not_auto_resume():
     srv5.close()
     check(missing["rc"] == 1 and "no current session to resume" in missing["err"],
           "--resume without a current session fails clearly", missing)
+
+
+def test_empty_sessions_not_archived_or_listed():
+    d = make_workdir()
+    srv = Server([])
+    r = run(None, args=[], server=srv, workdir=d, input_text="/quit\n")
+    srv.close()
+    check(r["rc"] == 0, "unused startup exits 0", r)
+    store = os.path.join(d, ".soloua_sessions")
+    files = os.listdir(store) if os.path.isdir(store) else []
+    check(files == [], "unused startup session is not archived", str(files))
+
+    srv = Server([])
+    r2 = run(None, args=[], server=srv, workdir=d, input_text="/resume\n/quit\n")
+    srv.close()
+    contains(r2["out"], "(no sessions)", "/resume does not list unused sessions")
+    files = os.listdir(store) if os.path.isdir(store) else []
+    check(files == [], "listing sessions does not archive unused one", str(files))
+
+    srv = Server([{"role": "assistant", "content": "hi"}])
+    r3 = run(None, args=["-p", "hello topic"], server=srv, workdir=d)
+    srv.close()
+    check(r3["rc"] == 0, "used task exits 0", r3)
+    srv = Server([])
+    r4 = run(None, args=[], server=srv, workdir=d, input_text="/resume\n/quit\n")
+    srv.close()
+    contains(r4["out"], "hello topic", "/resume lists used session summary")
 
 
 def test_client_header_config():
@@ -627,7 +654,7 @@ def test_cli_flags_and_errors():
     check(r["rc"] == 0 and "Usage: soloua [options]" in r["out"] and
           "-p, --prompt <text>" in r["out"], "--help documents flag-only CLI", r)
     r = run(None, args=["-V"], server=srv)
-    check(r["rc"] == 0 and r["out"].strip() == "soloua 0.1.0", "-V prints version", r)
+    check(r["rc"] == 0 and r["out"].strip() == "soloua 0.1.1", "-V prints version", r)
     srv.close()
 
     srv = Server([{"role": "assistant", "content": "long ok"}])
@@ -813,6 +840,8 @@ def test_usage_and_session_management():
              input_text="/resume\n/resume alpha\n/name\n/usage\n/quit\n")
     r3["server"].close()
     contains(r3["out"], old_id, "/resume lists session ids")
+    contains(r3["out"], time.strftime("%Y-%m-%d"), "/resume lists session dates")
+    contains(r3["out"], "hello", "/resume lists first-prompt summaries")
     contains(r3["out"], "Session resumed.", "/resume restores a session")
     contains(r3["out"], "first answer", "/resume prints last assistant reply")
     contains(r3["out"], "last user:", "/resume labels last user message")
@@ -2171,6 +2200,7 @@ def main():
         test_schemas_and_provider,
         test_client_identity_headers,
         test_startup_does_not_auto_resume,
+        test_empty_sessions_not_archived_or_listed,
         test_client_header_config,
         test_default_endpoint_placeholder,
         test_config_file_all_settings,

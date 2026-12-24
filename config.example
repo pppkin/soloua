@@ -45,7 +45,7 @@ tmpdir =
 
 # HTTP User-Agent header
 # Environment variable: SOLOUA_USER_AGENT
-user_agent = soloua/0.1.0
+user_agent = soloua/0.1.1
 
 # Header carrying the session ID (empty disables it)
 # Environment variable: SOLOUA_SESSION_HEADER

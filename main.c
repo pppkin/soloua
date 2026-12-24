@@ -70,9 +70,12 @@ static void record_usage(json_object *u);
 static void setstr(char **slot, const char *v) { free(*slot); *slot = xstrdup(v); }
 static void rtrim(char *s) { size_t n = strlen(s); while(n && isspace((unsigned char)s[n - 1])) s[--n] = 0; }
 static void oneline(char *dst, size_t n, const char *s, size_t max) {
+  size_t i = 0;
+  if(!n) return;
   if(max >= n) max = n - 1;
-  snprintf(dst, max + 1, "%s", s ? s : "");
-  for(char *p = dst; *p; p++) if(*p == '\n' || *p == '\r') *p = ' ';
+  for(; s && s[i] && i < max; i++)
+    dst[i] = (s[i] == '\n' || s[i] == '\r') ? ' ' : s[i];
+  dst[i] = 0;
 }
 static int header_text_ok(const char *s) {
   size_t n = strlen(s);
@@ -799,6 +802,18 @@ static char *request_body(void) {
 /* ------------------------------------------------------------------------- */
 /* Session                                                                   */
 
+static int session_has_conversation(json_object *o) {
+  json_object *ms = o ? G(o, "messages") : 0;
+  if(!ms || json_object_get_type(ms) != json_type_array) return 0;
+  for(size_t i = 0; i < json_object_array_length(ms); i++) {
+    json_object *m = json_object_array_get_idx(ms, (int)i);
+    if(!m || json_object_get_type(m) != json_type_object) continue;
+    const char *role = GS(m, "role");
+    if(role && (!strcmp(role, "user") || !strcmp(role, "assistant"))) return 1;
+  }
+  return 0;
+}
+
 void session_save(void) {
   FILE *f;
   const char *j, *sid;
@@ -807,7 +822,7 @@ void session_save(void) {
   if(!j) return;
   if((f = fopen(SF, "w"))) { fputs(j, f); fclose(f); }
   sid = GS(SSN, "session_id");
-  if(SDIR && *SDIR && sid && *sid) {
+  if(SDIR && *SDIR && sid && *sid && session_has_conversation(SSN)) {
     char *mp = malloc(strlen(SDIR) + strlen(sid) + 8);
     if(mp) {
       sprintf(mp, "%s/%s.json", SDIR, sid);
@@ -1804,53 +1819,91 @@ static void reset_current_session(const char *name) {
   session_save();
 }
 
-static int str_cmp_ptr(const void *a, const void *b) {
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
+typedef struct { char *file; time_t mtime; } SESS_ROW;
+
+static int sess_row_cmp(const void *a, const void *b) {
+  const SESS_ROW *x = a, *y = b;
+  if(x->mtime != y->mtime) return x->mtime < y->mtime ? 1 : -1;
+  return strcmp(x->file, y->file);
+}
+
+static void session_first_prompt(json_object *o, char *out, size_t n) {
+  out[0] = 0;
+  json_object *ms = G(o, "messages");
+  if(!ms || json_object_get_type(ms) != json_type_array) return;
+  const char *text = 0;
+  for(size_t i = 0; i < json_object_array_length(ms) && !text; i++) {
+    json_object *m = json_object_array_get_idx(ms, (int)i);
+    if(!m || json_object_get_type(m) != json_type_object) continue;
+    const char *role = GS(m, "role");
+    const char *content = GS(m, "content");
+    if(role && content && *content && !strcmp(role, "user")) text = content;
+  }
+  if(!text) return;
+  size_t max = n > 4 ? n - 4 : 0, len = strlen(text), take = len < max ? len : max;
+  if(len > take)
+    while(take > 0 && ((unsigned char)text[take] & 0xC0) == 0x80) take--;
+  if(take) oneline(out, n, text, take);
+  if(len > take && max) strcat(out, "...");
 }
 
 static void list_sessions(void) {
   if(!SDIR) { puts("(no sessions)"); return; }
   DIR *d = opendir(SDIR);
   if(!d) { puts("(no sessions)"); return; }
-  char **names = 0;
+  SESS_ROW *rows = 0;
   int n = 0, c = 0;
   struct dirent *e;
   while((e = readdir(d))) {
     size_t l = strlen(e->d_name);
     if(l < 6 || strcmp(e->d_name + l - 5, ".json")) continue;
-    if(n == c) { c = c ? c * 2 : 16; names = realloc(names, (size_t)c * sizeof *names); }
-    names[n++] = xstrdup(e->d_name);
+    if(n == c) { c = c ? c * 2 : 16; rows = realloc(rows, (size_t)c * sizeof *rows); }
+    char *path = path_join(SDIR, e->d_name);
+    struct stat st;
+    time_t mt = path && stat(path, &st) == 0 ? st.st_mtime : 0;
+    free(path);
+    rows[n].file = xstrdup(e->d_name);
+    rows[n].mtime = mt;
+    n++;
   }
   closedir(d);
-  if(n > 1) qsort(names, (size_t)n, sizeof *names, str_cmp_ptr);
+  if(n > 1) qsort(rows, (size_t)n, sizeof *rows, sess_row_cmp);
   int shown = 0;
   for(int i = 0; i < n; i++) {
-    char *path = path_join(SDIR, names[i]);
+    char *path = path_join(SDIR, rows[i].file);
     size_t len = 0; int err = 0;
     char *data = read_file_all(path, &len, &err);
     if(data) {
       json_object *o = json_tokener_parse(data);
       json_object *ms = o ? G(o, "messages") : 0;
-      if(o && ms && json_object_get_type(ms) == json_type_array) {
+      if(o && ms && json_object_get_type(ms) == json_type_array && session_has_conversation(o)) {
+        char date[32] = "-";
+        struct tm tmv;
+        if(rows[i].mtime && localtime_r(&rows[i].mtime, &tmv))
+          strftime(date, sizeof date, "%Y-%m-%d %H:%M", &tmv);
+        char summary[96];
+        session_first_prompt(o, summary, sizeof summary);
         const char *sid = GS(o, "session_id");
         const char *nm = GS(o, "name");
+        char *tmp = 0;
         if(!sid || !*sid) {
-          size_t bl = strlen(names[i]);
-          char *tmp = xstrndup(names[i], bl - 5);
-          printf("%s\t%s\t%d messages\n", tmp, (nm && *nm) ? nm : "-", (int)json_object_array_length(ms));
-          free(tmp);
-        } else {
-          printf("%s\t%s\t%d messages\n", sid, (nm && *nm) ? nm : "-", (int)json_object_array_length(ms));
+          size_t bl = strlen(rows[i].file);
+          tmp = xstrndup(rows[i].file, bl - 5);
+          sid = tmp;
         }
+        printf("%s\t%s\t%s\t%d messages\t%s\n", date, sid,
+               (nm && *nm) ? nm : "-", (int)json_object_array_length(ms),
+               *summary ? summary : "-");
+        free(tmp);
         shown++;
       }
       if(o) json_object_put(o);
       free(data);
     }
     free(path);
-    free(names[i]);
+    free(rows[i].file);
   }
-  free(names);
+  free(rows);
   if(!shown) puts("(no sessions)");
 }
 

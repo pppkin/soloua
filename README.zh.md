@@ -94,14 +94,14 @@ soloua -p '!make test'   # 直接执行 shell，退出码就是命令退出码
 | `SOLOUA_CONTEXT_WINDOW` | 模型上下文窗口（tokens，或 `64k` 形式；`auto` 从 `/models` 获取，失败回退 128000） | 配置文件/auto |
 | `SOLOUA_RESERVE_TOKENS` | 为回复预留的 tokens | `16384` |
 | `SOLOUA_CUT_AT` | 压缩触发比例（0 < cut_at <= 1） | `1.0` |
-| `SOLOUA_USER_AGENT` | 请求的 `User-Agent`，用于自报客户端身份 | `soloua/0.1.0` |
+| `SOLOUA_USER_AGENT` | 请求的 `User-Agent`，用于自报客户端身份 | `soloua/0.1.1` |
 | `SOLOUA_SESSION_HEADER` | 承载稳定会话 ID 的请求头名；设为空字符串禁用 | `x-opencode-session` |
 
 所有常规设置都可以写在配置文件里（默认 `~/.config/soloua/config`，或由 `SOLOUA_CONFIG` 指定），包括 `endpoint`、`api_key`、`model`、`reasoning_effort`、`temperature`、`timeout`、`system_prompt`、`tmpdir`、`user_agent`、`session_header`、`context_window`、`reserve_tokens`、`cut_at`、`shell`、`no_color`。可复制模板 [`config.example`](config.example) 由 `soloua -c init` 生成；运行 `soloua -c schema` / `soloua -c show`（或 REPL 中的 `/config`）即可查看编译后的程序自己的 schema 和当前生效值。同名环境变量（以及 `NO_COLOR` / `SHELL` / `TMPDIR`）用于覆盖配置文件。完整参考见 [`docs/config.md`](docs/config.md)。
 
 启动时通过配置文件或环境变量显式设置的 `model` / `temperature` / `reasoning_effort` 会覆盖会话文件里的对应值；否则会话文件里的设置优先。`/endpoint`、`/api_key` 只改当前进程。
 
-每个会话在 `.soloua_sess.json` 中保存一个稳定的 `session_id`（UUID），请求时通过 `x-opencode-session` 头发送（同时作用于 `/chat/completions` 和 `/models` 等 provider 请求）；它不会出现在请求体里。显式恢复同一会话时 ID 不变；普通启动总会生成新的 ID；`/clear` 开始新对话时轮换新 ID。请求 `User-Agent` 默认为 `soloua/0.1.0`（不是 libcurl 默认值），两者都可在配置文件或环境变量中设置。
+每个会话在 `.soloua_sess.json` 中保存一个稳定的 `session_id`（UUID），请求时通过 `x-opencode-session` 头发送（同时作用于 `/chat/completions` 和 `/models` 等 provider 请求）；它不会出现在请求体里。显式恢复同一会话时 ID 不变；普通启动总会生成新的 ID；`/clear` 开始新对话时轮换新 ID。请求 `User-Agent` 默认为 `soloua/0.1.1`（不是 libcurl 默认值），两者都可在配置文件或环境变量中设置。
 
 ### REPL 与命令
 
@@ -136,7 +136,7 @@ soloua -p '!make test'   # 直接执行 shell，退出码就是命令退出码
 - `/reasoning [level]` 查看或设置 `reasoning_effort`（服务端支持的值，如 `minimal`、`low`、`medium`、`high`）；它是 `/reasoning_effort` 的别名。
 - `/temperature [value]` 查看或设置采样温度，随请求发送给 endpoint；非数字或非有限值会被拒绝并给出提示。
 - `/name [name]` 查看或设置 session 的显示名称，保存在 `.soloua_sess.json` 的 `name` 字段中，不会发送给 endpoint；`/new` 和 `/clear` 会清除旧名称。
-- `/new [name]`、`/resume [id|name]`、`/fork [name]` 和 `/export [path]` 管理 session；每个 session 除当前 `.soloua_sess.json` 外还会镜像保存在 `.soloua_sessions/<session_id>.json`。`/resume` 不带参数时列出所有 session，恢复成功后会显示 session id/名称以及最后一轮用户消息和 assistant 回复的最后几行；`/fork` 生成新的 session_id 并沿用当前消息、工具和设置；`/export` 按扩展名写出 `.json`、`.md`，否则写出独立 HTML。
+- `/new [name]`、`/resume [id|name]`、`/fork [name]` 和 `/export [path]` 管理 session；每个 session 除当前 `.soloua_sess.json` 外还会镜像保存在 `.soloua_sessions/<session_id>.json`。`/resume` 不带参数时按最近修改时间列出所有 session，包含日期时间、session id、显示名称、消息数和首条用户消息的一行摘要（尚未产生 user/assistant 消息的空 session 不会归档也不会列出）；恢复成功后会显示 session id/名称以及最后一轮用户消息和 assistant 回复的最后几行；`/fork` 生成新的 session_id 并沿用当前消息、工具和设置；`/export` 按扩展名写出 `.json`、`.md`，否则写出独立 HTML。
 - `/usage` 显示当前 session 累计的 `requests`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`（保存在会话的 `usage` 字段，不发送给 endpoint；`/new` 和 `/clear` 会重置）。
 - 不支持任意 `/参数` 设置；未知斜杠命令会输出 `unknown command: ...`。
 - 启动时会把环境块注入内置 system prompt：`cwd`、`OS`、当前 shell、日期和 git root；并自动读取配置目录的 `AGENTS.md`（默认 `~/.config/soloua/AGENTS.md`）以及 git root 到当前目录各层的 `AGENTS.md`（没有时回退 `CLAUDE.md`）。单文件最多 32KB、总预算 64KB。设置 `system_prompt` / `SOLOUA_SYSPROMPT` 完全替换内置 prompt 时不会注入这些内容。详见 [`docs/instructions.md`](docs/instructions.md)。
