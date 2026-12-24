@@ -13,7 +13,7 @@
 一个 C99 编写的极简 coding agent：readline REPL、OpenAI-compatible chat provider、内置工具，以及一个 LuaJIT codemode 沙盒。在 codemode 中，模型写一小段 Lua 脚本，在沙盒里组合工具调用、筛选大输出，只有脚本的结果回到对话上下文。
 
 - 单个 C99 二进制，链接 `libcurl`、`json-c`、`readline`、`LuaJIT`；没有框架、运行时依赖管理或守护进程。
-- readline REPL，支持斜杠命令和 Tab 补全；也可把一个任务作为参数传入，跑完一次就退出（非交互）。
+- readline REPL，支持斜杠命令和 Tab 补全；`-p/--prompt` 运行一个任务后退出（非交互）。
 - OpenAI-compatible chat-completions provider；会话保存在工作目录的 `.soloua_sess.json`。
 - 基础工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`。`read` 同时支持文本文件和图片附件（按内容识别 JPEG、非动图 PNG、GIF、WebP、BMP）。
 - 支持 Agent Skills（`SKILL.md` 自动发现、system prompt 注入名称/描述/路径、`/<skill>` 调用）和基于 stdio 或 Streamable HTTP 的 MCP servers（`mcp.json` 配置，工具以 `mcp__<server>__<tool>` 暴露给模型与 codemode）。
@@ -60,18 +60,18 @@ cp config.example ~/.config/soloua/config
 # export SOLOUA_API_KEY=your-key-here
 ```
 
-在你想让 agent 工作的目录启动。每次启动都会开始新 session，不会自动 resume 旧会话。当前会话保存在该目录的 `.soloua_sess.json`，旧会话归档在 `.soloua_sessions/<session_id>.json`；需要恢复时请显式使用 `/resume`（或 `soloua --resume` 恢复当前 `.soloua_sess.json`）。
+在你想让 agent 工作的目录启动。每次启动都会开始新 session，不会自动 resume 旧会话。当前会话保存在该目录的 `.soloua_sess.json`，旧会话归档在 `.soloua_sessions/<session_id>.json`；需要恢复时请显式使用 `/resume`（或 `soloua -r` 恢复当前 `.soloua_sess.json`）。
 
-也可以直接给一个任务参数，跑完一轮就退出（stdout 输出答案和进度，stderr 输出 banner，适合管道/脚本）：
+也可以用 `-p/--prompt` 传一个任务，跑完一轮就退出（stdout 输出答案和进度，stderr 输出 banner，适合管道/脚本）：
 
 ```sh
-soloua "列出所有 TODO，并修复简单的那些" | tee report.txt
-soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
+soloua -p "列出所有 TODO，并修复简单的那些" | tee report.txt
+soloua -p '!make test'   # 直接执行 shell，退出码就是命令退出码
 ```
 
 非交互模式退出码：`0` 成功，`1` 请求/模型失败，`130` Ctrl-C，`!cmd` 返回命令自己的退出码。
 
-命令行选项：`--help` / `-h` 打印用法和 REPL 命令列表后退出；`--version` / `-V` 打印版本后退出；`--resume` / `-r` 显式恢复当前 `.soloua_sess.json`，而不是开始新会话。配置本身是自描述的：`soloua config path` 显示读取顺序和加载状态，`soloua config schema` 列出所有键、类型、默认值和环境变量，`soloua config show` 显示当前生效值及来源（不显示 API key），`soloua config init` 打印带注释的配置模板。
+命令行选项使用标准开关，位置参数和未知选项都是错误。`-p` / `--prompt <text>` 运行一个任务后退出；`-r` / `--resume` 先恢复当前 `.soloua_sess.json`；`-c` / `--config <path|schema|show|init>` 执行配置命令；`-h` / `--help` 打印用法和 REPL 命令列表；`-V` / `--version` 打印版本。配置本身是自描述的：`soloua -c path` 显示读取顺序和加载状态，`soloua -c schema` 列出所有键、类型、默认值和环境变量，`soloua -c show` 显示当前生效值及来源（不显示 API key），`soloua -c init` 打印带注释的配置模板。
 
 ### 环境变量
 
@@ -96,7 +96,7 @@ soloua '!make test'      # 直接执行 shell，退出码就是命令退出码
 | `SOLOUA_USER_AGENT` | 请求的 `User-Agent`，用于自报客户端身份 | `soloua/1.0` |
 | `SOLOUA_SESSION_HEADER` | 承载稳定会话 ID 的请求头名；设为空字符串禁用 | `x-opencode-session` |
 
-所有常规设置都可以写在配置文件里（默认 `~/.config/soloua/config`，或由 `SOLOUA_CONFIG` 指定），包括 `endpoint`、`api_key`、`model`、`reasoning_effort`、`temperature`、`timeout`、`system_prompt`、`tmpdir`、`user_agent`、`session_header`、`context_window`、`reserve_tokens`、`cut_at`、`shell`、`no_color`。可复制模板 [`config.example`](config.example) 由 `soloua config init` 生成；运行 `soloua config schema` / `soloua config show`（或 REPL 中的 `/config`）即可查看编译后的程序自己的 schema 和当前生效值。同名环境变量（以及 `NO_COLOR` / `SHELL` / `TMPDIR`）用于覆盖配置文件。完整参考见 [`docs/config.md`](docs/config.md)。
+所有常规设置都可以写在配置文件里（默认 `~/.config/soloua/config`，或由 `SOLOUA_CONFIG` 指定），包括 `endpoint`、`api_key`、`model`、`reasoning_effort`、`temperature`、`timeout`、`system_prompt`、`tmpdir`、`user_agent`、`session_header`、`context_window`、`reserve_tokens`、`cut_at`、`shell`、`no_color`。可复制模板 [`config.example`](config.example) 由 `soloua -c init` 生成；运行 `soloua -c schema` / `soloua -c show`（或 REPL 中的 `/config`）即可查看编译后的程序自己的 schema 和当前生效值。同名环境变量（以及 `NO_COLOR` / `SHELL` / `TMPDIR`）用于覆盖配置文件。完整参考见 [`docs/config.md`](docs/config.md)。
 
 启动时通过配置文件或环境变量显式设置的 `model` / `temperature` / `reasoning_effort` 会覆盖会话文件里的对应值；否则会话文件里的设置优先。`/endpoint`、`/api_key` 只改当前进程。
 
@@ -279,17 +279,9 @@ console.log("next page", page + 5, "missing?", not ok)
 - **fork worker + JIT 开启**：每次脚本在 fork 出的独立进程中运行，父进程通过管道处理 `tools.*` 和流式输出；`timeout_ms` 或 Ctrl-C 由父进程直接 `SIGKILL` worker（Lua 沙盒内隐藏 `jit` 全局，但 LuaJIT 编译引擎保持开启）。不设 `timeout_ms` 时不主动杀 worker；模型自己决定截止时间。
 - **同步工具**：`tools.*` 是同步函数调用；可以用 `pcall` 收集成功的调用。Soloua 的图片只来自 `read` 生成的附件（codemode 内嵌套 read 的附件会随外层工具结果转发）；没有独立图片工具、没有模型目录，也没有 MCP 的 namespace 对象；MCP 工具会以单个 `mcp__<server>__<tool>` 名称出现在 `tools.*`、`ALL_TOOLS` 和发现接口中，`describeNamespace()` 始终返回 `nil`。
 
-## 会话与子代理
+## 会话
 
 `.soloua_sess.json` 保存当前 session：`session_id` 会话标识（用于 `x-opencode-session` 请求头，`/new`、`/clear` 时轮换）、`name` 显示名称、模型参数、完整消息列表（含 assistant `tool_calls`、reasoning 字段、tool 结果和图片附件）、`usage` token 累计、`compaction` 压缩状态、`codemode_store` 以及 `custom_tools` 自定义工具定义。每次消息/工具结果/store/define_tool/压缩/usage 更新后都会写盘，并镜像到 `.soloua_sessions/<session_id>.json` 供 `/resume`、`/fork` 使用。启动不会自动 resume；新的普通启动会先把之前的 `.soloua_sess.json` 保留到 `.soloua_sessions/`，再创建新会话。它包含完整对话，可能含敏感内容，**不要提交到版本控制**（仓库 `.gitignore` 已排除 `.soloua_sess.json` 和 `.soloua_sessions/`）。同一目录不要并发跑两个 `soloua`。
-
-内置 system prompt 告诉模型可以把自己拆成子代理：把 `.soloua_sess.json` 复制到 `$SOLOUA_TMPDIR` 下的新目录，在那里显式带 `--resume` 运行
-
-```sh
-SOLOUA_ENDPOINT=... /path/to/soloua --resume '子任务描述'
-```
-
-子代理继承模型、工具、system prompt 和会话，只向自己的会话追加；答案/进度/token 统计走 stdout，banner 走 stderr，方便用 `&` 并行且不污染主上下文。
 
 ## 测试
 

@@ -617,12 +617,13 @@ static void tool_write(json_object *args, TOOLRES *res) {
 static int count_occurrences(const char *hay, size_t hlen, const char *needle, size_t nlen, size_t *first) {
   int count = 0;
   if(nlen == 0 || nlen > hlen) return 0;
-  for(size_t i = 0; i + nlen <= hlen; ) {
-    if(memcmp(hay + i, needle, nlen) == 0) {
-      if(count == 0 && first) *first = i;
-      count++;
-      i++;
-    } else i++;
+  const char *p = hay, *end = hay + hlen;
+  while((size_t)(end - p) >= nlen) {
+    const char *hit = memmem(p, (size_t)(end - p), needle, nlen);
+    if(!hit) break;
+    if(count == 0 && first) *first = (size_t)(hit - hay);
+    count++;
+    p = hit + 1;
   }
   return count;
 }

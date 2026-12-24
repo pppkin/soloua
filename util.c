@@ -79,10 +79,9 @@ char *xstrdup(const char *s) {
   return p;
 }
 char *xstrndup(const char *s, size_t n) {
-  char *p = malloc(n + 1);
+  if(!s) return 0;
+  char *p = strndup(s, n);
   if(!p) { fputs("soloua: out of memory\n", stderr); exit(1); }
-  if(n) memcpy(p, s, n);
-  p[n] = 0;
   return p;
 }
 
@@ -244,7 +243,6 @@ char *path_basename(const char *path) {
   return xstrdup(s ? s + 1 : path);
 }
 
-static unsigned long tmp_counter = 0;
 char *save_temp_file(const char *prefix, const char *ext, const void *data, size_t len, char **err_out) {
   if(err_out) *err_out = 0;
   if(!TMP || !*TMP) { if(err_out) *err_out = xstrdup("no temp directory configured"); return 0; }
@@ -252,35 +250,31 @@ char *save_temp_file(const char *prefix, const char *ext, const void *data, size
     if(err_out) { BUF e; bg(&e); bf(&e, "cannot create temp directory %s: %s", TMP, strerror(errno)); *err_out = e.p; }
     return 0;
   }
-  for(int tries = 0; tries < 32; tries++) {
-    unsigned long c = ++tmp_counter;
-    BUF p; bg(&p);
-    bf(&p, "%s/%s-%ld-%lu%s", TMP, prefix ? prefix : "soloua", (long)getpid(), c, ext ? ext : "");
-    int fd = open(p.p, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if(fd < 0) {
-      if(errno == EEXIST) { bfree(&p); continue; }
-      if(err_out) { BUF e; bg(&e); bf(&e, "cannot create %s: %s", p.p, strerror(errno)); *err_out = e.p; }
-      bfree(&p); return 0;
-    }
-    size_t off = 0;
-    const char *d = data;
-    int werr = 0;
-    while(off < len) {
-      ssize_t w = write(fd, d + off, len - off);
-      if(w > 0) off += (size_t)w;
-      else if(w < 0 && errno == EINTR) continue;
-      else { werr = errno ? errno : EIO; break; }
-    }
-    if(close(fd) != 0 && !werr) werr = errno;
-    if(werr) {
-      unlink(p.p);
-      if(err_out) { BUF e; bg(&e); bf(&e, "cannot write %s: %s", p.p, strerror(werr)); *err_out = e.p; }
-      bfree(&p); return 0;
-    }
-    return p.p;
+  const char *pfx = prefix ? prefix : "soloua";
+  const char *sx = ext ? ext : "";
+  BUF p; bg(&p);
+  bf(&p, "%s/%s-XXXXXX%s", TMP, pfx, sx);
+  int fd = mkstemps(p.p, (int)strlen(sx));
+  if(fd < 0) {
+    if(err_out) { BUF e; bg(&e); bf(&e, "cannot create %s: %s", p.p, strerror(errno)); *err_out = e.p; }
+    bfree(&p); return 0;
   }
-  if(err_out) *err_out = xstrdup("cannot find a unique temp file name");
-  return 0;
+  size_t off = 0;
+  const char *d = data;
+  int werr = 0;
+  while(off < len) {
+    ssize_t w = write(fd, d + off, len - off);
+    if(w > 0) off += (size_t)w;
+    else if(w < 0 && errno == EINTR) continue;
+    else { werr = errno ? errno : EIO; break; }
+  }
+  if(close(fd) != 0 && !werr) werr = errno;
+  if(werr) {
+    unlink(p.p);
+    if(err_out) { BUF e; bg(&e); bf(&e, "cannot write %s: %s", p.p, strerror(werr)); *err_out = e.p; }
+    bfree(&p); return 0;
+  }
+  return p.p;
 }
 
 char *format_size(size_t bytes, char *buf, size_t n) {

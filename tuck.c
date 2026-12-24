@@ -975,17 +975,6 @@ void tuck_context_info(void) {
 /* ------------------------------------------------------------------------- */
 /* Recall tool                                                               */
 
-static char *ci_strstr(const char *hay, const char *needle) {
-  if(!hay || !needle || !*needle) return 0;
-  size_t nl = strlen(needle);
-  for(const char *p = hay; *p; p++) {
-    size_t i = 0;
-    while(i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
-    if(i == nl) return (char *)p;
-  }
-  return 0;
-}
-
 static void message_readable(BUF *b, json_object *m) {
   if(!m || json_object_get_type(m) != json_type_object) return;
   const char *content = GS(m, "content");
@@ -1125,7 +1114,7 @@ int tuck_recall_tool(json_object *args, TOOLRES *res) {
     BUF txt; bg(&txt);
     message_readable(&txt, m);
     const char *tp = txt.p ? txt.p : "";
-    char *pos = ci_strstr(tp, query);
+    char *pos = (query && *query) ? strcasestr(tp, query) : 0;
     if(pos) {
       size_t at = (size_t)(pos - tp);
       size_t start = at > 120 ? at - 120 : 0;

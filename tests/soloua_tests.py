@@ -174,7 +174,7 @@ def run(responses, args=None, files=None, env=None, input_text=None, workdir=Non
                 e.pop(k, None)
             else:
                 e[k] = v
-    argv = [BIN] + (args if args is not None else ["go"])
+    argv = [BIN] + (args if args is not None else ["-p", "go"])
     try:
         p = subprocess.run(argv, cwd=d, env=e, input=input_text, capture_output=True,
                            text=True, timeout=timeout)
@@ -312,7 +312,7 @@ def test_schemas_and_provider():
     check("Agent Soloua ready" in r["err"], "non-interactive banner goes to stderr")
     contains(r["out"], "hello", "assistant content printed")
     sysmsg = req["messages"][0]["content"]
-    contains(sysmsg, "soloua config schema", "system prompt advertises config schema")
+    contains(sysmsg, "soloua -c schema", "system prompt advertises config schema")
     contains(sysmsg, "/config", "system prompt advertises /config")
     contains(sysmsg, "config-file edits apply on restart", "system prompt explains config reload behavior")
 
@@ -355,14 +355,14 @@ def test_client_identity_headers():
 def test_startup_does_not_auto_resume():
     d = make_workdir()
     srv1 = Server([{"role": "assistant", "content": "old answer"}])
-    r1 = run(None, args=["first task"], server=srv1, workdir=d)
+    r1 = run(None, args=["-p", "first task"], server=srv1, workdir=d)
     srv1.close()
     old_id = session(r1).get("session_id")
     check(bool(old_id), "first session has an id", str(old_id))
 
     # A normal start in the same directory starts a fresh session, not the old one.
     srv2 = Server([{"role": "assistant", "content": "new answer"}])
-    r2 = run(None, args=["new task"], server=srv2, workdir=d)
+    r2 = run(None, args=["-p", "new task"], server=srv2, workdir=d)
     srv2.close()
     s2 = session(r2)
     new_id = s2.get("session_id")
@@ -387,7 +387,7 @@ def test_startup_does_not_auto_resume():
 
     # --resume explicitly resumes the current .soloua_sess.json for one-shot runs.
     srv4 = Server([{"role": "assistant", "content": "flag answer"}])
-    r4 = run(None, args=["--resume", "flag task"], server=srv4, workdir=d)
+    r4 = run(None, args=["--resume", "-p", "flag task"], server=srv4, workdir=d)
     srv4.close()
     check(r4["rc"] == 0, "--resume one-shot exits 0", r4)
     check(r4["server"].post_headers[0].get("x-opencode-session") == old_id,
@@ -398,7 +398,7 @@ def test_startup_does_not_auto_resume():
           "--resume carries prior messages into the task", str(msgs4)[-400:])
 
     srv5 = Server([])
-    missing = run(None, args=["--resume", "x"], server=srv5, workdir=make_workdir())
+    missing = run(None, args=["--resume", "-p", "x"], server=srv5, workdir=make_workdir())
     srv5.close()
     check(missing["rc"] == 1 and "no current session to resume" in missing["err"],
           "--resume without a current session fails clearly", missing)
@@ -503,7 +503,7 @@ def test_config_self_description():
                 "timeout = 7\n"
                 "context_window = 32k\n")
     srv = Server([])
-    r = run(None, args=["config", "schema"], server=srv, env={"SOLOUA_CONFIG": cfg})
+    r = run(None, args=["-c", "schema"], server=srv, env={"SOLOUA_CONFIG": cfg})
     keys = ["endpoint", "api_key", "model", "reasoning_effort", "temperature", "timeout",
             "system_prompt", "tmpdir", "user_agent", "session_header", "shell", "no_color",
             "context_window", "reserve_tokens", "cut_at"]
@@ -519,14 +519,14 @@ def test_config_self_description():
         contains(r["out"], env, "schema lists environment %s" % env)
 
     # config init is the single source for the checked-in template.
-    p = subprocess.run([BIN, "config", "init"], capture_output=True, text=True, timeout=20)
+    p = subprocess.run([BIN, "-c", "init"], capture_output=True, text=True, timeout=20)
     template = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.example")
     with open(template) as f:
         expected = f.read()
     check(p.returncode == 0 and p.stdout == expected,
-          "config.example matches soloua config init", p.stderr[:200])
+          "config.example matches soloua -c init", p.stderr[:200])
 
-    r = run(None, args=["config", "path"], server=srv, env={"SOLOUA_CONFIG": cfg})
+    r = run(None, args=["-c", "path"], server=srv, env={"SOLOUA_CONFIG": cfg})
     contains(r["out"], "selected config file: %s" % cfg, "config path prints SOLOUA_CONFIG")
     contains(r["out"], "state: loaded", "config path reports loaded file")
     contains(r["out"], "config dir: %s" % d, "config path prints config dir")
@@ -536,20 +536,20 @@ def test_config_self_description():
     xcfg = os.path.join(xdg, "soloua", "config")
     with open(xcfg, "w") as f:
         f.write("# empty\n")
-    r = run(None, args=["config", "path"], server=srv,
+    r = run(None, args=["-c", "path"], server=srv,
             env={"SOLOUA_CONFIG": None, "XDG_CONFIG_HOME": xdg})
     contains(r["out"], "selected config file: %s" % xcfg, "config path falls back to XDG")
     contains(r["out"], "state: loaded", "XDG config is loaded")
 
     home = os.path.join(d, "home")
     os.makedirs(home)
-    r = run(None, args=["config", "path"], server=srv,
+    r = run(None, args=["-c", "path"], server=srv,
             env={"SOLOUA_CONFIG": None, "XDG_CONFIG_HOME": None, "HOME": home})
     expected_home = os.path.join(home, ".config", "soloua", "config")
     contains(r["out"], "selected config file: %s" % expected_home, "config path falls back to HOME")
     contains(r["out"], "state: not found", "missing HOME config reported as not found")
 
-    r = run(None, args=["config", "show"], server=srv,
+    r = run(None, args=["-c", "show"], server=srv,
             env={"SOLOUA_CONFIG": cfg, "SOLOUA_ENDPOINT": None,
                  "SOLOUA_MODEL": "env-model", "SOLOUA_API_KEY": "env-secret"})
     contains(r["out"], "= http://127.0.0.1:1/api (config)", "config show prints config value")
@@ -571,7 +571,7 @@ def test_config_self_description():
         })
     })
     missing = os.path.join(d, "missing.conf")
-    r = run(None, args=["config", "show"], server=srv, workdir=sess_dir,
+    r = run(None, args=["-c", "show"], server=srv, workdir=sess_dir,
             env={"SOLOUA_CONFIG": missing})
     contains(r["out"], "= model-id (default)", "config show ignores session file at startup")
     r = run(None, args=["--resume"], server=srv, workdir=sess_dir,
@@ -587,9 +587,71 @@ def test_config_self_description():
     bad = os.path.join(d, "bad.conf")
     with open(bad, "w") as f:
         f.write("bogus = 1\n")
-    r = run(None, args=["config", "show"], server=srv, env={"SOLOUA_CONFIG": bad})
-    contains(r["err"], "run: soloua config schema", "unknown config key points to config schema")
+    r = run(None, args=["-c", "show"], server=srv, env={"SOLOUA_CONFIG": bad})
+    contains(r["err"], "run: soloua -c schema", "unknown config key points to config schema")
     srv.close()
+
+
+def test_cli_flags_and_errors():
+    srv = Server([])
+    r = run(None, args=["bare prompt"], server=srv)
+    check(r["rc"] == 2 and "unexpected argument: bare prompt" in r["err"],
+          "bare positional prompt is rejected", r)
+    r = run(None, args=["config", "schema"], server=srv)
+    check(r["rc"] == 2 and "unexpected argument: config" in r["err"],
+          "old bare config subcommand is rejected", r)
+    r = run(None, args=["-p", "go", "extra"], server=srv)
+    check(r["rc"] == 2 and "unexpected argument: extra" in r["err"],
+          "extra argument after -p is rejected", r)
+    r = run(None, args=["-p"], server=srv)
+    check(r["rc"] == 2 and "Try 'soloua --help' for usage." in r["err"],
+          "missing -p argument is rejected", r)
+    r = run(None, args=["--no-such-flag"], server=srv)
+    check(r["rc"] == 2 and "Try 'soloua --help' for usage." in r["err"],
+          "unknown option is rejected", r)
+    r = run(None, args=["-p", "   "], server=srv)
+    check(r["rc"] == 2 and "non-empty task" in r["err"],
+          "empty prompt is rejected", r)
+    r = run(None, args=["-c", "bogus"], server=srv)
+    check(r["rc"] == 2 and "Usage: soloua -c <path|schema|show|init>" in r["err"],
+          "unknown config action is rejected", r)
+    r = run(None, args=["-c", "schema", "-p", "go"], server=srv)
+    check(r["rc"] == 2 and "cannot be combined" in r["err"],
+          "config action cannot be combined with a prompt", r)
+    check(len(srv.requests) == 0, "CLI parse errors send no provider request",
+          str(srv.requests))
+    r = run(None, args=["--config=schema"], server=srv)
+    check(r["rc"] == 0 and "Soloua configuration schema" in r["out"],
+          "--config=schema works", r)
+    r = run(None, args=["--help"], server=srv)
+    check(r["rc"] == 0 and "Usage: soloua [options]" in r["out"] and
+          "-p, --prompt <text>" in r["out"], "--help documents flag-only CLI", r)
+    r = run(None, args=["-V"], server=srv)
+    check(r["rc"] == 0 and r["out"].startswith("soloua "), "-V prints version", r)
+    srv.close()
+
+    srv = Server([{"role": "assistant", "content": "long ok"}])
+    r = run(None, args=["--prompt=long task"], server=srv)
+    srv.close()
+    check(r["rc"] == 0, "--prompt=task runs one-shot", r)
+    users = [m.get("content") for m in r["requests"][0]["messages"] if m.get("role") == "user"]
+    check(any("long task" in (u or "") for u in users), "--prompt carries the task", str(users))
+
+    d = make_workdir()
+    srv1 = Server([{"role": "assistant", "content": "first"}])
+    r1 = run(None, args=["-p", "first task"], server=srv1, workdir=d)
+    srv1.close()
+    check(r1["rc"] == 0, "short -p runs one-shot", r1)
+    srv2 = Server([{"role": "assistant", "content": "second"}])
+    r2 = run(None, args=["-r", "-p", "resumed task"], server=srv2, workdir=d)
+    srv2.close()
+    check(r2["rc"] == 0, "short -r -p resumes and runs", r2)
+    msgs = r2["requests"][0]["messages"]
+    check(any("first task" in (m.get("content") or "") for m in msgs
+              if isinstance(m.get("content"), str)) and
+          any("resumed task" in (m.get("content") or "") for m in msgs
+              if isinstance(m.get("content"), str)),
+          "-r -p carries prior history and new task", str(msgs)[-400:])
 
 
 def test_models_and_repl_commands():
@@ -631,7 +693,7 @@ def test_model_and_reasoning_commands():
           str(s.get("reasoning_effort")))
     # A later process explicitly resumes the session and sends the switched values.
     srv2 = Server([{"role": "assistant", "content": "ok"}])
-    r2 = run(None, args=["--resume", "go"], server=srv2, workdir=r["dir"],
+    r2 = run(None, args=["--resume", "-p", "go"], server=srv2, workdir=r["dir"],
              env={"SOLOUA_MODEL": None, "SOLOUA_REASON": None})
     srv2.close()
     check(r2["rc"] == 0, "turn after switching exits 0", r2)
@@ -663,7 +725,7 @@ def test_session_name_and_no_generic_params():
     check("top_p" not in s, "rejected generic parameter not saved", str(s.get("top_p")))
     # Session name is metadata and must not leak into provider requests.
     srv2 = Server([{"role": "assistant", "content": "ok"}])
-    r2 = run(None, args=["--resume", "go"], server=srv2, workdir=r["dir"])
+    r2 = run(None, args=["--resume", "-p", "go"], server=srv2, workdir=r["dir"])
     srv2.close()
     check(r2["rc"] == 0, "turn with named session exits 0", r2)
     check("name" not in r2["requests"][0], "session name not sent to provider",
@@ -1073,7 +1135,7 @@ def test_session_persistence_and_clear():
     # Second process explicitly resumes the session and can load the store.
     srv2 = Server([tool_call("codemode", {"code": 'return load("k")'}),
                    {"role": "assistant", "content": "ok"}])
-    r2 = run(None, args=["--resume", "go"], server=srv2, workdir=r["dir"])
+    r2 = run(None, args=["--resume", "-p", "go"], server=srv2, workdir=r["dir"])
     srv2.close()
     check(len(r2["requests"][0]["messages"]) >= 4, "resumed session carries prior messages",
           str(len(r2["requests"][0]["messages"])))
@@ -1289,7 +1351,7 @@ def test_image_read_attachments():
           stored[0]["images"][0]["data"] == png_b64, "image attachments persist in the session")
     # A new process explicitly resumes the session and still sends the stored image.
     srv2 = Server([{"role": "assistant", "content": "resumed"}])
-    r2 = run(None, args=["--resume", "go"], server=srv2, workdir=r["dir"])
+    r2 = run(None, args=["--resume", "-p", "go"], server=srv2, workdir=r["dir"])
     srv2.close()
     resumed = last_request_messages(r2)
     check(any(p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/png;base64,")
@@ -1720,13 +1782,13 @@ def test_dynamic_tools():
     r = run([], args=[], input_text="/resume %s\n/clear\n/quit\n" % sid, workdir=d)
     check([x["name"] for x in session(r).get("custom_tools", [])] == ["inc"], "/clear keeps custom tools")
     r = run([tool_call("inc", {"n": 4}, "p2"), {"role": "assistant", "content": "ok"}],
-            args=["--resume", "go"], workdir=d)
+            args=["--resume", "-p", "go"], workdir=d)
     contains(tool_messages(r)[0], "5", "custom tool persists across resumed sessions")
     r = run([
         tool_call("define_tool", {"name": "inc", "description": "Double.", "code": "return args.n * 2"}, "p3"),
         tool_call("inc", {"n": 4}, "p4"),
         {"role": "assistant", "content": "ok"},
-    ], args=["--resume", "go"], workdir=d)
+    ], args=["--resume", "-p", "go"], workdir=d)
     msgs = tool_messages(r)
     contains(msgs[-2], 'Updated custom tool "inc"', "define_tool can replace an existing custom tool")
     contains(msgs[-1], "8", "replaced custom tool runs new code")
@@ -2064,7 +2126,7 @@ def test_interrupts():
     TMP_ROOTS.append(scratch)
     e = os.environ.copy()
     e.update({"SOLOUA_ENDPOINT": f"http://127.0.0.1:{srv.port}/api", "NO_COLOR": "1", "SOLOUA_TMPDIR": scratch})
-    p = subprocess.Popen([BIN, "go"], cwd=d, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen([BIN, "-p", "go"], cwd=d, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     time.sleep(0.4)
     p.send_signal(signal.SIGINT)
     try:
@@ -2087,7 +2149,7 @@ def test_interrupts():
     TMP_ROOTS.append(scratch)
     e["SOLOUA_ENDPOINT"] = f"http://127.0.0.1:{srv.port}/api"
     e["SOLOUA_TMPDIR"] = scratch
-    p = subprocess.Popen([BIN, "go"], cwd=d, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen([BIN, "-p", "go"], cwd=d, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     time.sleep(0.4)
     p.send_signal(signal.SIGINT)
     try:
@@ -2111,6 +2173,7 @@ def main():
         test_default_endpoint_placeholder,
         test_config_file_all_settings,
         test_config_self_description,
+        test_cli_flags_and_errors,
         test_models_and_repl_commands,
         test_repl_multiline_continuation,
         test_temperature_validation,

@@ -626,6 +626,14 @@ static const TOOL_DEF *callable_find_loose(CM *cm, const char *name) {
   return count == 1 ? found : NULL;
 }
 
+typedef struct { const TOOL_DEF *d; double score; int idx; } HIT;
+static int hit_cmp(const void *a, const void *b) {
+  const HIT *x = a, *y = b;
+  if(x->score > y->score) return -1;
+  if(x->score < y->score) return 1;
+  return x->idx - y->idx;
+}
+
 static int search_hits(CM *cm, const char *query, int limit, const TOOL_DEF **hits, int max_hits) {
   char q[512];
   snprintf(q, sizeof q, "%s", query ? query : "");
@@ -634,7 +642,6 @@ static int search_hits(CM *cm, const char *query, int limit, const TOOL_DEF **hi
   char *save = 0;
   for(char *t = strtok_r(q, " \t\r\n,.;:/\\|_-", &save); t && ntok < 32; t = strtok_r(NULL, " \t\r\n,.;:/\\|_-", &save))
     tokens[ntok++] = t;
-  typedef struct { const TOOL_DEF *d; double score; int idx; } HIT;
   HIT list[64]; int n = 0;
   for(int i = 0; i < cm->ndefs && n < 64; i++) {
     const TOOL_DEF *d = &cm->defs[i];
@@ -658,13 +665,7 @@ static int search_hits(CM *cm, const char *query, int limit, const TOOL_DEF **hi
     }
     if(score > 0) { list[n].d = d; list[n].score = score; list[n].idx = i; n++; }
   }
-  for(int i = 0; i < n; i++) {
-    for(int j = i + 1; j < n; j++) {
-      if(list[j].score > list[i].score || (list[j].score == list[i].score && list[j].idx < list[i].idx)) {
-        HIT tmp = list[i]; list[i] = list[j]; list[j] = tmp;
-      }
-    }
-  }
+  if(n > 1) qsort(list, (size_t)n, sizeof *list, hit_cmp);
   if(limit > max_hits) limit = max_hits;
   if(limit > n) limit = n;
   for(int i = 0; i < limit; i++) hits[i] = list[i].d;
