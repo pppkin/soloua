@@ -603,7 +603,7 @@ static int server_initialize(MSRV *s) {
   A(params, "capabilities", json_object_new_object());
   json_object *info = json_object_new_object();
   A(info, "name", S("soloua"));
-  A(info, "version", S("1.0"));
+  A(info, "version", S(SOLOUA_VERSION));
   A(params, "clientInfo", info);
   char *err = 0;
   json_object *resp = rpc_request(s, "initialize", params, 15.0, &err);

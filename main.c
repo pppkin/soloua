@@ -36,7 +36,6 @@ static int NSKILL = 0, CSKILL = 0;
 static int QUIT = 0;
 static double TEMP = 0.7;
 
-#define SOLOUA_VERSION "1.0"
 #define DEFAULT_USER_AGENT "soloua/" SOLOUA_VERSION
 #define DEFAULT_SESSION_HEADER "x-opencode-session"
 #define DEFAULT_ENDPOINT "https://example.com"

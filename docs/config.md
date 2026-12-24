@@ -46,7 +46,7 @@ Malformed lines, invalid values, and unknown keys print a diagnostic to stderr a
 | `timeout` | `SOLOUA_TIMEOUT` | `120` | Default timeout in seconds for one shell command (`bash`); `<= 0` disables the shell timeout. MCP `tools/call` uses this value, or 600 seconds when it is `<= 0` |
 | `system_prompt` | `SOLOUA_SYSPROMPT` | built-in | Fully replaces the built-in system prompt and skips environment/instruction injection |
 | `tmpdir` | `SOLOUA_TMPDIR` | `$TMPDIR/soloua` or `/tmp/soloua` | Directory for truncated bash output and full codemode output; created if missing |
-| `user_agent` | `SOLOUA_USER_AGENT` | `soloua/1.0` | Request `User-Agent`; must not contain control characters |
+| `user_agent` | `SOLOUA_USER_AGENT` | `soloua/0.1.0` | Request `User-Agent`; must not contain control characters |
 | `session_header` | `SOLOUA_SESSION_HEADER` | `x-opencode-session` | Header carrying the session UUID; an empty value disables it; must be a valid header name |
 | `context_window` | `SOLOUA_CONTEXT_WINDOW` | `auto` | Model context window in tokens; `k`/`m` suffixes supported. `auto` reads `/models` and falls back to `128000` |
 | `reserve_tokens` | `SOLOUA_RESERVE_TOKENS` | `16384` | Tokens reserved for the model reply when budgeting context compaction |

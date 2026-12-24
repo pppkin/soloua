@@ -325,7 +325,7 @@ def test_client_identity_headers():
     check(len(r["requests"]) == 2, "tool loop sends two requests", str(len(r["requests"])))
     h0, h1 = r["server"].post_headers[0], r["server"].post_headers[1]
     ua = h0.get("user-agent", "")
-    check(ua == "soloua/1.0", "User-Agent identifies client", ua)
+    check(ua == "soloua/0.1.0", "User-Agent identifies client", ua)
     check(not ua.lower().startswith("curl/"), "User-Agent is not libcurl default", ua)
     sid = h0.get("x-opencode-session")
     check(bool(sid), "x-opencode-session present", str(h0))
@@ -627,7 +627,7 @@ def test_cli_flags_and_errors():
     check(r["rc"] == 0 and "Usage: soloua [options]" in r["out"] and
           "-p, --prompt <text>" in r["out"], "--help documents flag-only CLI", r)
     r = run(None, args=["-V"], server=srv)
-    check(r["rc"] == 0 and r["out"].startswith("soloua "), "-V prints version", r)
+    check(r["rc"] == 0 and r["out"].strip() == "soloua 0.1.0", "-V prints version", r)
     srv.close()
 
     srv = Server([{"role": "assistant", "content": "long ok"}])
