@@ -54,6 +54,7 @@ int soloua_hook_pre_tool(const soloua_api *api, const char *ctx_json) {
 Build it into a plugin directory:
 
 ```sh
+mkdir -p .soloua/plugins
 cc -shared -fPIC -I/path/to/soloua -o .soloua/plugins/guard.so guard.c
 ```
 

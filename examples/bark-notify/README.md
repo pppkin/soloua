@@ -9,13 +9,16 @@ your next input.
 From this directory (or adjust paths):
 
 ```sh
+mkdir -p ~/.config/soloua/plugins
 cc -shared -fPIC -I../.. $(pkg-config --cflags json-c) \
    -o ~/.config/soloua/plugins/bark-notify.so \
    bark-notify.c $(pkg-config --libs json-c) -lcurl
 ```
 
 On macOS use `-dynamiclib` instead of `-shared` and place the result in
-`~/.config/soloua/plugins/bark-notify.so` or `.dylib`.
+`~/.config/soloua/plugins/bark-notify.so` or `.dylib` (create the directory
+if it does not exist; the linker will fail with `No such file or directory`
+otherwise).
 
 Copy `bark-notify.json.example` to `~/.config/soloua/bark-notify.json` and set
 your Bark key.
