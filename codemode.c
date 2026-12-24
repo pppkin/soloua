@@ -100,26 +100,11 @@ static void cm_check_exited(lua_State *L, CM *cm) {
 /* ------------------------------------------------------------------------- */
 /* IPC line helpers                                                          */
 
-static int ipc_write_all(int fd, const char *p, size_t n) {
-  while(n) {
-    ssize_t w = write(fd, p, n);
-    if(w < 0) {
-      if(errno == EINTR) continue;
-      return -1;
-    }
-    if(w == 0) return -1;
-    p += w;
-    n -= (size_t)w;
-  }
-  return 0;
-}
-
 static int ipc_send_json(int fd, json_object *o) {
   const char *s = json_object_to_json_string_ext(o, JSON_PLAIN);
   if(!s) return -1;
-  size_t n = strlen(s);
-  if(ipc_write_all(fd, s, n) != 0) return -1;
-  return ipc_write_all(fd, "\n", 1);
+  if(write_all(fd, s, strlen(s)) != 0) return -1;
+  return write_all(fd, "\n", 1);
 }
 
 static int ipc_extract_line(BUF *acc, char **line) {
@@ -1339,6 +1324,17 @@ static char *sb_error_text(const SB_RESULT *sb) {
   return xstrdup(sb->error && *sb->error ? sb->error : "unknown error");
 }
 
+static void build_sandbox_body(SB_RESULT *sb, int numbered, int no_output_placeholder, BUF *body) {
+  build_body(sb, numbered, body);
+  if(!sb->ok) {
+    char *et = sb_error_text(sb);
+    append_error_and_summary(body, sb, et, 1);
+    free(et);
+  } else if(no_output_placeholder && body->n == 0) {
+    bs(body, "(no output)");
+  }
+}
+
 static void truncate_combined(const char *combined, size_t len, int max_tokens, BUF *out) {
   size_t budget = (size_t)max_tokens * 4;
   if(max_tokens < 0) budget = 0;
@@ -1366,6 +1362,16 @@ static void truncate_combined(const char *combined, size_t len, int max_tokens, 
   free(save_err);
 }
 
+static void set_timeout_error(SB_RESULT *sb, int timeout_ms) {
+  sb->ok = 0;
+  sb->timed_out = 1;
+  free(sb->error);
+  BUF b; bg(&b);
+  if(timeout_ms > 0) bf(&b, "Execution timed out after %d ms", timeout_ms);
+  else bs(&b, "Execution timed out");
+  sb->error = b.p ? b.p : xstrdup("Execution timed out");
+}
+
 /* ------------------------------------------------------------------------- */
 /* Forked sandbox runner                                                     */
 
@@ -1387,12 +1393,7 @@ static int run_sandbox(const char *code_input, json_object *args, const char *ch
   double deadline = timeout_ms > 0 ? started + (double)timeout_ms / 1000.0 : 0;
   if(caller_deadline > 0 && (deadline == 0 || caller_deadline < deadline)) deadline = caller_deadline;
   if(deadline > 0 && now_mono() >= deadline) {
-    sb->ok = 0;
-    sb->timed_out = 1;
-    BUF b; bg(&b);
-    if(timeout_ms > 0) bf(&b, "Execution timed out after %d ms", timeout_ms);
-    else bs(&b, "Execution timed out");
-    sb->error = b.p ? b.p : xstrdup("Execution timed out");
+    set_timeout_error(sb, timeout_ms);
     sb->wall = now_mono() - started;
     return 0;
   }
@@ -1542,12 +1543,7 @@ static int run_sandbox(const char *code_input, json_object *args, const char *ch
   close(c2p[0]);
   sb->wall = now_mono() - started;
   if(sb->timed_out) {
-    sb->ok = 0;
-    free(sb->error);
-    BUF b; bg(&b);
-    if(timeout_ms > 0) bf(&b, "Execution timed out after %d ms", timeout_ms);
-    else bs(&b, "Execution timed out");
-    sb->error = b.p ? b.p : xstrdup("Execution timed out");
+    set_timeout_error(sb, timeout_ms);
   } else if(sb->interrupted) {
     sb->ok = 0;
     free(sb->error);
@@ -1578,12 +1574,7 @@ int run_codemode_tool(json_object *args, TOOLRES *res) {
   SB_RESULT sb;
   run_sandbox(code_input, NULL, "=codemode", 1, 0, &sb);
   BUF body; bg(&body);
-  build_body(&sb, 1, &body);
-  if(!sb.ok) {
-    char *et = sb_error_text(&sb);
-    append_error_and_summary(&body, &sb, et, 1);
-    free(et);
-  }
+  build_sandbox_body(&sb, 1, 0, &body);
   BUF truncated; bg(&truncated);
   truncate_combined(body.p ? body.p : "", body.n, sb.max_tokens, &truncated);
   double wall = now_mono() - started;
@@ -1623,14 +1614,7 @@ int run_custom_tool(json_object *def, json_object *args, TOOLRES *res, double de
   custom_depth--;
   bfree(&cn);
   BUF body; bg(&body);
-  build_body(&sb, 0, &body);
-  if(!sb.ok) {
-    char *et = sb_error_text(&sb);
-    append_error_and_summary(&body, &sb, et, 1);
-    free(et);
-  } else if(body.n == 0) {
-    bs(&body, "(no output)");
-  }
+  build_sandbox_body(&sb, 0, 1, &body);
   BUF truncated; bg(&truncated);
   truncate_combined(body.p ? body.p : "", body.n, sb.max_tokens, &truncated);
   res->text = truncated.p ? truncated.p : xstrdup("");

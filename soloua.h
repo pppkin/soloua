@@ -48,6 +48,8 @@ void bfree(BUF *b);
 double now_mono(void);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);
+int write_all(int fd, const char *p, size_t n);
+int is_json_number(json_object *v);
 void normalize_name(const char *s, char *out, size_t n);
 /* Read fd into b until EOF (status 0), Ctrl-C (1) or deadline (2). */
 void read_fd_until(int fd, BUF *b, double deadline, int *status);
@@ -55,6 +57,7 @@ void read_fd_until(int fd, BUF *b, double deadline, int *status);
 /* Filesystem helpers */
 int mkdir_p(const char *path);
 char *config_dir(void);
+char *config_path(const char *sub);
 char *find_git_root(const char *cwd);
 void strip_trailing_slashes(char *path);
 char *read_file_all(const char *path, size_t *len_out, int *err_out);

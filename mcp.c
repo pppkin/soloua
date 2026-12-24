@@ -100,6 +100,13 @@ static void msvr_add_env(MSRV *s, const char *k, const char *v) {
   s->env[s->nenv++] = b.p ? b.p : xstrdup("");
 }
 
+static const char *value_text(json_object *v) {
+  if(!v) return "";
+  return json_object_get_type(v) == json_type_string
+    ? json_object_get_string(v)
+    : json_object_to_json_string_ext(v, JSON_C_TO_STRING_PLAIN);
+}
+
 static void parse_mcp_json(const char *path) {
   if(!path || !*path) return;
   size_t len = 0;
@@ -133,11 +140,8 @@ static void parse_mcp_json(const char *path) {
       if(hdrs && json_object_get_type(hdrs) == json_type_object) {
         json_object_object_foreach(hdrs, hk, hv) {
           if(!hv) continue;
-          const char *val = json_object_get_type(hv) == json_type_string
-            ? json_object_get_string(hv)
-            : json_object_to_json_string_ext(hv, JSON_C_TO_STRING_PLAIN);
           BUF hb; bg(&hb);
-          bf(&hb, "%s: %s", hk ? hk : "", val ? val : "");
+          bf(&hb, "%s: %s", hk ? hk : "", value_text(hv));
           s->headers = realloc(s->headers, (size_t)(s->nheaders + 1) * sizeof *s->headers);
           s->headers[s->nheaders++] = hb.p ? hb.p : xstrdup("");
         }
@@ -158,10 +162,7 @@ static void parse_mcp_json(const char *path) {
       if(env && json_object_get_type(env) == json_type_object) {
         json_object_object_foreach(env, ek, ev) {
           if(!ev) continue;
-          const char *val = json_object_get_type(ev) == json_type_string
-            ? json_object_get_string(ev)
-            : json_object_to_json_string_ext(ev, JSON_C_TO_STRING_PLAIN);
-          msvr_add_env(s, ek, val);
+          msvr_add_env(s, ek, value_text(ev));
         }
       }
     }
@@ -172,12 +173,10 @@ static void parse_mcp_json(const char *path) {
 static void load_all_configs(void) {
   char cwd[4096] = "";
   if(!getcwd(cwd, sizeof cwd)) strcpy(cwd, ".");
-  char *cdir = config_dir();
-  if(cdir) {
-    char *p = path_join(cdir, "mcp.json");
+  char *p = config_path("mcp.json");
+  if(p) {
     parse_mcp_json(p);
     free(p);
-    free(cdir);
   }
   char *root = find_git_root(cwd);
   if(root) {
@@ -368,16 +367,8 @@ static int http_post(MSRV *s, json_object *req, double timeout, int want_resp,
 }
 
 static int send_line(MSRV *s, const char *line) {
-  size_t len = strlen(line), off = 0;
-  while(off < len) {
-    ssize_t n = write(s->in_fd, line + off, len - off);
-    if(n > 0) off += (size_t)n;
-    else if(n < 0 && errno == EINTR) continue;
-    else return -1;
-  }
-  char nl = '\n';
-  while(write(s->in_fd, &nl, 1) < 0 && errno == EINTR) {}
-  return 0;
+  if(write_all(s->in_fd, line, strlen(line)) != 0) return -1;
+  return write_all(s->in_fd, "\n", 1);
 }
 
 static void send_json(MSRV *s, json_object *o) {
@@ -457,7 +448,7 @@ static json_object *rpc_request(MSRV *s, const char *method, json_object *params
     if(!msg) continue;
     if(json_object_get_type(msg) != json_type_object) { json_object_put(msg); continue; }
     json_object *idv = G(msg, "id");
-    int has_id = idv && (json_object_get_type(idv) == json_type_int || json_object_get_type(idv) == json_type_double);
+    int has_id = is_json_number(idv);
     if(has_id && GN(msg, "id", -1) == id) return msg;
     if(G(msg, "method") && idv) {
       json_object *resp = json_object_new_object();
@@ -512,6 +503,29 @@ static void fail_server(MSRV *s, const char *msg) {
   stop_server(s);
 }
 
+static json_object *rpc_result(MSRV *s, const char *method, json_object *params,
+                               double timeout, const char *what) {
+  char *err = 0;
+  json_object *resp = rpc_request(s, method, params, timeout, &err);
+  if(!resp) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "%s failed: %s", what, err ? err : "unknown error");
+    free(err);
+    fail_server(s, msg);
+    return 0;
+  }
+  json_object *errv = G(resp, "error");
+  if(errv) {
+    const char *m = GS(errv, "message");
+    char msg[256];
+    snprintf(msg, sizeof msg, "%s error: %s", what, m ? m : "unknown error");
+    json_object_put(resp);
+    fail_server(s, msg);
+    return 0;
+  }
+  return resp;
+}
+
 static void sanitize_name(char *dst, size_t n, const char *src, size_t max) {
   size_t j = 0;
   if(max + 1 > n) max = n - 1;
@@ -546,27 +560,11 @@ static int load_server_tools(MSRV *s) {
   for(int page = 0; page < 100; page++) {
     json_object *params = json_object_new_object();
     if(cursor) A(params, "cursor", S(cursor));
-    char *err = 0;
-    json_object *resp = rpc_request(s, "tools/list", params, 15.0, &err);
+    json_object *resp = rpc_result(s, "tools/list", params, 15.0, "tools/list");
     json_object_put(params);
     free(cursor);
     cursor = 0;
-    if(!resp) {
-      char msg[256];
-      snprintf(msg, sizeof msg, "tools/list failed: %s", err ? err : "unknown error");
-      free(err);
-      fail_server(s, msg);
-      return 0;
-    }
-    json_object *errv = G(resp, "error");
-    if(errv) {
-      const char *m = GS(errv, "message");
-      char msg[256];
-      snprintf(msg, sizeof msg, "tools/list error: %s", m ? m : "unknown error");
-      json_object_put(resp);
-      fail_server(s, msg);
-      return 0;
-    }
+    if(!resp) return 0;
     json_object *result = G(resp, "result");
     json_object *tools = result ? G(result, "tools") : 0;
     if(tools && json_object_get_type(tools) == json_type_array) {
@@ -605,25 +603,9 @@ static int server_initialize(MSRV *s) {
   A(info, "name", S("soloua"));
   A(info, "version", S(SOLOUA_VERSION));
   A(params, "clientInfo", info);
-  char *err = 0;
-  json_object *resp = rpc_request(s, "initialize", params, 15.0, &err);
+  json_object *resp = rpc_result(s, "initialize", params, 15.0, "initialize");
   json_object_put(params);
-  if(!resp) {
-    char msg[256];
-    snprintf(msg, sizeof msg, "initialize failed: %s", err ? err : "unknown error");
-    free(err);
-    fail_server(s, msg);
-    return 0;
-  }
-  json_object *errv = G(resp, "error");
-  if(errv) {
-    const char *m = GS(errv, "message");
-    char msg[256];
-    snprintf(msg, sizeof msg, "initialize error: %s", m ? m : "unknown error");
-    json_object_put(resp);
-    fail_server(s, msg);
-    return 0;
-  }
+  if(!resp) return 0;
   json_object_put(resp);
   send_notification(s, "notifications/initialized", 0);
   return load_server_tools(s);
@@ -753,17 +735,8 @@ const char *mcp_tool_params_json(int idx) {
   return t ? t->schema : 0;
 }
 
-int mcp_is_tool(const char *name) {
-  if(!name || !*name) return 0;
-  int n = mcp_tool_count();
-  for(int i = 0; i < n; i++) {
-    const char *tn = mcp_tool_name(i);
-    if(tn && !strcmp(tn, name)) return 1;
-  }
-  return 0;
-}
-
 static MTOOL *find_tool(const char *name, MSRV **srv_out) {
+  if(!name) return 0;
   for(int i = 0; i < NSRV; i++) {
     for(int j = 0; j < SRVS[i].ntools; j++) {
       if(!strcmp(SRVS[i].tools[j].name, name)) {
@@ -773,6 +746,10 @@ static MTOOL *find_tool(const char *name, MSRV **srv_out) {
     }
   }
   return 0;
+}
+
+int mcp_is_tool(const char *name) {
+  return name && *name && find_tool(name, 0) != 0;
 }
 
 void mcp_call_tool(const char *name, json_object *args, TOOLRES *res) {

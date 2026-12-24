@@ -37,6 +37,11 @@ int GB(json_object *o, const char *k, int d) {
   if(json_object_get_type(v) == json_type_int) return json_object_get_int(v) != 0;
   return d;
 }
+int is_json_number(json_object *v) {
+  if(!v) return 0;
+  enum json_type t = json_object_get_type(v);
+  return t == json_type_int || t == json_type_double;
+}
 
 void bg(BUF *b) { b->p = 0; b->n = b->c = 0; }
 void ba(BUF *b, const char *s, size_t l) {
@@ -86,6 +91,15 @@ char *xstrndup(const char *s, size_t n) {
   p[n] = 0;
   return p;
 }
+int write_all(int fd, const char *p, size_t n) {
+  while(n) {
+    ssize_t w = write(fd, p, n);
+    if(w > 0) { p += w; n -= (size_t)w; }
+    else if(w < 0 && errno == EINTR) continue;
+    else return -1;
+  }
+  return 0;
+}
 
 void normalize_name(const char *s, char *out, size_t n) {
   size_t j = 0;
@@ -125,6 +139,14 @@ char *config_dir(void) {
     return d;
   }
   return 0;
+}
+
+char *config_path(const char *sub) {
+  char *d = config_dir();
+  if(!d) return 0;
+  char *p = path_join(d, sub ? sub : "");
+  free(d);
+  return p;
 }
 
 char *find_git_root(const char *cwd) {
@@ -261,15 +283,8 @@ char *save_temp_file(const char *prefix, const char *ext, const void *data, size
     if(err_out) { BUF e; bg(&e); bf(&e, "cannot create %s: %s", p.p, strerror(errno)); *err_out = e.p; }
     bfree(&p); return 0;
   }
-  size_t off = 0;
-  const char *d = data;
   int werr = 0;
-  while(off < len) {
-    ssize_t w = write(fd, d + off, len - off);
-    if(w > 0) off += (size_t)w;
-    else if(w < 0 && errno == EINTR) continue;
-    else { werr = errno ? errno : EIO; break; }
-  }
+  if(write_all(fd, data, len) != 0) werr = errno ? errno : EIO;
   if(close(fd) != 0 && !werr) werr = errno;
   if(werr) {
     unlink(p.p);

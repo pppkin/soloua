@@ -416,6 +416,10 @@ static void file_ledger_add(FILE_ITEM **v, size_t *n, size_t *cap, const char *p
 
 typedef struct { size_t idx; char *role; char *text; } DLINE;
 
+static int ledger_path_ok(const char *path) {
+  return path && *path && !strchr(path, '\n') && !strchr(path, '\r');
+}
+
 /* Append dialogue excerpts from [from,to), newest-first selection but rendered
    chronologically. Only the newest lines that fit the remaining limit are kept. */
 static void append_dialogue_lines(BUF *out, json_object *ms, size_t from, size_t to, size_t limit) {
@@ -490,7 +494,7 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
       json_object *args = call_args(call);
       if(!strcmp(name, "read") || !strcmp(name, "write") || !strcmp(name, "edit")) {
         const char *path = args ? GS(args, "path") : 0;
-        if(path && *path && !strchr(path, '\n') && !strchr(path, '\r')) {
+        if(ledger_path_ok(path)) {
           int op = !strcmp(name, "read") ? 1 : 0;
           RESULT *r = result_find(&rs, id);
           if(op == 0 && (!r || r->error)) { /* failed write/edit excluded */ }
@@ -573,7 +577,7 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
       json_object *args = call_args(call);
       const char *path = args ? GS(args, "path") : 0;
       RESULT *r = result_find(&rs, id);
-      if(path && *path && !strchr(path, '\n') && !strchr(path, '\r')) {
+      if(ledger_path_ok(path)) {
         if(!strcmp(name, "write") || !strcmp(name, "edit")) {
           if(r && !r->error) {
             if(ntouches == captouches) { captouches = captouches ? captouches * 2 : 16; touches = realloc(touches, captouches * sizeof *touches); }
@@ -998,51 +1002,37 @@ static void message_readable(BUF *b, json_object *m) {
   }
 }
 
+static int recall_err(TOOLRES *res, const char *msg) {
+  res->text = xstrdup(msg);
+  res->is_error = 1;
+  return 0;
+}
+
 int tuck_recall_tool(json_object *args, TOOLRES *res) {
   json_object *ms = SSN ? G(SSN, "messages") : 0;
-  if(!ms || json_object_get_type(ms) != json_type_array) {
-    res->text = xstrdup("recall: no conversation history");
-    res->is_error = 1;
-    return 0;
-  }
+  if(!ms || json_object_get_type(ms) != json_type_array)
+    return recall_err(res, "recall: no conversation history");
   size_t len = json_object_array_length(ms);
   const char *query = GS(args, "query");
   json_object *iv = G(args, "index");
-  int has_index = iv && (json_object_get_type(iv) == json_type_int || json_object_get_type(iv) == json_type_double);
-  if(!query && !has_index) {
-    res->text = xstrdup("recall: provide query or index");
-    res->is_error = 1;
-    return 0;
-  }
+  int has_index = is_json_number(iv);
+  if(!query && !has_index)
+    return recall_err(res, "recall: provide query or index");
   long limit = DEFAULT_RECALL_CHARS;
   if(G(args, "limit")) {
-    json_object *lv = G(args, "limit");
-    if(json_object_get_type(lv) != json_type_int && json_object_get_type(lv) != json_type_double) {
-      res->text = xstrdup("recall: limit must be a number");
-      res->is_error = 1;
-      return 0;
-    }
+    if(!is_json_number(G(args, "limit")))
+      return recall_err(res, "recall: limit must be a number");
     limit = GN(args, "limit", DEFAULT_RECALL_CHARS);
-    if(limit < 1 || limit > MAX_RECALL_CHARS) {
-      res->text = xstrdup("recall: limit must be between 1 and 16000 characters");
-      res->is_error = 1;
-      return 0;
-    }
+    if(limit < 1 || limit > MAX_RECALL_CHARS)
+      return recall_err(res, "recall: limit must be between 1 and 16000 characters");
   }
   long offset = 0;
   if(G(args, "offset")) {
-    json_object *ov = G(args, "offset");
-    if(json_object_get_type(ov) != json_type_int && json_object_get_type(ov) != json_type_double) {
-      res->text = xstrdup("recall: offset must be a number");
-      res->is_error = 1;
-      return 0;
-    }
+    if(!is_json_number(G(args, "offset")))
+      return recall_err(res, "recall: offset must be a number");
     offset = GN(args, "offset", 0);
-    if(offset < 0) {
-      res->text = xstrdup("recall: offset must be a non-negative number");
-      res->is_error = 1;
-      return 0;
-    }
+    if(offset < 0)
+      return recall_err(res, "recall: offset must be a non-negative number");
   }
   if(has_index) {
     long idx = GN(args, "index", -1);
@@ -1079,11 +1069,8 @@ int tuck_recall_tool(json_object *args, TOOLRES *res) {
     bfree(&txt);
     return 0;
   }
-  if(!*query || strlen(query) > 256) {
-    res->text = xstrdup("recall: query must be 1-256 characters");
-    res->is_error = 1;
-    return 0;
-  }
+  if(!*query || strlen(query) > 256)
+    return recall_err(res, "recall: query must be 1-256 characters");
   BUF out; bg(&out);
   int hits = 0;
   for(size_t i = 1; i < len && hits < MAX_RECALL_RESULTS; i++) {

@@ -571,10 +571,10 @@ static void tool_read(json_object *args, TOOLRES *res) {
   int has_limit = G(args, "limit") != 0;
   int offset = has_offset ? GN(args, "offset", 1) : 1;
   int limit = has_limit ? GN(args, "limit", 0) : 0;
-  if(has_offset && !(json_object_get_type(G(args, "offset")) == json_type_int || json_object_get_type(G(args, "offset")) == json_type_double)) {
+  if(has_offset && !is_json_number(G(args, "offset"))) {
     terr(res, "read: offset must be a number"); return;
   }
-  if(has_limit && !(json_object_get_type(G(args, "limit")) == json_type_int || json_object_get_type(G(args, "limit")) == json_type_double)) {
+  if(has_limit && !is_json_number(G(args, "limit"))) {
     terr(res, "read: limit must be a number"); return;
   }
   size_t len = 0; int e = 0;
@@ -1367,8 +1367,7 @@ static void tool_bash(json_object *args, TOOLRES *res, double deadline) {
   if(!*q) { terr(res, "bash: \"command\" must not be blank"); return; }
   double timeout_secs = TO > 0 ? (double)TO : 0;
   if(G(args, "timeout")) {
-    json_object *tv = G(args, "timeout");
-    if(!(json_object_get_type(tv) == json_type_int || json_object_get_type(tv) == json_type_double)) {
+    if(!is_json_number(G(args, "timeout"))) {
       terr(res, "bash: timeout must be a number of seconds"); return;
     }
     timeout_secs = GD(args, "timeout", 0);
@@ -1403,6 +1402,13 @@ static int valid_tool_name(const char *s) {
   return 1;
 }
 
+static int normalized_eq(const char *norm, const char *name) {
+  if(!name) return 0;
+  char n[128];
+  normalize_name(name, n, sizeof n);
+  return !strcmp(norm, n);
+}
+
 static void tool_define_tool(json_object *args, TOOLRES *res) {
   const char *name = GS(args, "name");
   const char *desc = GS(args, "description");
@@ -1420,19 +1426,14 @@ static void tool_define_tool(json_object *args, TOOLRES *res) {
   char norm[128];
   normalize_name(name, norm, sizeof norm);
   for(int i = 0; i < tool_def_count(); i++) {
-    char bn[128];
-    normalize_name(DEFS[i].name, bn, sizeof bn);
-    if(!strcmp(norm, bn)) {
+    if(normalized_eq(norm, DEFS[i].name)) {
       terr(res, "define_tool: \"%s\" conflicts with built-in tool \"%s\"", name, DEFS[i].name);
       return;
     }
   }
   for(int i = 0; i < mcp_tool_count(); i++) {
     const char *mn = mcp_tool_name(i);
-    if(!mn) continue;
-    char on[128];
-    normalize_name(mn, on, sizeof on);
-    if(!strcmp(norm, on)) {
+    if(mn && normalized_eq(norm, mn)) {
       terr(res, "define_tool: \"%s\" conflicts with MCP tool \"%s\"", name, mn);
       return;
     }
@@ -1442,9 +1443,7 @@ static void tool_define_tool(json_object *args, TOOLRES *res) {
     json_object *d = json_object_array_get_idx(cust, (int)i);
     const char *on = d ? GS(d, "name") : 0;
     if(!on || !strcmp(on, name)) continue;
-    char cn[128];
-    normalize_name(on, cn, sizeof cn);
-    if(!strcmp(cn, norm)) {
+    if(normalized_eq(norm, on)) {
       terr(res, "define_tool: \"%s\" conflicts with existing tool \"%s\"", name, on);
       return;
     }
