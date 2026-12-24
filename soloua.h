@@ -130,6 +130,18 @@ int mcp_is_tool(const char *name);
 void mcp_call_tool(const char *name, json_object *args, TOOLRES *res);
 void mcp_list_info(void);
 
+/* Plugins (plugin.c, ABI in soloua_plugin.h) */
+void plugin_init(void);
+void plugin_shutdown(void);
+void plugin_list_info(void);
+int plugin_worker_main(int argc, char **argv);
+char *plugin_user_prompt_hook(const char *prompt);
+int plugin_pre_tool_hook(const char *tool, json_object *args, int nested,
+                         double deadline, char **deny_out);
+void plugin_post_tool_hook(const char *tool, json_object *args, int nested,
+                           TOOLRES *res, double deadline);
+void plugin_turn_end_hook(const char *status, const char *reply, long long duration_ms);
+
 /* Codemode (LuaJIT) */
 int run_codemode_tool(json_object *args, TOOLRES *res);
 int run_custom_tool(json_object *def, json_object *args, TOOLRES *res, double deadline);

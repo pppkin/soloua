@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "server": "https://api.day.app",
+  "key": "YOUR_BARK_KEY",
+  "group": "soloua",
+  "minRunSeconds": 8,
+  "onSettled": true,
+  "showProject": true
+}

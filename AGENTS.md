@@ -20,6 +20,7 @@ make test     # mock provider, no network/API key required
 - `tools.c` — built-in tools, custom tool definitions/schema, bash runner.
 - `codemode.c` — LuaJIT sandbox, fork worker IPC, tool bridge, store, discovery, output format.
 - `mcp.c` — minimal MCP stdio client: config discovery, initialize/tools/list/tools/call, exposed as `mcp__<server>__<tool>`.
+- `plugin.c` — shared-library hook plugins: discovery, probe worker, C ABI vtable, `call_tool` bridge, event chains and failure policy; public ABI in `soloua_plugin.h`.
 - `soloua.h` — shared types/API.
 - `docs/codemode.md` — codemode contract; keep it in sync with behavior.
 - `tests/soloua_tests.py` — end-to-end tests against a scripted mock server.

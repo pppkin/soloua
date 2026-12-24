@@ -1209,11 +1209,14 @@ static int ask(const char *in) {
   double t0 = now_mono();
   int treq = 0, dead_rounds = 0, rc = 0;
   long long tpt = 0, tct = 0, ttt = 0;
+  char *last_reply = 0;
   json_object *ms = G(SSN, "messages");
   if(!ms) return 1;
+  char *hooked = plugin_user_prompt_hook(in);
   json_object *um = json_object_new_object();
   A(um, "role", S("user"));
-  A(um, "content", S(in));
+  A(um, "content", S(hooked ? hooked : ""));
+  free(hooked);
   json_object_array_add(ms, um);
   session_save();
   for(;;) {
@@ -1259,6 +1262,7 @@ static int ask(const char *in) {
              CLR ? GRY : "", CLR ? OF : "", CLR ? GRY : "", rs, CLR ? OF : "", CLR ? GRY : "", CLR ? OF : "");
     const char *co = GS(m, "content");
     if(co && *co) {
+      setstr(&last_reply, co);
       printf("%s", co);
       if(co[strlen(co) - 1] != '\n') puts("");
     }
@@ -1296,6 +1300,10 @@ static int ask(const char *in) {
     break;
   }
   turn_end(t0, treq, tpt, tct, ttt);
+  plugin_turn_end_hook(rc == 0 ? "ok" : (rc == 130 ? "interrupted" : "error"),
+                       last_reply ? last_reply : "",
+                       (long long)((now_mono() - t0) * 1000.0));
+  free(last_reply);
   return rc;
 }
 
@@ -1327,6 +1335,7 @@ static int cmd_export(char *l);
 static int cmd_usage(char *l);
 static int cmd_skills(char *l);
 static int cmd_mcp(char *l);
+static int cmd_plugins(char *l);
 static int cmd_compact(char *l);
 static int cmd_context(char *l);
 static int cmd_config(char *l);
@@ -1349,6 +1358,7 @@ static const CMD CMDS[] = {
   { "usage", "", "show accumulated token usage for this session", 0, cmd_usage },
   { "skills", "", "list available Agent Skills", 0, cmd_skills },
   { "mcp", "", "list configured MCP servers and tools", 0, cmd_mcp },
+  { "plugins", "", "list loaded plugins, hooks, and errors", 0, cmd_plugins },
   { "compact", "", "compact older conversation history now (deterministic, no model call)", 0, cmd_compact },
   { "context", "", "show context window, budget, estimate and compaction state", 0, cmd_context },
   { "config", "[show|path|schema|init]", "show effective config or inspect schema/path/template", 0, cmd_config },
@@ -2193,6 +2203,12 @@ static int cmd_mcp(char *l) {
   return 0;
 }
 
+static int cmd_plugins(char *l) {
+  (void)l;
+  plugin_list_info();
+  return 0;
+}
+
 static int cmd_compact(char *l) {
   (void)l;
   if(!tuck_compact(1)) puts("Nothing to compact.");
@@ -2409,6 +2425,8 @@ static int dispatch(const char *l) {
 /* main                                                                      */
 
 int main(int argc, char **argv) {
+  if(argc >= 2 && !strcmp(argv[1], "--plugin-worker"))
+    return plugin_worker_main(argc, argv);
   char cwd[4096], pb[64], *ln, *ac, *nx, *task;
   const char *e, *prompt = 0, *cfgsub = 0;
   struct stat st;
@@ -2504,6 +2522,7 @@ int main(int argc, char **argv) {
   load_user_commands();
   load_skills();
   mcp_init();
+  plugin_init();
   rl_signal_event_hook = ci_hook;
   rl_attempted_completion_function = command_completion;
 
@@ -2574,6 +2593,7 @@ int main(int argc, char **argv) {
     (void)dispatch(ac);
     free(ac);
   }
+  plugin_shutdown();
   free_user_commands();
   free_skills();
   free(EP); free(KEY); free(MOD); free(RSN); free(SF); free(SDIR); free(TMP); free(UA); free(SESS_HDR); free(SYS);

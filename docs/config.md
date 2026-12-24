@@ -16,6 +16,7 @@ The directory containing that file is the **config dir**. Besides `config` it is
 | `skills/<name>/SKILL.md` | User Agent Skills ([docs/skills.md](skills.md)) |
 | `commands/<name>.md` | User custom slash commands ([docs/instructions.md](instructions.md)) |
 | `mcp.json` | User MCP stdio servers ([docs/mcp.md](mcp.md)) |
+| `plugins/*.so` | User hook plugins ([docs/plugins.md](plugins.md)) |
 
 ## Introspection
 

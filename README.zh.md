@@ -8,6 +8,7 @@
 - [`docs/instructions.md`](docs/instructions.md) — AGENTS.md / CLAUDE.md 指令与自定义斜杠命令
 - [`docs/skills.md`](docs/skills.md) — Agent Skills 发现与调用
 - [`docs/mcp.md`](docs/mcp.md) — MCP stdio/HTTP servers 与项目级配置
+- [`docs/plugins.md`](docs/plugins.md) — 共享库 hook 插件与 C ABI
 - [`docs/codemode.md`](docs/codemode.md) — LuaJIT codemode 参考
 
 一个 C99 编写的极简 coding agent：readline REPL、OpenAI-compatible chat provider、内置工具，以及一个 LuaJIT codemode 沙盒。在 codemode 中，模型写一小段 Lua 脚本，在沙盒里组合工具调用、筛选大输出，只有脚本的结果回到对话上下文。
@@ -17,6 +18,7 @@
 - OpenAI-compatible chat-completions provider；会话保存在工作目录的 `.soloua_sess.json`。
 - 基础工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`。`read` 同时支持文本文件和图片附件（按内容识别 JPEG、非动图 PNG、GIF、WebP、BMP）。
 - 支持 Agent Skills（`SKILL.md` 自动发现、system prompt 注入名称/描述/路径、`/<skill>` 调用）和基于 stdio 或 Streamable HTTP 的 MCP servers（`mcp.json` 配置，工具以 `mcp__<server>__<tool>` 暴露给模型与 codemode）。
+- hook 插件：本地 `.so` 共享库可导出 [`soloua_plugin.h`](soloua_plugin.h) 中的 C ABI，在 `user_prompt`、`pre_tool`、`post_tool`、`turn_end` 时机介入；每个 hook 在隔离 worker 中运行，有硬超时和可选的 fail-closed 拒绝策略。
 - `define_tool`：模型可以在会话中定义/更新自己的 LuaJIT 工具；新工具立即出现在工具 schema 和 codemode 的 `tools.*` 中，持久化在会话里，让工具集不断扩展。
 - `codemode`：嵌入 LuaJIT 的沙盒，提供 `tools.*`、`text()`、`return`、`print`/`console.*`、`exit()`、`store()`/`load()`、`api()`、`ALL_TOOLS`、`searchTools()`、`describeTool()`、结果截断、超时、内存限制，以及成功才提交的 store。
 - `codemode` 在 fork 出的独立 LuaJIT worker 中运行：JIT 保持开启，`timeout_ms` 和 Ctrl-C 由父进程直接 kill worker 实现，不需要指令 hook。
@@ -116,6 +118,7 @@ soloua -p '!make test'   # 直接执行 shell，退出码就是命令退出码
 > /usage                 # 显示当前 session 累计 token 用量
 > /skills                # 列出已发现的 Agent Skills
 > /mcp                   # 列出 MCP servers 和工具
+> /plugins               # 列出 hook 插件与加载错误
 > /compact               # 立即确定性压缩旧对话（不调用模型）
 > /context               # 显示 context_window、预算、当前估算和压缩状态
 > /models                # 列出 endpoint 的模型
@@ -157,6 +160,10 @@ Soloua 支持 Agent Skills 的 `SKILL.md` 格式。启动时扫描：
 - git root 和当前目录的 `.agents/skills/<name>/SKILL.md` 与 `.soloua/skills/<name>/SKILL.md`
 
 目录名可作为默认 skill 名称；`SKILL.md` 开头可用 `---` front matter 提供 `name:` 和 `description:`。system prompt 只注入每个 skill 的 name、description 和 `SKILL.md` 路径，不会预先读入正文；模型在任务匹配时用 `read` 工具读取。`/skills` 列出所有已发现 skill，`/<skill-name> [arguments]` 会发送一条要求模型使用该 skill 的任务并附上参数。项目目录中的同名 skill 会覆盖用户目录中的定义。完整发现顺序和格式见 [`docs/skills.md`](docs/skills.md)。
+
+### 插件
+
+Soloua 从配置目录 `plugins/`、git root `.soloua/plugins/` 和当前目录 `.soloua/plugins/` 加载本地共享库 hook 插件（同名插件由后扫描的目录覆盖）。插件导出 `soloua_plugin.h` 中的固定 C hook 符号，可介入 `user_prompt`（改写用户输入）、`pre_tool`（拒绝危险工具调用）、`post_tool`（改写/脱敏工具结果）和 `turn_end`（通知与回合摘要）。每个 hook 在独立 worker 进程中执行并有硬超时；hook 可以通过 `soloua_api` vtable 同步调用 Soloua 工具，且 hook 内部发起的工具调用不会再次触发 hook。默认失败只报告并忽略；插件声明 `SOLOUA_PLUGIN_FAIL_CLOSED` 时，`pre_tool` 失败会拒绝工具。`/plugins` 列出已加载插件、hook、路径和加载错误。ABI、事件 schema、失败规则和 macOS 注意事项见 [`docs/plugins.md`](docs/plugins.md)。
 
 ### MCP
 
@@ -290,7 +297,7 @@ console.log("next page", page + 5, "missing?", not ok)
 make test
 ```
 
-`test.sh` 运行 `tests/soloua_tests.py`：在本地启动 mock OpenAI endpoint，把模型响应脚本化，覆盖 provider 请求 schema、REPL 命令、会话恢复/清空、基础工具、`define_tool` 自定义工具（直接调用、codemode 调用、schema 更新、持久化、超时、递归保护）、LuaJIT codemode（fork worker 工具桥接、store、发现接口、选项、超时/内存/输出限制、错误格式、沙盒逃逸面、SIGINT）、bash 截断/超时、上下文配置（文件/环境变量/API context_window 与 128K 回退）、自动/手动压缩、工作集整文件携带、recall（query/index/codemode）、Agent Skills 发现与调用、MCP stdio 与 Streamable HTTP server（initialize/tools/list/tools/call、headers、session id、JSON 与 SSE 响应、codemode 调用）等。无需网络和 API key。
+`test.sh` 运行 `tests/soloua_tests.py`：在本地启动 mock OpenAI endpoint，把模型响应脚本化，覆盖 provider 请求 schema、REPL 命令、会话恢复/清空、基础工具、`define_tool` 自定义工具（直接调用、codemode 调用、schema 更新、持久化、超时、递归保护）、LuaJIT codemode（fork worker 工具桥接、store、发现接口、选项、超时/内存/输出限制、错误格式、沙盒逃逸面、SIGINT）、bash 截断/超时、上下文配置（文件/环境变量/API context_window 与 128K 回退）、自动/手动压缩、工作集整文件携带、recall（query/index/codemode）、Agent Skills 发现与调用、hook 插件（ABI 编译、发现与覆盖、prompt 改写、pre/post 工具决策、codemode structured 脱敏、hook 工具桥接与重入隔离、turn_end 摘要、fail-open/fail-closed、超时、损坏共享库）、MCP stdio 与 Streamable HTTP server（initialize/tools/list/tools/call、headers、session id、JSON 与 SSE 响应、codemode 调用）等。无需网络和 API key。
 
 ## 故障排查
 

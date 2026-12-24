@@ -16,12 +16,17 @@ PKG_CONFIG = $(if $(PKG_CONFIG_PATH),PKG_CONFIG_PATH="$(PKG_CONFIG_PATH)" )pkg-c
 PKG_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(PKGS))
 PKG_LIBS := $(shell $(PKG_CONFIG) --libs $(PKGS)) -lm
 
+UNAME_S := $(shell uname -s)
+ifneq ($(UNAME_S),Darwin)
+PLUGIN_LIBS := -ldl
+endif
+
 CFLAGS ?= -Wall -Wextra -O2 -std=c99 -march=native
 CPPFLAGS += $(PKG_CFLAGS)
-LDLIBS += $(PKG_LIBS)
+LDLIBS += $(PKG_LIBS) $(PLUGIN_LIBS)
 
 TARGET = soloua
-SRCS = main.c util.c tools.c codemode.c tuck.c mcp.c
+SRCS = main.c util.c tools.c codemode.c tuck.c mcp.c plugin.c
 OBJS = $(SRCS:.c=.o)
 DEBUG_CFLAGS ?= -Wall -Wextra -O0 -g -std=c99
 
@@ -37,6 +42,7 @@ tools.o: tools.c soloua.h
 codemode.o: codemode.c soloua.h
 tuck.o: tuck.c soloua.h
 mcp.o: mcp.c soloua.h
+plugin.o: plugin.c soloua.h soloua_plugin.h
 
 .c.o:
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
@@ -46,7 +52,7 @@ test: $(TARGET)
 
 debug: $(TARGET)-debug
 
-$(TARGET)-debug: $(SRCS) soloua.h
+$(TARGET)-debug: $(SRCS) soloua.h soloua_plugin.h
 	$(CC) $(DEBUG_CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TARGET)-debug $(SRCS) $(LDLIBS)
 
 valgrind: debug

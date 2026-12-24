@@ -1512,6 +1512,13 @@ int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, 
   if(!args) args = json_object_new_object();
   else json_object_get(args);
   res->dispatched = 1;
+  char *deny = 0;
+  if(plugin_pre_tool_hook(name, args, nested, deadline, &deny)) {
+    res->is_error = 1;
+    res->text = deny ? deny : xstrdup("Tool call denied by plugin");
+    json_object_put(args);
+    return res->dispatched;
+  }
   if(def) {
     if(!strcmp(name, "read")) tool_read(args, res);
     else if(!strcmp(name, "write")) tool_write(args, res);
@@ -1531,6 +1538,7 @@ int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, 
   } else {
     mcp_call_tool(name, args, res);
   }
+  plugin_post_tool_hook(name, args, nested, res, deadline);
   json_object_put(args);
   return res->dispatched;
 }

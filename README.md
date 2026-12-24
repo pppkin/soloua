@@ -10,6 +10,7 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 - [`docs/instructions.md`](docs/instructions.md) — AGENTS.md / CLAUDE.md instructions and custom slash commands
 - [`docs/skills.md`](docs/skills.md) — Agent Skills discovery and invocation
 - [`docs/mcp.md`](docs/mcp.md) — MCP stdio/HTTP servers and per-project configuration
+- [`docs/plugins.md`](docs/plugins.md) — shared-library hook plugins and the C ABI
 - [`docs/codemode.md`](docs/codemode.md) — LuaJIT codemode reference
 
 - Single C99 binary linked against `libcurl`, `json-c`, `readline`, and `LuaJIT`; no framework, runtime dependency management, or daemon.
@@ -17,6 +18,7 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 - OpenAI-compatible chat-completions provider; sessions live in `.soloua_sess.json` in the working directory.
 - Basic tools: `read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`. `read` supports text files and image attachments (JPEG, non-animated PNG, GIF, WebP, BMP detected by content).
 - Agent Skills support (`SKILL.md` discovery, name/description/path injected into the system prompt, `/<skill>` invocation) and MCP servers over stdio or Streamable HTTP (`mcp.json` configuration; tools exposed to the model and codemode as `mcp__<server>__<tool>`).
+- Hook plugins: local `.so` shared libraries exporting the C ABI in [`soloua_plugin.h`](soloua_plugin.h) can intercept `user_prompt`, `pre_tool`, `post_tool`, and `turn_end`; each hook runs in an isolated worker with hard timeouts and optional fail-closed denial.
 - `define_tool`: the model can define/update its own LuaJIT tools during a session. New tools immediately appear in the tool schema and codemode's `tools.*`, persist in the session, and expand the toolkit over time.
 - `codemode`: an embedded LuaJIT sandbox providing `tools.*`, `text()`, `return`, `print`/`console.*`, `exit()`, `store()`/`load()`, `api()`, `ALL_TOOLS`, `searchTools()`, `describeTool()`, output truncation, timeouts, memory limits, and commit-on-success store writes.
 - `codemode` runs in a forked LuaJIT worker: JIT stays enabled, while `timeout_ms` and Ctrl-C kill the worker from the parent process without instruction hooks.
@@ -116,6 +118,7 @@ Each session stores a stable `session_id` (UUID) in `.soloua_sess.json` and send
 > /usage                 # show accumulated token usage for this session
 > /skills                # list discovered Agent Skills
 > /mcp                   # list MCP servers and tools
+> /plugins               # list hook plugins and load errors
 > /compact               # compact old conversation deterministically now (no model call)
 > /context               # show context_window, budget, current estimate, and compaction state
 > /models                # list models offered by the endpoint
@@ -157,6 +160,10 @@ Soloua supports the Agent Skills `SKILL.md` format. At startup it scans:
 - `.agents/skills/<name>/SKILL.md` and `.soloua/skills/<name>/SKILL.md` at git root and cwd
 
 The directory name is the default skill name; `SKILL.md` may open with `---` front matter providing `name:` and `description:`. The system prompt only injects each skill's name, description, and `SKILL.md` path without preloading the body; the model reads it with the `read` tool when relevant. `/skills` lists discovered skills; `/<skill-name> [arguments]` sends a task asking the model to use that skill with the arguments. A project skill overrides a same-named user skill. See [`docs/skills.md`](docs/skills.md) for the full discovery order and format.
+
+### Plugins
+
+Soloua loads local shared-library hook plugins from config dir `plugins/`, git root `.soloua/plugins/`, and cwd `.soloua/plugins/` (same-named plugins are overridden by later directories). Plugins export fixed C hook symbols from `soloua_plugin.h` for `user_prompt` (rewrite user input), `pre_tool` (deny dangerous tool calls), `post_tool` (rewrite/redact tool results), and `turn_end` (notifications and summaries). Each hook runs in a fresh worker process with a hard timeout; hooks can call Soloua tools synchronously through the `soloua_api` vtable, and tool calls made from hooks do not re-trigger hooks. Failures are reported and ignored by default, or deny `pre_tool` when the plugin advertises `SOLOUA_PLUGIN_FAIL_CLOSED`. `/plugins` lists loaded plugins, hooks, paths, and load errors. See [`docs/plugins.md`](docs/plugins.md) for the ABI, event schemas, failure rules, and macOS notes.
 
 ### MCP
 
@@ -290,7 +297,7 @@ Core contract (see [`docs/codemode.md`](docs/codemode.md) for details):
 make test
 ```
 
-`test.sh` runs `tests/soloua_tests.py`: it starts a local mock OpenAI endpoint and scripts model responses, covering provider request schema, REPL commands, session resume/clear, basic tools, `define_tool` custom tools (direct calls, codemode calls, schema updates, persistence, timeout, recursion guard), LuaJIT codemode (fork worker tool bridge, store, discovery, options, timeout/memory/output limits, error format, sandbox escape surface, SIGINT), bash truncation/timeout, context configuration (file/env/API context_window and 128K fallback), automatic/manual compaction, whole working-set carrying, recall (query/index/codemode), Agent Skills discovery and invocation, MCP stdio and Streamable HTTP servers (initialize/tools/list/tools/call, headers, session id, JSON and SSE responses, codemode invocation), etc. No network or API key required.
+`test.sh` runs `tests/soloua_tests.py`: it starts a local mock OpenAI endpoint and scripts model responses, covering provider request schema, REPL commands, session resume/clear, basic tools, `define_tool` custom tools (direct calls, codemode calls, schema updates, persistence, timeout, recursion guard), LuaJIT codemode (fork worker tool bridge, store, discovery, options, timeout/memory/output limits, error format, sandbox escape surface, SIGINT), bash truncation/timeout, context configuration (file/env/API context_window and 128K fallback), automatic/manual compaction, whole working-set carrying, recall (query/index/codemode), Agent Skills discovery and invocation, hook plugins (ABI compile, discovery/override, prompt rewrite, pre/post tool decisions, codemode structured redaction, hook tool bridge bypass, turn_end summary, fail-open/fail-closed, timeout, broken library), MCP stdio and Streamable HTTP servers (initialize/tools/list/tools/call, headers, session id, JSON and SSE responses, codemode invocation), etc. No network or API key required.
 
 ## Troubleshooting
 

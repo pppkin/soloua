@@ -19,6 +19,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./soloua")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP_ROOTS = []
 
 
@@ -2195,6 +2196,319 @@ def test_interrupts():
     contains(out, "Command interrupted", "Ctrl-C interrupts bash tool")
 
 
+
+def build_test_plugin(out_path, source, defines=None):
+    # Compile a small C plugin against soloua_plugin.h.
+    src = out_path + ".c"
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(src, "w") as f:
+        f.write(source)
+    cc = os.environ.get("CC", "cc")
+    flags = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared"]
+    cmd = [cc] + flags + ["-fPIC", "-I", REPO, "-o", out_path, src]
+    for d in defines or []:
+        cmd.insert(1, "-D" + d)
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError("plugin compile failed: " + p.stdout + p.stderr)
+    return out_path
+
+
+PLUGIN_DEMO_SRC = r'''
+#include "soloua_plugin.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+const soloua_plugin_desc soloua_plugin = {
+  SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc),
+  "demo", "demo hooks plugin", SOLOUA_PLUGIN_FAIL_CLOSED, 0
+};
+
+int soloua_hook_user_prompt(const soloua_api *api, const char *ctx) {
+  if(strstr(ctx, "\"event\":\"user_prompt\""))
+    api->set_result(api->ctx, "{\"prompt\":\"go [hooked]\"}");
+  return 0;
+}
+
+int soloua_hook_pre_tool(const soloua_api *api, const char *ctx) {
+  if(strstr(ctx, "\"tool\":\"read\"")) {
+    api->set_result(api->ctx, "{\"deny\":\"read denied\"}");
+    return 0;
+  }
+  if(strstr(ctx, "\"tool\":\"ls\"")) {
+    const char *r = api->call_tool(api->ctx, "read", "{\"path\":\"note.txt\"}");
+    fprintf(stderr, "PLUGIN_BRIDGE=%s\n", r ? r : "NULL");
+    api->set_result(api->ctx, "{\"deny\":\"ls denied\"}");
+    return 0;
+  }
+  if(strstr(ctx, "\"tool\":\"bash\"") && strstr(ctx, "DANGER"))
+    api->set_result(api->ctx, "{\"deny\":\"dangerous command blocked\"}");
+  return 0;
+}
+
+int soloua_hook_post_tool(const soloua_api *api, const char *ctx) {
+  if(strstr(ctx, "\"tool\":\"bash\"") && strstr(ctx, "SEKRET"))
+    api->set_result(api->ctx, "{\"result\":{\"text\":\"[redacted]\"}}");
+  return 0;
+}
+
+int soloua_hook_turn_end(const soloua_api *api, const char *ctx) {
+  (void)api;
+  const char *p = getenv("SOLOUA_TEST_NOTIFY");
+  if(!p) return 0;
+  FILE *f = fopen(p, "a");
+  if(!f) return 0;
+  fputs(ctx, f);
+  fputc('\n', f);
+  fclose(f);
+  return 0;
+}
+'''
+
+PLUGIN_CRASH_SRC = r'''
+#include "soloua_plugin.h"
+#ifdef FAIL_CLOSED
+const soloua_plugin_desc soloua_plugin = {
+  SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc),
+  "crash_closed", "crash closed", SOLOUA_PLUGIN_FAIL_CLOSED, 0
+};
+#else
+const soloua_plugin_desc soloua_plugin = {
+  SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc),
+  "crash_open", "crash open", 0, 0
+};
+#endif
+int soloua_hook_pre_tool(const soloua_api *api, const char *ctx) {
+  (void)api; (void)ctx;
+  volatile int *p = 0;
+  *p = 1;
+  return 0;
+}
+'''
+
+PLUGIN_SLOW_SRC = r'''
+#include "soloua_plugin.h"
+const soloua_plugin_desc soloua_plugin = {
+  SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc),
+  "slow", "slow timeout", SOLOUA_PLUGIN_FAIL_CLOSED, 250
+};
+int soloua_hook_pre_tool(const soloua_api *api, const char *ctx) {
+  (void)api; (void)ctx;
+  for(;;) {}
+}
+'''
+
+
+def test_plugins_hooks_and_abi():
+    d = make_workdir({"note.txt": "note-content"})
+    pdir = os.path.join(d, ".soloua", "plugins")
+    build_test_plugin(os.path.join(pdir, "demo.so"), PLUGIN_DEMO_SRC)
+    notify = os.path.join(d, "notify.log")
+    cm_code = ('local r = tools.bash({command="echo SEKRET"})\n'
+               'if type(r) == "table" then return "table:" .. r.output end\n'
+               'return "text:" .. r')
+    srv = Server([
+        tool_call("bash", {"command": "echo DANGER"}),
+        tool_call("bash", {"command": "echo SEKRET"}),
+        tool_call("codemode", {"code": cm_code}),
+        tool_call("ls", {"path": "."}),
+        {"role": "assistant", "content": "final plugin answer"},
+    ])
+    r = run(None, args=["-p", "go"], server=srv, workdir=d,
+            env={"SOLOUA_TEST_NOTIFY": notify})
+    srv.close()
+    check(r["rc"] == 0, "plugin run exits 0", r)
+    msgs = tool_messages(r)
+    check(len(msgs) == 4, "four tool messages recorded", str(msgs))
+    if len(msgs) == 4:
+        contains(msgs[0], 'denied by plugin "demo": dangerous command blocked',
+                 "pre_tool denies dangerous bash call", msgs[0])
+        contains(msgs[1], "[redacted]", "post_tool rewrites bash result", msgs[1])
+        check("SEKRET" not in msgs[1], "post_tool hides secret text", msgs[1])
+        contains(msgs[2], "text:[redacted]", "post_tool redaction reaches codemode")
+        check("SEKRET" not in msgs[2], "redacted structured result not leaked to codemode", msgs[2])
+        contains(msgs[3], 'denied by plugin "demo": ls denied',
+                 "pre_tool denies ls after hook tool call", msgs[3])
+    contains(r["err"], "PLUGIN_BRIDGE=", "plugin call_tool produces result")
+    contains(r["err"], "note-content", "plugin call_tool ran read tool")
+    check("read denied" not in r["err"], "tool calls from hooks bypass hooks", r["err"])
+    first_user = [m for m in last_request_messages(r) if m.get("role") == "user"]
+    check(first_user and first_user[0]["content"] == "go [hooked]",
+          "user_prompt hook rewrites prompt", str(first_user))
+    lines = [l for l in open(notify).read().splitlines() if l.strip()]
+    check(len(lines) == 1, "turn_end hook runs once", str(lines))
+    if lines:
+        tc = json.loads(lines[0])
+        check(tc.get("event") == "turn_end" and tc.get("status") == "ok",
+              "turn_end context has event and status", str(tc))
+        check(tc.get("reply") == "final plugin answer",
+              "turn_end carries final reply summary", str(tc))
+        check(bool(tc.get("session_id")) and bool(tc.get("cwd")),
+              "turn_end carries session id and cwd", str(tc))
+        check(isinstance(tc.get("duration_ms"), int) and tc["duration_ms"] >= 0,
+              "turn_end carries turn duration", str(tc))
+    srv2 = Server([])
+    r2 = run(None, args=[], server=srv2, workdir=d, input_text="/plugins\n/quit\n")
+    srv2.close()
+    contains(r2["out"], "demo", "/plugins lists plugin name")
+    contains(r2["out"], "user_prompt,pre_tool,post_tool,turn_end",
+             "/plugins lists exported hooks")
+    contains(r2["out"], "demo hooks plugin", "/plugins shows description")
+    contains(r2["out"], os.path.join(pdir, "demo.so"), "/plugins shows plugin path")
+    contains(r2["out"], "fail_closed", "/plugins shows fail_closed flag")
+
+
+def test_plugin_discovery_override():
+    d = make_workdir()
+    cfg = os.path.join(d, "config")
+    pdir = os.path.join(d, ".soloua", "plugins")
+    build_test_plugin(os.path.join(cfg, "plugins", "same.so"), PLUGIN_DEMO_SRC)
+    build_test_plugin(os.path.join(cfg, "plugins", "useronly.so"), PLUGIN_DEMO_SRC)
+    build_test_plugin(os.path.join(pdir, "same.so"), PLUGIN_DEMO_SRC)
+    srv = Server([])
+    r = run(None, args=[], server=srv, workdir=d, input_text="/plugins\n/quit\n",
+            env={"SOLOUA_CONFIG": os.path.join(cfg, "config")})
+    srv.close()
+    contains(r["out"], "useronly", "config dir plugins are discovered")
+    project_path = os.path.join(pdir, "same.so")
+    cfg_path = os.path.join(cfg, "plugins", "same.so")
+    contains(r["out"], project_path, "project plugin overrides config plugin")
+    check(cfg_path not in r["out"], "overridden config plugin path is not listed", r["out"])
+
+
+def test_plugin_failures_and_timeout():
+    d = make_workdir()
+    pdir = os.path.join(d, ".soloua", "plugins")
+    os.makedirs(pdir, exist_ok=True)
+    with open(os.path.join(pdir, "broken.so"), "w") as f:
+        f.write("not an elf\n")
+    srv = Server([{"role": "assistant", "content": "still works"}])
+    r = run(None, args=["-p", "go"], server=srv, workdir=d)
+    srv.close()
+    check(r["rc"] == 0, "broken plugin does not fail startup", r)
+    contains(r["err"], 'soloua: plugin "broken":', "broken plugin reports diagnostic")
+    contains(r["out"], "still works", "agent works with broken plugin")
+
+    d = make_workdir()
+    build_test_plugin(os.path.join(d, ".soloua", "plugins", "crash_open.so"), PLUGIN_CRASH_SRC)
+    srv = Server([tool_call("bash", {"command": "echo ran"}),
+                  {"role": "assistant", "content": "ok"}])
+    r = run(None, args=["-p", "go"], server=srv, workdir=d)
+    srv.close()
+    contains(r["err"], 'soloua: plugin "crash_open" (pre_tool):',
+             "crashed fail-open hook reports diagnostic")
+    contains(last_tool(r), "ran", "crashed fail-open hook lets tool execute")
+
+    d = make_workdir()
+    build_test_plugin(os.path.join(d, ".soloua", "plugins", "crash_closed.so"),
+                      PLUGIN_CRASH_SRC, ["FAIL_CLOSED"])
+    srv = Server([tool_call("bash", {"command": "echo ran"}),
+                  {"role": "assistant", "content": "ok"}])
+    r = run(None, args=["-p", "go"], server=srv, workdir=d)
+    srv.close()
+    contains(last_tool(r), 'denied by plugin "crash_closed":',
+             "crashed fail_closed hook denies tool")
+    contains(r["err"], 'soloua: plugin "crash_closed" (pre_tool):',
+             "crashed fail_closed hook reports diagnostic")
+
+    d = make_workdir()
+    build_test_plugin(os.path.join(d, ".soloua", "plugins", "slow.so"), PLUGIN_SLOW_SRC)
+    srv = Server([tool_call("bash", {"command": "echo ran"}),
+                  {"role": "assistant", "content": "ok"}])
+    t0 = time.time()
+    r = run(None, args=["-p", "go"], server=srv, workdir=d)
+    elapsed = time.time() - t0
+    srv.close()
+    contains(last_tool(r), 'denied by plugin "slow": hook timed out',
+             "timed out fail_closed hook denies tool")
+    contains(r["err"], 'soloua: plugin "slow" (pre_tool): hook timed out',
+             "timed out hook reports diagnostic")
+    check(elapsed < 5, "hook timeout is enforced promptly", str(elapsed))
+
+
+
+def test_bark_notify_example():
+    src = os.path.join(REPO, "examples", "bark-notify", "bark-notify.c")
+    d = make_workdir()
+    out = os.path.join(d, ".soloua", "plugins", "bark-notify.so")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    cc = os.environ.get("CC", "cc")
+    try:
+        cflags = subprocess.check_output(["pkg-config", "--cflags", "json-c"], text=True).split()
+        libs = subprocess.check_output(["pkg-config", "--libs", "json-c"], text=True).split()
+    except Exception as ex:
+        check(False, "pkg-config json-c available for bark plugin", str(ex))
+        return
+    flags = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared"]
+    cmd = [cc] + flags + ["-fPIC", "-I", REPO] + cflags + ["-o", out, src] + libs + ["-lcurl"]
+    comp = subprocess.run(cmd, capture_output=True, text=True)
+    check(comp.returncode == 0, "bark-notify example compiles", comp.stdout + comp.stderr)
+    if comp.returncode != 0:
+        return
+
+    posts = []
+    class Bark(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(n).decode()
+            posts.append((self.path, self.headers.get("Content-Type", ""), json.loads(body)))
+            data = b'{"code":200}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    bark = HTTPServer(("127.0.0.1", 0), Bark)
+    threading.Thread(target=bark.serve_forever, daemon=True).start()
+    cfgdir = os.path.join(d, "config")
+    os.makedirs(cfgdir, exist_ok=True)
+    cfgpath = os.path.join(d, "bark-notify.json")
+    def write_cfg(min_run):
+        with open(cfgpath, "w") as f:
+            json.dump({
+                "enabled": True, "server": f"http://127.0.0.1:{bark.server_port}",
+                "key": "k/ey+1", "group": "soloua-test", "minRunSeconds": min_run,
+                "showProject": True,
+            }, f)
+    write_cfg(0)
+    srv = Server([{"role": "assistant", "content": "all \x1b[31mdone\x1b[0m here\n\nread it"}])
+    r = run(None, args=["-p", "go"], server=srv, workdir=d,
+            env={"SOLOUA_BARK_CONFIG": cfgpath,
+                 "SOLOUA_CONFIG": os.path.join(cfgdir, "config")})
+    srv.close()
+    check(r["rc"] == 0, "bark plugin run exits 0", r)
+    check(len(posts) == 1, "bark plugin sends one notification on turn_end", str(posts))
+    if posts:
+        path, ctype, payload = posts[0]
+        check(path == "/k%2Fey%2B1", "bark key is URL-encoded in path", path)
+        contains(ctype, "application/json", "bark request uses JSON content type")
+        check(payload.get("group") == "soloua-test", "bark payload uses config group", str(payload))
+        check(payload.get("copy") == d, "bark payload copies cwd", str(payload))
+        check(payload.get("level") == "active", "bark payload level active", str(payload))
+        contains(payload.get("title", ""), "soloua 任务结束",
+                 "bark title announces turn end", str(payload))
+        contains(payload.get("title", ""), os.path.basename(d),
+                 "bark title includes project name", str(payload))
+        check(payload.get("body") == "all done here read it",
+              "bark body is cleaned reply summary", str(payload))
+        contains(payload.get("subtitle", ""), d,
+                 "bark subtitle includes cwd", str(payload))
+    write_cfg(3600)
+    srv2 = Server([{"role": "assistant", "content": "too quick"}])
+    r2 = run(None, args=["-p", "go"], server=srv2, workdir=d,
+             env={"SOLOUA_BARK_CONFIG": cfgpath,
+                  "SOLOUA_CONFIG": os.path.join(cfgdir, "config")})
+    srv2.close()
+    bark.shutdown()
+    bark.server_close()
+    check(r2["rc"] == 0, "bark filtered run exits 0", r2)
+    check(len(posts) == 1, "bark minRunSeconds skips quick turns", str(posts))
+
+
 def main():
     tests = [
         test_schemas_and_provider,
@@ -2217,6 +2531,10 @@ def main():
         test_tool_shell_scrubs_sensitive_env,
         test_tool_call_display,
         test_skills_discovery_and_invocation,
+        test_plugins_hooks_and_abi,
+        test_plugin_discovery_override,
+        test_plugin_failures_and_timeout,
+        test_bark_notify_example,
         test_mcp_stdio_tools,
         test_mcp_http_tools,
         test_command_table_consistency,
