@@ -1,6 +1,7 @@
 # Build artifacts
 /soloua
 /soloua.new
+/soloua-debug
 *.o
 *.a
 *.so

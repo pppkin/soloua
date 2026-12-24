@@ -36,6 +36,7 @@
 ```sh
 make                # 生成 ./soloua
 make test           # 离线端到端测试，不需要网络或 API key
+make valgrind       # 生成 ./soloua-debug 并并行运行 Valgrind 冒烟测试
 make install        # 默认 $(PREFIX)/bin/soloua
 make install DIR=$HOME/.local/bin
 make clean

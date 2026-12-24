@@ -80,8 +80,10 @@ char *xstrdup(const char *s) {
 }
 char *xstrndup(const char *s, size_t n) {
   if(!s) return 0;
-  char *p = strndup(s, n);
+  char *p = malloc(n + 1);
   if(!p) { fputs("soloua: out of memory\n", stderr); exit(1); }
+  memcpy(p, s, n);
+  p[n] = 0;
   return p;
 }
 

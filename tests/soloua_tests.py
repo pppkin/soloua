@@ -1269,6 +1269,7 @@ def test_read_edges():
         "lines.txt": "".join(f"L{i}\n" for i in range(1, 2101)),
         "long.txt": "x" * 60000 + "\n",
         "empty.txt": "",
+        "nul.txt": "abc\x00def\n",
         "crlf.txt": "\ufeffa\r\nb\r\nc\r\n",
         "multi.txt": "foo foo baz\n",
     }
@@ -1278,6 +1279,7 @@ def test_read_edges():
         (tool_call("read", {"path": "lines.txt", "offset": 9999}), "is beyond end of file (2100 lines total)", "read offset beyond end errors"),
         (tool_call("read", {"path": "long.txt"}), "exceeds 50.0KB limit", "read long line gives fallback"),
         (tool_call("read", {"path": "empty.txt"}), "", "read empty file"),
+        (tool_call("read", {"path": "nul.txt"}), "abc", "read handles NUL bytes"),
         (tool_call("read", {"path": "missing.txt"}), "Could not read file: missing.txt", "read missing file errors"),
         (tool_call("edit", {"path": "crlf.txt", "edits": [{"oldText": "b", "newText": "BEE"}]}), "Successfully replaced 1 block(s)", "edit CRLF+BOM"),
         (tool_call("edit", {"path": "multi.txt", "edits": [{"oldText": "foo", "newText": "X"}]}), "matches 2 places", "edit requires unique match"),
@@ -2218,7 +2220,10 @@ def main():
         test_manual_compact_and_clear,
         test_interrupts,
     ]
+    filters = [a for a in sys.argv[2:] if a]
     for t in tests:
+        if filters and not any(f in t.__name__ for f in filters):
+            continue
         try:
             t()
         except Exception as ex:

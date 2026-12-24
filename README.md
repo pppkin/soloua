@@ -36,6 +36,7 @@ Dependencies:
 ```sh
 make                # build ./soloua
 make test           # offline end-to-end tests; no network or API key needed
+make valgrind       # build ./soloua-debug and run a parallel Valgrind smoke suite
 make install        # default $(PREFIX)/bin/soloua
 make install DIR=$HOME/.local/bin
 make clean

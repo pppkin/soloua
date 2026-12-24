@@ -21,7 +21,9 @@ CPPFLAGS += $(PKG_CFLAGS)
 LDLIBS += $(PKG_LIBS)
 
 TARGET = soloua
-OBJS = main.o util.o tools.o codemode.o tuck.o mcp.o
+SRCS = main.c util.c tools.c codemode.c tuck.c mcp.c
+OBJS = $(SRCS:.c=.o)
+DEBUG_CFLAGS ?= -Wall -Wextra -O0 -g -std=c99
 
 all: $(TARGET)
 
@@ -42,6 +44,14 @@ mcp.o: mcp.c soloua.h
 test: $(TARGET)
 	sh test.sh
 
+debug: $(TARGET)-debug
+
+$(TARGET)-debug: $(SRCS) soloua.h
+	$(CC) $(DEBUG_CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TARGET)-debug $(SRCS) $(LDLIBS)
+
+valgrind: debug
+	python3 tests/valgrind.py ./$(TARGET)-debug
+
 install: $(TARGET)
 	@d="$(if $(DIR),$(DIR),$(if $(BINDIR),$(BINDIR),$(PREFIX)/bin))"; \
 	mkdir -p "$(DESTDIR)$$d" && install -m 0755 $(TARGET) "$(DESTDIR)$$d/$(TARGET)"
@@ -54,6 +64,6 @@ uninstall:
 	rm -f "$(DESTDIR)$$d/$(TARGET)"
 
 clean:
-	rm -f $(TARGET) $(TARGET).new $(OBJS)
+	rm -f $(TARGET) $(TARGET).new $(TARGET)-debug $(OBJS)
 
-.PHONY: all test install installdir uninstall clean
+.PHONY: all test debug valgrind install installdir uninstall clean
