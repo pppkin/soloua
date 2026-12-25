@@ -74,6 +74,7 @@ static const char DEFINE_TOOL_PARAMS[] =
   "{\"type\":\"object\",\"properties\":{"
   "\"name\":{\"type\":\"string\",\"description\":\"Unique tool name: letters, digits and underscores, starting with a letter or underscore; cannot shadow a built-in tool.\"},"
   "\"description\":{\"type\":\"string\",\"description\":\"What the tool does and when to use it.\"},"
+  "\"scope\":{\"type\":\"string\",\"enum\":[\"project\",\"global\"],\"description\":\"Where to save the tool. \\\"project\\\" (default) writes .soloua/tools.json at the git root (or cwd outside git); \\\"global\\\" writes tools.json in the config dir so every session and project inherits it.\"},"
   "\"parameters\":{\"type\":\"object\",\"description\":\"JSON Schema object (type object) describing the tool arguments. Defaults to an empty object schema.\"},"
   "\"code\":{\"type\":\"string\",\"description\":\"Lua 5.1 (LuaJIT) source for the tool, not Python or Lua 5.2+ syntax: no //, &, |, ~, <<, >>, goto, or table.unpack; use /, bit.*, and global unpack. Receives arguments in global table args. Return the result (string as-is, other values JSON), or emit text()/print/console. First-line -- @options can set timeout_ms and max_output_tokens.\"}},"
   "\"required\":[\"name\",\"description\",\"code\"]}";
@@ -107,8 +108,8 @@ static const TOOL_DEF DEFS[] = {
     NULL, FIND_PARAMS, "string" },
   { "ls", "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever is hit first).",
     NULL, LS_PARAMS, "string" },
-  { "define_tool", "Define or replace a custom Lua 5.1 (LuaJIT) tool stored in the session. The new tool is immediately added to your tool list and to codemode's tools.<name>(args) for future calls. Its script runs in the sandbox (no store/load, no codemode) with the call arguments in global table args; return the result (string as-is, other values JSON) or emit text()/print/console. An optional first line -- @options can set timeout_ms and max_output_tokens. parameters is a JSON Schema object.",
-    "Use define_tool to turn a repeated workflow into a reusable named tool; custom tools persist across turns and are available inside codemode scripts.",
+  { "define_tool", "Define or replace a custom Lua 5.1 (LuaJIT) tool. scope \"project\" (default) saves it in .soloua/tools.json at the git root (or cwd outside git) for this project; scope \"global\" saves it in the user tools.json in the config dir so every session and project inherits it. The new tool is immediately added to the current tool list and to codemode's tools.<name>(args) for future calls. Its script runs in the sandbox (no store/load, no codemode) with the call arguments in global table args; return the result (string as-is, other values JSON) or emit text()/print/console. An optional first line -- @options can set timeout_ms and max_output_tokens. parameters is a JSON Schema object.",
+    "Use define_tool to turn a repeated workflow into a reusable named tool; use scope \"global\" for reusable cross-project capabilities such as web search, and scope \"project\" for project-specific tools. Custom tools are available inside codemode scripts.",
     DEFINE_TOOL_PARAMS, "string" },
   { "codemode", CODEMODE_DESC,
     "Use codemode to batch independent tool calls, chain them, or filter large output, instead of many separate calls.",
@@ -124,17 +125,19 @@ const TOOL_DEF *tool_find(const char *name) {
   return 0;
 }
 
-json_object *tool_custom_array(int create) {
-  if(!SSN) return 0;
-  json_object *a = G(SSN, "custom_tools");
-  if(a && json_object_get_type(a) == json_type_array) return a;
+/* Active custom tools from the tools.json layer merge. Runtime only: sessions
+   never store custom tool definitions. */
+static json_object *CUSTOM_ACTIVE;
+
+static json_object *tool_custom_array(int create) {
+  if(CUSTOM_ACTIVE && json_object_get_type(CUSTOM_ACTIVE) == json_type_array) return CUSTOM_ACTIVE;
   if(!create) return 0;
-  a = json_object_new_array();
-  A(SSN, "custom_tools", a);
-  return a;
+  if(CUSTOM_ACTIVE) json_object_put(CUSTOM_ACTIVE);
+  CUSTOM_ACTIVE = json_object_new_array();
+  return CUSTOM_ACTIVE;
 }
 
-json_object *tool_custom_find(const char *name) {
+static json_object *tool_custom_find(const char *name) {
   if(!name) return 0;
   json_object *a = tool_custom_array(0);
   if(!a) return 0;
@@ -150,6 +153,219 @@ json_object *tool_custom_find(const char *name) {
 int tool_custom_count(void) {
   json_object *a = tool_custom_array(0);
   return a ? (int)json_object_array_length(a) : 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Persistent custom tool registry                                           */
+
+static const char TOOLS_FILE[] = "tools.json";
+static const char PROJECT_DIR[] = ".soloua";
+static int valid_tool_name(const char *s);
+static int normalized_eq(const char *norm, const char *name);
+
+static const char *custom_scope(const char *scope) {
+  if(!scope || !*scope) return "project";
+  if(!strcmp(scope, "project") || !strcmp(scope, "global")) return scope;
+  return 0;
+}
+
+static char *custom_tools_path_in(const char *base) {
+  if(!base || !*base) return 0;
+  char *d = path_join(base, PROJECT_DIR);
+  char *p = path_join(d, TOOLS_FILE);
+  free(d);
+  return p;
+}
+
+/* Project tools live at the git root (or cwd outside git). */
+static char *custom_store_path(const char *scope) {
+  if(scope && !strcmp(scope, "global")) return config_path(TOOLS_FILE);
+  char cwd[4096];
+  if(!getcwd(cwd, sizeof cwd)) return 0;
+  char *root = find_git_root(cwd);
+  char *p = custom_tools_path_in(root ? root : cwd);
+  free(root);
+  return p;
+}
+
+static json_object *custom_arr_find_named(json_object *arr, const char *name) {
+  if(!arr || !name) return 0;
+  for(size_t i = 0; i < json_object_array_length(arr); i++) {
+    json_object *d = json_object_array_get_idx(arr, (int)i);
+    if(!d || json_object_get_type(d) != json_type_object) continue;
+    const char *n = GS(d, "name");
+    if(n && !strcmp(n, name)) return d;
+  }
+  return 0;
+}
+
+static json_object *custom_params_owned(json_object *pin, int *err) {
+  if(err) *err = 0;
+  if(!pin) {
+    json_object *p = json_tokener_parse("{\"type\":\"object\",\"properties\":{}}");
+    return p ? p : json_object_new_object();
+  }
+  if(json_object_get_type(pin) != json_type_object) { if(err) *err = 1; return 0; }
+  json_object *p = json_object_get(pin);
+  json_object *tv = G(p, "type");
+  if(tv) {
+    if(json_object_get_type(tv) != json_type_string || strcmp(json_object_get_string(tv), "object")) {
+      json_object_put(p);
+      if(err) *err = 2;
+      return 0;
+    }
+  } else A(p, "type", S("object"));
+  return p;
+}
+
+/* params is stolen. Replaces a same-named definition in place. */
+static void custom_arr_set(json_object *arr, const char *name, const char *desc,
+                           json_object *params, const char *code) {
+  json_object *def = json_object_new_object();
+  A(def, "name", S(name));
+  A(def, "description", S(desc));
+  A(def, "parameters", params);
+  A(def, "code", S(code));
+  for(size_t i = 0; i < json_object_array_length(arr); i++) {
+    json_object *d = json_object_array_get_idx(arr, (int)i);
+    const char *n = d && json_object_get_type(d) == json_type_object ? GS(d, "name") : 0;
+    if(n && !strcmp(n, name)) {
+      json_object_array_put_idx(arr, (int)i, def);
+      return;
+    }
+  }
+  json_object_array_add(arr, def);
+}
+
+static int custom_name_conflicts(const char *name, const char *norm, json_object *arr, const char **kind) {
+  for(int i = 0; i < tool_def_count(); i++) {
+    if(normalized_eq(norm, DEFS[i].name)) {
+      if(kind) *kind = DEFS[i].name;
+      return 1;
+    }
+  }
+  for(int i = 0; i < mcp_tool_count(); i++) {
+    const char *mn = mcp_tool_name(i);
+    if(mn && normalized_eq(norm, mn)) {
+      if(kind) *kind = mn;
+      return 2;
+    }
+  }
+  if(arr) for(size_t i = 0; i < json_object_array_length(arr); i++) {
+    json_object *d = json_object_array_get_idx(arr, (int)i);
+    const char *on = d && json_object_get_type(d) == json_type_object ? GS(d, "name") : 0;
+    if(!on || !strcmp(on, name)) continue;
+    if(normalized_eq(norm, on)) {
+      if(kind) *kind = on;
+      return 3;
+    }
+  }
+  return 0;
+}
+
+static json_object *custom_read_file(const char *path) {
+  if(!path) return 0;
+  size_t len = 0;
+  int err = 0;
+  char *data = read_file_all(path, &len, &err);
+  if(!data) return 0;
+  json_object *o = json_tokener_parse(data);
+  free(data);
+  if(!o) return 0;
+  if(json_object_get_type(o) != json_type_array) { json_object_put(o); return 0; }
+  return o;
+}
+
+static int custom_write_file(const char *path, json_object *arr, char **err_out) {
+  if(err_out) *err_out = 0;
+  if(!path) {
+    if(err_out) *err_out = xstrdup("no target tools.json path");
+    return 0;
+  }
+  const char *j = json_object_to_json_string_ext(arr, JSON_C_TO_STRING_PRETTY);
+  if(!j) {
+    if(err_out) *err_out = xstrdup("cannot serialize custom tools");
+    return 0;
+  }
+  int ok = write_file_all(path, j, strlen(j), 1) == 0;
+  if(!ok && err_out) {
+    int e = errno;
+    BUF b; bg(&b);
+    bf(&b, "cannot write %s: %s", path, strerror(e));
+    *err_out = b.p;
+  }
+  return ok;
+}
+
+static int custom_save_def(const char *path, const char *name, const char *desc,
+                           json_object *params, const char *code, char **err_out) {
+  json_object *g = custom_read_file(path);
+  if(!g) g = json_object_new_array();
+  custom_arr_set(g, name, desc, json_object_get(params), code);
+  int ok = custom_write_file(path, g, err_out);
+  json_object_put(g);
+  return ok;
+}
+
+/* Overlay a tools.json file onto the active session definitions. Later layers
+   (project over session, cwd over root, both over global) win on same names. */
+static void custom_merge_file(json_object *arr, const char *path) {
+  json_object *g = custom_read_file(path);
+  if(!g) return;
+  for(size_t i = 0; i < json_object_array_length(g); i++) {
+    json_object *d = json_object_array_get_idx(g, (int)i);
+    if(!d || json_object_get_type(d) != json_type_object) continue;
+    const char *name = GS(d, "name");
+    const char *desc = GS(d, "description");
+    const char *code = GS(d, "code");
+    if(!valid_tool_name(name) || !desc || !*desc || !code) continue;
+    int nonblank = 0;
+    for(const char *p = code; *p; p++) if(!isspace((unsigned char)*p)) { nonblank = 1; break; }
+    if(!nonblank) continue;
+    char norm[128];
+    normalize_name(name, norm, sizeof norm);
+    if(custom_name_conflicts(name, norm, arr, 0)) continue;
+    int perr = 0;
+    json_object *params = custom_params_owned(G(d, "parameters"), &perr);
+    if(!params) continue;
+    custom_arr_set(arr, name, desc, params, code);
+  }
+  json_object_put(g);
+}
+
+void tool_custom_load_layers(void) {
+  json_object *old = CUSTOM_ACTIVE;
+  CUSTOM_ACTIVE = json_object_new_array();
+  json_object *arr = CUSTOM_ACTIVE;
+  if(!arr) {
+    if(old) json_object_put(old);
+    return;
+  }
+  char *gp = config_path(TOOLS_FILE);
+  if(gp) {
+    custom_merge_file(arr, gp);
+    free(gp);
+  }
+  char cwd[4096];
+  if(getcwd(cwd, sizeof cwd)) {
+    char *root = find_git_root(cwd);
+    if(root) {
+      char *rp = custom_tools_path_in(root);
+      if(rp) {
+        custom_merge_file(arr, rp);
+        free(rp);
+      }
+    }
+    if(!root || strcmp(root, cwd)) {
+      char *cp = custom_tools_path_in(cwd);
+      if(cp) {
+        custom_merge_file(arr, cp);
+        free(cp);
+      }
+    }
+    free(root);
+  }
+  if(old) json_object_put(old);
 }
 
 static void schema_append(json_object *arr, const char *name, const char *desc, json_object *params) {
@@ -1413,6 +1629,16 @@ static void tool_define_tool(json_object *args, TOOLRES *res) {
   const char *name = GS(args, "name");
   const char *desc = GS(args, "description");
   const char *code = GS(args, "code");
+  json_object *sv = G(args, "scope");
+  if(sv && json_object_get_type(sv) != json_type_string) {
+    terr(res, "define_tool: \"scope\" must be \"project\" or \"global\"");
+    return;
+  }
+  const char *scope = custom_scope(sv ? json_object_get_string(sv) : 0);
+  if(!scope) {
+    terr(res, "define_tool: \"scope\" must be \"project\" or \"global\"");
+    return;
+  }
   if(!name || !*name) { terr(res, "define_tool: \"name\" is required"); return; }
   if(!valid_tool_name(name)) {
     terr(res, "define_tool: name must be 1-64 chars: letters, digits, underscores; start with a letter or underscore");
@@ -1425,68 +1651,57 @@ static void tool_define_tool(json_object *args, TOOLRES *res) {
   if(!nonblank) { terr(res, "define_tool: \"code\" must not be blank"); return; }
   char norm[128];
   normalize_name(name, norm, sizeof norm);
-  for(int i = 0; i < tool_def_count(); i++) {
-    if(normalized_eq(norm, DEFS[i].name)) {
-      terr(res, "define_tool: \"%s\" conflicts with built-in tool \"%s\"", name, DEFS[i].name);
-      return;
-    }
+  json_object *arr = tool_custom_array(1);
+  const char *conflict = 0;
+  int ck = custom_name_conflicts(name, norm, arr, &conflict);
+  if(ck == 1) {
+    terr(res, "define_tool: \"%s\" conflicts with built-in tool \"%s\"", name, conflict);
+    return;
   }
-  for(int i = 0; i < mcp_tool_count(); i++) {
-    const char *mn = mcp_tool_name(i);
-    if(mn && normalized_eq(norm, mn)) {
-      terr(res, "define_tool: \"%s\" conflicts with MCP tool \"%s\"", name, mn);
-      return;
-    }
+  if(ck == 2) {
+    terr(res, "define_tool: \"%s\" conflicts with MCP tool \"%s\"", name, conflict);
+    return;
   }
-  json_object *cust = tool_custom_array(0);
-  if(cust) for(size_t i = 0; i < json_object_array_length(cust); i++) {
-    json_object *d = json_object_array_get_idx(cust, (int)i);
-    const char *on = d ? GS(d, "name") : 0;
-    if(!on || !strcmp(on, name)) continue;
-    if(normalized_eq(norm, on)) {
-      terr(res, "define_tool: \"%s\" conflicts with existing tool \"%s\"", name, on);
-      return;
-    }
+  if(ck == 3) {
+    terr(res, "define_tool: \"%s\" conflicts with existing tool \"%s\"", name, conflict);
+    return;
   }
-  json_object *params = 0;
-  json_object *pin = G(args, "parameters");
-  if(pin) {
-    if(json_object_get_type(pin) != json_type_object) {
-      terr(res, "define_tool: \"parameters\" must be a JSON Schema object");
-      return;
-    }
-    params = json_object_get(pin);
-    json_object *tv = G(params, "type");
-    if(tv) {
-      if(json_object_get_type(tv) != json_type_string || strcmp(json_object_get_string(tv), "object")) {
-        json_object_put(params);
-        terr(res, "define_tool: parameters schema must have type \"object\"");
-        return;
-      }
-    } else A(params, "type", S("object"));
-  } else {
-    params = json_tokener_parse("{\"type\":\"object\",\"properties\":{}}");
-    if(!params) params = json_object_new_object();
+  int perr = 0;
+  json_object *params = custom_params_owned(G(args, "parameters"), &perr);
+  if(!params) {
+    if(perr == 1) terr(res, "define_tool: \"parameters\" must be a JSON Schema object");
+    else terr(res, "define_tool: parameters schema must have type \"object\"");
+    return;
   }
-  json_object *existing = tool_custom_find(name);
-  int updated = existing != 0;
-  if(existing) {
-    A(existing, "description", S(desc));
-    A(existing, "parameters", params);
-    A(existing, "code", S(code));
-  } else {
-    json_object *arr = tool_custom_array(1);
-    json_object *def = json_object_new_object();
-    A(def, "name", S(name));
-    A(def, "description", S(desc));
-    A(def, "parameters", params);
-    A(def, "code", S(code));
-    json_object_array_add(arr, def);
+  int updated = custom_arr_find_named(arr, name) != 0;
+  char *target = custom_store_path(scope);
+  if(!target) {
+    json_object_put(params);
+    terr(res, "define_tool: no tools.json path for %s scope", scope);
+    return;
   }
+  char *gerr = 0;
+  int saved = custom_save_def(target, name, desc, params, code, &gerr);
+  json_object_put(params);
+  if(!saved) {
+    terr(res, "define_tool: %s", gerr ? gerr : "cannot save tool");
+    free(gerr);
+    free(target);
+    return;
+  }
+  tool_custom_load_layers();
   session_tools_changed();
   BUF msg; bg(&msg);
   int n = tool_custom_count();
-  bf(&msg, "%s custom tool \"%s\" (%d custom tool%s available).", updated ? "Updated" : "Defined", name, n, n == 1 ? "" : "s");
+  bf(&msg, "%s custom tool \"%s\" (%d custom tool%s available, %s scope: %s).",
+     updated ? "Updated" : "Defined", name, n, n == 1 ? "" : "s", scope, target);
+  json_object *active = tool_custom_find(name);
+  const char *ac = active ? GS(active, "code") : 0;
+  const char *ad = active ? GS(active, "description") : 0;
+  if(!ac || strcmp(ac, code) || !ad || strcmp(ad, desc))
+    bf(&msg, " Note: a same-named tool from another scope shadows this definition here.");
+  free(gerr);
+  free(target);
   res->text = msg.p ? msg.p : xstrdup("");
   res->is_error = 0;
 }

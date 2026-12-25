@@ -595,7 +595,7 @@ def test_config_self_description():
             "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
             "session_id": "sess-id", "model": "sess-model", "reasoning_effort": "low",
             "temperature": 0.25, "stream": False, "tool_choice": "auto", "tools": [],
-            "codemode_store": {}, "custom_tools": []
+            "codemode_store": {}
         })
     })
     missing = os.path.join(d, "missing.conf")
@@ -1777,8 +1777,12 @@ def test_dynamic_tools():
           "custom tool schema carries description and parameters", str(wc))
     check(all("custom_tools" not in q for q in reqs), "custom tool definitions are not sent to provider")
     sess = session(r)
-    check(len(sess.get("custom_tools", [])) == 1 and sess["custom_tools"][0]["name"] == "word_count",
-          "custom tools persisted in session", str(sess.get("custom_tools")))
+    check("custom_tools" not in sess, "session file does not store custom tools", str(sess))
+    ptool = os.path.join(r["dir"], ".soloua", "tools.json")
+    with open(ptool) as f:
+        pdefs = json.load(f)
+    check([t["name"] for t in pdefs] == ["word_count"],
+          "default define_tool persists project tools.json", str(pdefs))
 
     # A codemode script can define a tool too; it becomes available on the next call.
     r = run([
@@ -1814,7 +1818,11 @@ def test_dynamic_tools():
     contains(tool_messages(r)[0], 'Defined custom tool "inc"', "inc defined for persistence test")
     sid = session(r).get("session_id")
     r = run([], args=[], input_text="/resume %s\n/clear\n/quit\n" % sid, workdir=d)
-    check([x["name"] for x in session(r).get("custom_tools", [])] == ["inc"], "/clear keeps custom tools")
+    cleared = session(r)
+    check("custom_tools" not in cleared, "cleared session has no custom_tools", str(cleared))
+    check("inc" in [t["function"]["name"] for t in cleared.get("tools", [])],
+          "/clear keeps custom tools in schema")
+    check(os.path.exists(os.path.join(d, ".soloua", "tools.json")), "/clear keeps project tools.json")
     r = run([tool_call("inc", {"n": 4}, "p2"), {"role": "assistant", "content": "ok"}],
             args=["--resume", "-p", "go"], workdir=d)
     contains(tool_messages(r)[0], "5", "custom tool persists across resumed sessions")
@@ -1827,12 +1835,158 @@ def test_dynamic_tools():
     contains(msgs[-2], 'Updated custom tool "inc"', "define_tool can replace an existing custom tool")
     contains(msgs[-1], "8", "replaced custom tool runs new code")
 
+    # Custom tools persist globally in the config dir across sessions and projects.
+    cfgdir = make_workdir()
+    cfg = os.path.join(cfgdir, "config")
+    genv = {"SOLOUA_CONFIG": cfg}
+    pa = make_workdir()
+    r = run([
+        tool_call("define_tool", {"name": "shared_ping", "scope": "global", "description": "Ping.",
+                                  "parameters": {"type": "object", "properties": {"who": {"type": "string"}}},
+                                  "code": 'return "pong:" .. args.who'}, "ga1"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=pa, env=genv)
+    contains(tool_messages(r)[0], 'Defined custom tool "shared_ping"', "shared tool defined")
+    tool_path = os.path.join(cfgdir, "tools.json")
+    check(os.path.exists(tool_path), "tools.json written in config dir", tool_path)
+    with open(tool_path) as f:
+        stored = json.load(f)
+    check([t["name"] for t in stored] == ["shared_ping"] and stored[0]["code"] == 'return "pong:" .. args.who',
+          "tools.json stores definition", str(stored))
+
+    pb = make_workdir()
+    r = run([
+        tool_call("shared_ping", {"who": "b"}, "gb1"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=pb, env=genv)
+    names = [t["function"]["name"] for t in r["requests"][0].get("tools", [])]
+    check("shared_ping" in names, "new session in another project inherits global tool", str(names))
+    contains(tool_messages(r)[0], "pong:b", "inherited global tool callable")
+    check("custom_tools" not in session(r), "global tool is not stored in session", str(session(r)))
+    check(not os.path.exists(os.path.join(pb, ".soloua", "tools.json")), "global tool not written into project")
+
+    r = run([
+        tool_call("define_tool", {"name": "shared_ping", "scope": "global", "description": "Ping v2.",
+                                  "parameters": {"type": "object", "properties": {"who": {"type": "string"}}},
+                                  "code": 'return "v2:" .. args.who'}, "gb2"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=pb, env=genv)
+    contains(tool_messages(r)[0], 'Updated custom tool "shared_ping"', "global tool can be updated")
+
+    pc = make_workdir()
+    r = run([
+        tool_call("shared_ping", {"who": "c"}, "gc1"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=pc, env=genv)
+    contains(tool_messages(r)[0], "v2:c", "new project receives updated global tool")
+
+    # Resuming a session loads current tools.json definitions.
+    r = run([
+        tool_call("shared_ping", {"who": "a"}, "ga2"),
+        {"role": "assistant", "content": "ok"},
+    ], args=["--resume", "-p", "go"], workdir=pa, env=genv)
+    contains(tool_messages(r)[-1], "v2:a", "resumed session loads current global tool definition")
+
+    # Project-scoped tools (default) live in .soloua/tools.json at the git root.
+    pcfgdir = make_workdir()
+    penv = {"SOLOUA_CONFIG": os.path.join(pcfgdir, "config")}
+    proj = make_workdir({".git/keep": ""})
+    sub = os.path.join(proj, "src")
+    os.makedirs(sub)
+    r = run([
+        tool_call("define_tool", {"name": "proj_only", "description": "Project tool.",
+                                  "code": 'return "proj"'}, "pj1"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=sub, env=penv)
+    contains(tool_messages(r)[0], 'Defined custom tool "proj_only"', "project tool defined by default")
+    contains(tool_messages(r)[0], "project scope", "define_tool reports project scope")
+    ppath = os.path.join(proj, ".soloua", "tools.json")
+    check(os.path.exists(ppath), "project tool written to git root .soloua/tools.json", ppath)
+    check(not os.path.exists(os.path.join(pcfgdir, "tools.json")), "project tool not written globally")
+    with open(ppath) as f:
+        pstored = json.load(f)
+    check([t["name"] for t in pstored] == ["proj_only"], "project tools.json stores definition", str(pstored))
+
+    # A fresh session in the same project inherits the project tool, from any subdir.
+    r = run([
+        tool_call("proj_only", {}, "pj2"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=sub, env=penv)
+    names = [t["function"]["name"] for t in r["requests"][0].get("tools", [])]
+    check("proj_only" in names, "project tool inherited by new session in git root", str(names))
+    contains(tool_messages(r)[0], "proj", "project tool callable")
+
+    other = make_workdir()
+    r = run([], workdir=other, env=penv)
+    names = [t["function"]["name"] for t in r["requests"][0].get("tools", [])]
+    check("proj_only" not in names, "project tool absent in another project", str(names))
+
+    # Project tools override same-named global tools without changing the global one.
+    r = run([
+        tool_call("define_tool", {"name": "layer_tool", "scope": "global", "description": "Global.",
+                                  "code": 'return "global"'}, "ly1"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=other, env=penv)
+    contains(tool_messages(r)[0], "global scope", "global tool defined explicitly")
+    r = run([
+        tool_call("define_tool", {"name": "layer_tool", "description": "Project.",
+                                  "code": 'return "project"'}, "ly2"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=proj, env=penv)
+    r = run([
+        tool_call("layer_tool", {}, "ly3"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=proj, env=penv)
+    contains(tool_messages(r)[0], "project", "project definition shadows global tool")
+    r = run([
+        tool_call("layer_tool", {}, "ly4"),
+        {"role": "assistant", "content": "ok"},
+    ], workdir=other, env=penv)
+    contains(tool_messages(r)[0], "global", "global definition unchanged by project override")
+    gtools = os.path.join(pcfgdir, "tools.json")
+    with open(gtools) as f:
+        gstored = json.load(f)
+    check([(t["name"], t["code"]) for t in gstored] == [("layer_tool", 'return "global"')],
+          "project override does not rewrite global tools.json", str(gstored))
+
+    # Malformed or colliding entries in tools.json are ignored.
+    gcfgdir = make_workdir({"tools.json": json.dumps([
+        {"name": "read", "description": "bad", "code": "return 1"},
+        {"name": "bad-name", "description": "bad", "code": "return 1"},
+        {"name": "good_tool", "description": "Good.", "code": "return 42"},
+    ])})
+    r = run([], env={"SOLOUA_CONFIG": os.path.join(gcfgdir, "config")})
+    names = [t["function"]["name"] for t in r["requests"][0].get("tools", [])]
+    check("good_tool" in names and "bad-name" not in names and names.count("read") == 1,
+          "invalid tools.json entries are ignored", str(names))
+
+    # Session custom_tools is not a source: legacy definitions are ignored and dropped.
+    legacy_dir = make_workdir({".soloua_sess.json": json.dumps({
+        "session_id": "legacy-session",
+        "messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "hi"},
+        ],
+        "stream": False, "tool_choice": "auto", "tools": [],
+        "codemode_store": {},
+        "custom_tools": [{"name": "legacy_tool", "description": "Old.",
+                          "parameters": {"type": "object", "properties": {}},
+                          "code": 'return "old"'}],
+    })})
+    r = run([], args=["--resume", "-p", "go"], workdir=legacy_dir,
+            env={"SOLOUA_CONFIG": os.path.join(pcfgdir, "config")})
+    names = [t["function"]["name"] for t in r["requests"][0].get("tools", [])]
+    check("legacy_tool" not in names, "session custom_tools ignored", str(names))
+    check("custom_tools" not in session(r), "legacy custom_tools dropped from saved session", str(session(r)))
+
     # Invalid definitions are rejected.
     bad_cases = [
         ({"name": "read", "description": "x", "code": "return 1"}, "conflicts with built-in"),
         ({"name": "bad-name", "description": "x", "code": "return 1"}, "name must be"),
         ({"name": "p_bad", "description": "x", "parameters": [], "code": "return 1"}, "parameters"),
         ({"name": "blank", "description": "x", "code": "  \n  "}, "must not be blank"),
+        ({"name": "badscope", "description": "x", "scope": "team", "code": "return 1"}, "\"scope\" must be"),
+        ({"name": "badscope2", "description": "x", "scope": 1, "code": "return 1"}, "\"scope\" must be"),
     ]
     for args, needle in bad_cases:
         r = run([tool_call("define_tool", args), {"role": "assistant", "content": "ok"}])

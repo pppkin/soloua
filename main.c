@@ -793,7 +793,7 @@ static char *request_body(void) {
   json_object *req = json_object_new_object();
   if(SSN) {
     json_object_object_foreach(SSN, k, v) {
-      if(!strcmp(k, "codemode_store") || !strcmp(k, "custom_tools") || !strcmp(k, "compaction") ||
+      if(!strcmp(k, "codemode_store") || !strcmp(k, "compaction") ||
          !strcmp(k, "session_id") || !strcmp(k, "name") || !strcmp(k, "usage")) continue;
       json_object_object_add(req, k, json_object_get(v));
     }
@@ -867,6 +867,8 @@ static int session_load_file(const char *path) {
   }
   if(SSN) json_object_put(SSN);
   SSN = o;
+  /* Custom tools live only in tools.json layers; drop legacy session copies. */
+  json_object_object_del(SSN, "custom_tools");
   return 1;
 }
 
@@ -964,7 +966,7 @@ static char *build_system_prompt(void) {
     "`soloua -c show` (effective values and sources), `soloua -c path`, `soloua -c init`, or `/config` in the REPL; "
     "config-file edits apply on restart, while REPL commands such as /model apply immediately. "
     "Startup always begins a fresh session; use `/resume` or `soloua -r -p ...` to restore an old/current session explicitly.\n"
-    "Use define_tool to grow your toolkit: turn a repeatable workflow into a custom LuaJIT tool. It persists in the session and becomes a normal tool in your tool list and in codemode's `tools.*`. Custom tools receive their arguments in global `args` and can call `tools.*`, `text()`, `return`, `print`/`console.*`, `api()`; they cannot call codemode or use store/load.\n"
+    "Use define_tool to grow your toolkit: turn a repeatable workflow into a custom LuaJIT tool. scope \"project\" (default) saves it in .soloua/tools.json at the git root (or cwd outside git); use scope \"global\" for reusable cross-project capabilities such as web search, saved in the user tools.json in the config dir. A tool becomes a normal tool in your tool list and in codemode's `tools.*`. Custom tools receive their arguments in global `args` and can call `tools.*`, `text()`, `return`, `print`/`console.*`, `api()`; they cannot call codemode or use store/load.\n"
     "Use codemode (LuaJIT) to batch tool calls, chain them, or filter large output instead of many separate tool calls. "
     "Scripts call `tools.<name>(args)` with one Lua table per call, synchronously, and only what they emit with `text()`, `return`, or `print`/`console.*` reaches you. "
     "`return api(\"...\")` shows tool declarations; `tools.bash(args)` resolves to a table with `output`, `truncated`, `full_output_path?`, `full_output_error?`, `exit_code`, `wall_time_seconds`, while the other tools resolve to text strings.\n"
@@ -1043,7 +1045,6 @@ static void create_session(void) {
   A(SSN, "tool_choice", S("auto"));
   A(SSN, "tools", tool_build_schema());
   A(SSN, "codemode_store", json_object_new_object());
-  A(SSN, "custom_tools", json_object_new_array());
   ensure_session_id(1);
   ms = json_object_new_array();
   json_object_array_add(ms, make_system_message());
@@ -1803,11 +1804,10 @@ static void usage_info(void) {
 static void sync_session_defaults(void) {
   if(!SSN) return;
   tuck_init();
-  A(SSN, "tools", tool_build_schema());
   if(!G(SSN, "codemode_store") || json_object_get_type(G(SSN, "codemode_store")) != json_type_object)
     A(SSN, "codemode_store", json_object_new_object());
-  if(!G(SSN, "custom_tools") || json_object_get_type(G(SSN, "custom_tools")) != json_type_array)
-    A(SSN, "custom_tools", json_object_new_array());
+  tool_custom_load_layers();
+  A(SSN, "tools", tool_build_schema());
   A(SSN, "stream", B(0));
   A(SSN, "tool_choice", S("auto"));
   refresh_system_message();

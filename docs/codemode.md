@@ -60,7 +60,7 @@ return "done"
 
 ### Calling tools
 
-Tools available in `tools`: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `define_tool`, all session custom tools, configured MCP tools, and `recall` after context compaction (`cut`).
+Tools available in `tools`: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `define_tool`, all custom tools, configured MCP tools, and `recall` after context compaction (`cut`).
 **`codemode` itself cannot be called from a script** (doing so raises an error). Tool names fall back to a loose match ignoring case/punctuation, e.g. `tools.Bash` equals `tools.bash`.
 
 Arguments are a Lua table with the same fields as the OpenAI tool schema:
@@ -117,7 +117,7 @@ local raw = tools.recall({index = 12, offset = 0, limit = 2000})
 
 ### Custom tools
 
-The model can call `define_tool` directly, or `tools.define_tool(args)` inside codemode, to define or replace a session-level LuaJIT tool:
+The model can call `define_tool` directly, or `tools.define_tool(args)` inside codemode, to define or replace a LuaJIT tool with `scope` `"project"` (default) or `"global"`:
 
 ```lua
 -- define_tool's code runs in a separate sandbox with arguments in global args
@@ -126,7 +126,9 @@ return "len=" .. #s
 ```
 
 - Definition fields: `name` (valid identifier, cannot override built-ins), `description`, `parameters` (JSON Schema object), `code`.
-- A successful definition immediately writes `SSN.custom_tools`, refreshes the tool schema and system prompt, and is callable on the next model request; codemode `tools.*` / `ALL_TOOLS` / discovery also include it (the currently running script uses the startup tool snapshot; new tools take effect on the next call).
+- `scope`: `"project"` (default) saves the tool to `.soloua/tools.json` at the git root (or cwd outside git); `"global"` saves it to the user `tools.json` in the config dir so every session and project inherits it. Use `global` for reusable capabilities such as web search and `project` for project-specific workflows.
+- A successful definition immediately writes the selected `tools.json`, reloads the `tools.json` layers, refreshes the tool schema and system prompt, and is callable on the next model request; codemode `tools.*` / `ALL_TOOLS` / discovery also include it (the currently running script uses the startup tool snapshot; new tools take effect on the next call). A failed write returns an error and leaves the tool registry unchanged.
+- The `tools.json` files are the only custom tool source; session files never store definitions (legacy `custom_tools` fields are ignored and dropped on load). At startup, after `/resume`, after each successful `define_tool`, layers are merged in order: config dir `tools.json`, git root `.soloua/tools.json`, cwd `.soloua/tools.json`. Later layers override same-named tools, so project tools shadow global ones. Invalid entries or names colliding with built-ins, MCP tools, or other custom tools are ignored. Defining a tool whose scope is shadowed by another scope leaves the shadowing tool active in the current project and adds a note to the result.
 - Custom tools have the same sandbox limits, fork worker, JIT toggle, memory/output limits, and first-line `-- @options` (`timeout_ms` / `max_output_tokens`) as codemode; they have no `store`/`load`, cannot call `codemode`, and have an 8-level recursion guard.
 - A direct custom tool call returns the script's `return`/`text()` items joined by lines, with console output in a `<console_output>` block, or `(no output)` when nothing was produced. Failure returns the error text, partial output, and a tool-call summary.
 
@@ -211,7 +213,7 @@ store("cursor", nil)             -- delete
 - Single value ≤ 262144 chars of JSON; all values total ≤ 1048576 chars of JSON.
 - **Store writes commit only when the script succeeds**; on script failure (error, syntax error, timeout, interrupt), all `store()` changes from that run are discarded.
 - Successfully committed stores live in the session file's `codemode_store` field and can be loaded by the next `codemode` call (including after restarting the session); the field is never sent to the chat endpoint.
-- `/clear` clears the store but keeps `custom_tools` custom tool definitions.
+- `/clear` clears the store but keeps custom tool definitions; project and global `tools.json` layers remain available to matching sessions and projects.
 
 ## Limits and sandbox
 

@@ -17,6 +17,9 @@ The directory containing that file is the **config dir**. Besides `config` it is
 | `commands/<name>.md` | User custom slash commands ([docs/instructions.md](instructions.md)) |
 | `mcp.json` | User MCP stdio servers ([docs/mcp.md](mcp.md)) |
 | `plugins/*.so` | User hook plugins ([docs/plugins.md](plugins.md)) |
+| `tools.json` | User `define_tool` custom tools (`scope: "global"`), inherited by all sessions and projects ([docs/codemode.md](codemode.md#custom-tools)) |
+
+Project-scoped custom tools (`define_tool` default) live in `.soloua/tools.json` at the git root (or cwd outside git). Project layers override same-named global tools, and a cwd `.soloua/tools.json` overrides the git-root one.
 
 ## Introspection
 

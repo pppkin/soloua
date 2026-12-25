@@ -31,7 +31,7 @@ make test     # mock provider, no network/API key required
 - Respect ownership: buffers, JSON objects, and strings must have one clear owner; avoid leaks, double frees, and use-after-free.
 - Preserve the codemode contract: `-- @options` first-line parsing, globals, discovery APIs, output/error formats, store rollback-on-failure and commit-on-success, limits, and hidden globals (`io`, `os`, `package`, `require`, `debug`, `ffi`, `jit`, `coroutine`, `dofile`, `loadfile`, `loadstring`, `getfenv`, `setfenv`).
 - Tools run in a fork worker with JIT enabled. Timeout and Ctrl-C kill/reap the worker; never rely on Lua hooks. Tools execute in the parent and may have real side effects; only codemode store writes roll back on failure.
-- Custom tools are session state: persist them in `.soloua_sess.json` (`custom_tools`), never send definitions to the provider, refresh schema/system prompt on change, and keep them across `/clear`.
+- Custom tools have two scopes: `project` (default, `.soloua/tools.json` at git root or cwd outside git) and `global` (config dir's `tools.json`). Those files are the only source: merge layers global < git root < cwd into an in-memory registry, never store custom tools in session files, never send definitions to the provider, refresh schema/system prompt on change, and keep them across `/clear`.
 - Keep documentation and code comments in English. Update `README.md`, `README.zh.md` (Chinese README), `docs/codemode.md`, and tests together with user-visible behavior changes.
 - Never commit `.soloua_sess.json` or generated artifacts; leave the build/test result verifiable.
 - Release tags always use a `v` prefix (`v0.1.0`, `v0.1.1`), never bare version numbers.

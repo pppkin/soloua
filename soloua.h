@@ -111,8 +111,7 @@ int tool_def_count(void);
 const TOOL_DEF *tool_find(const char *name);
 json_object *tool_build_schema(void); /* new array of OpenAI tool objects */
 int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, double deadline);
-json_object *tool_custom_array(int create);
-json_object *tool_custom_find(const char *name);
+void tool_custom_load_layers(void);
 int tool_custom_count(void);
 int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out);
 void tool_free_collected(TOOL_DEF *defs, char **owned_params, int n);

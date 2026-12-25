@@ -19,7 +19,7 @@
 - 基础工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`。`read` 同时支持文本文件和图片附件（按内容识别 JPEG、非动图 PNG、GIF、WebP、BMP）。
 - 支持 Agent Skills（`SKILL.md` 自动发现、system prompt 注入名称/描述/路径、`/<skill>` 调用）和基于 stdio 或 Streamable HTTP 的 MCP servers（`mcp.json` 配置，工具以 `mcp__<server>__<tool>` 暴露给模型与 codemode）。
 - hook 插件：本地 `.so` 共享库可导出 [`soloua_plugin.h`](soloua_plugin.h) 中的 C ABI，在 `user_prompt`、`pre_tool`、`post_tool`、`turn_end` 时机介入；每个 hook 在隔离 worker 中运行，有硬超时和可选的 fail-closed 拒绝策略。
-- `define_tool`：模型可以在会话中定义/更新自己的 LuaJIT 工具；新工具立即出现在工具 schema 和 codemode 的 `tools.*` 中，持久化在会话里，让工具集不断扩展。
+- `define_tool`：模型可以在会话中定义/更新自己的 LuaJIT 工具；新工具立即出现在工具 schema 和 codemode 的 `tools.*` 中，并持久化到项目的 `.soloua/tools.json`（`scope: "project"`，默认）或配置目录的 `tools.json`（`scope: "global"`，适合 web 搜索这类跨项目能力），让工具集越用越顺手。
 - `codemode`：嵌入 LuaJIT 的沙盒，提供 `tools.*`、`text()`、`return`、`print`/`console.*`、`exit()`、`store()`/`load()`、`api()`、`ALL_TOOLS`、`searchTools()`、`describeTool()`、结果截断、超时、内存限制，以及成功才提交的 store。
 - `codemode` 在 fork 出的独立 LuaJIT worker 中运行：JIT 保持开启，`timeout_ms` 和 Ctrl-C 由父进程直接 kill worker 实现，不需要指令 hook。
 - 确定性的上下文压缩（不调用模型）：完整历史留在会话里，请求时用摘要替换旧消息；摘要保留首/当前用户请求、文件与动作台账、kept read、工作集整文件，cut 之后模型可用 `recall` 取回原始消息和工具输出。
@@ -200,7 +200,7 @@ Soloua 内置 minimal MCP client，支持 stdio 和 Streamable HTTP server。配
 | `grep` | `pattern`, `path?`, `glob?`, `ignoreCase?`, `literal?`, `context?`, `limit?` | POSIX regex（或字面量）逐行搜索，遵守 `.gitignore`，跳过 `.git` 和二进制文件，长行截断 500 字符 |
 | `find` | `pattern`, `path?`, `limit?` | 按 glob 查找文件/目录，遵守 `.gitignore`，输出相对路径 |
 | `ls` | `path?`, `limit?` | 按名称排序列出目录，目录带 `/`，包含 dotfiles |
-| `define_tool` | `name`, `description`, `parameters?`, `code` | 定义或替换一个会话级自定义 LuaJIT 工具；立即加入模型工具 schema 和 codemode 的 `tools.*`，持久化到会话 |
+| `define_tool` | `name`, `description`, `scope?`, `parameters?`, `code` | 定义或替换一个自定义 LuaJIT 工具；`scope` 为 `"project"`（默认）时写入 git 根目录（非 git 目录为 cwd）的 `.soloua/tools.json`，为 `"global"` 时写入配置目录的 `tools.json`；立即加入模型工具 schema 和 codemode 的 `tools.*` |
 | `codemode` | `code` | 在 fork 出的 LuaJIT 沙盒中执行脚本，见下文与 [`docs/codemode.md`](docs/codemode.md) |
 | `recall` | `query?`, `index?`, `offset?`, `limit?` | 仅在上下文压缩后可用：按关键词搜索完整历史，或按 `#index` 读取单条原始消息/工具输出；`offset/limit` 分页，默认 8000 字符、上限 16000 |
 
@@ -242,11 +242,12 @@ Soloua 内置确定性的上下文压缩（不调用模型）：
 }
 ```
 
-- `name` 必须是合法标识符（字母/数字/下划线，字母或下划线开头，最长 64），且不能与内置工具或其他自定义工具重名/仅大小写标点不同；同名自定义工具可覆盖更新。
-- 新工具立即写入会话的 `custom_tools`、更新 `tools` schema 并刷新 system prompt。下一次模型请求就能直接调用它，codemode 脚本也能用 `tools.<name>(args)` 调用。
+- `name` 必须是合法标识符（字母/数字/下划线，字母或下划线开头，最长 64），且不能与内置工具或其他自定义工具重名/仅大小写标点不同；同一 scope 下同名自定义工具可覆盖更新。
+- `scope` 为 `"project"`（默认）或 `"global"`。`project` 写入 git 根目录（非 git 目录为 cwd）的 `.soloua/tools.json`；`global` 写入配置目录的 `tools.json`，所有会话和项目都能继承。web 搜索这类可复用能力用 `global`，项目专属工作流用 `project`。
+- 新工具立即写入所选 `tools.json` 并重新加载、更新 `tools` schema 并刷新 system prompt。下一次模型请求就能直接调用它，codemode 脚本也能用 `tools.<name>(args)` 调用。
 - 自定义工具代码是 LuaJIT chunk，参数通过全局 table `args` 传入；可用 `tools.*`（不能调 codemode 或 store/load；cut 后包括 `tools.recall`）、`text()`、`return`、`print`/`console.*`、`exit()`、`api()` 和发现接口。它运行在同一套 fork 沙盒里，同样有 256MB 内存/16MiB 输出限制、首行 `-- @options`（可设 `timeout_ms`/`max_output_tokens`）、以及 8 层递归深度保护。
 - 自定义工具直接调用的结果就是脚本主体文本（`return`/`text()` 项按行连接，console 输出附在 `<console_output>` 块中）；失败时返回带错误和工具调用摘要的错误文本。
-- 自定义工具定义保存在 `.soloua_sess.json` 的 `custom_tools` 字段中，不会发送给 provider；`/clear` 保留自定义工具。
+- 自定义工具定义永远不会发送给 provider，会话文件也不保存自定义工具：`tools.json` 文件是唯一来源。加载时按以下顺序分层合并：配置目录 `tools.json`、git 根目录 `.soloua/tools.json`、cwd `.soloua/tools.json`；后面的层覆盖同名工具，因此项目工具会遮蔽全局工具。启动、`/resume`、每次成功的 `define_tool` 以及 `/refresh tools` 都会重新加载这些层。非法或冲突的条目会被忽略，`/clear` 保留自定义工具，写入失败会返回错误且不改变工具注册表。若项目工具需要共享，请把 `.soloua/tools.json` 随项目提交；在不可信仓库中运行前请先检查该文件。
 
 ## LuaJIT codemode
 
@@ -289,7 +290,7 @@ console.log("next page", page + 5, "missing?", not ok)
 
 ## 会话
 
-`.soloua_sess.json` 保存当前 session：`session_id` 会话标识（用于 `x-opencode-session` 请求头，`/new`、`/clear` 时轮换）、`name` 显示名称、模型参数、完整消息列表（含 assistant `tool_calls`、reasoning 字段、tool 结果和图片附件）、`usage` token 累计、`compaction` 压缩状态、`codemode_store` 以及 `custom_tools` 自定义工具定义。每次消息/工具结果/store/define_tool/压缩/usage 更新后都会写盘，并镜像到 `.soloua_sessions/<session_id>.json` 供 `/resume`、`/fork` 使用。启动不会自动 resume；新的普通启动会先把之前的 `.soloua_sess.json` 保留到 `.soloua_sessions/`，再创建新会话。它包含完整对话，可能含敏感内容，**不要提交到版本控制**（仓库 `.gitignore` 已排除 `.soloua_sess.json` 和 `.soloua_sessions/`）。同一目录不要并发跑两个 `soloua`。
+`.soloua_sess.json` 保存当前 session：`session_id` 会话标识（用于 `x-opencode-session` 请求头，`/new`、`/clear` 时轮换）、`name` 显示名称、模型参数、完整消息列表（含 assistant `tool_calls`、reasoning 字段、tool 结果和图片附件）、`usage` token 累计、`compaction` 压缩状态、`codemode_store` 以及当前 `tools` schema。每次消息/工具结果/store/工具 schema 变化/压缩/usage 更新后都会写盘，并镜像到 `.soloua_sessions/<session_id>.json` 供 `/resume`、`/fork` 使用。启动不会自动 resume；新的普通启动会先把之前的 `.soloua_sess.json` 保留到 `.soloua_sessions/`，再创建新会话。它包含完整对话，可能含敏感内容，**不要提交到版本控制**（仓库 `.gitignore` 已排除 `.soloua_sess.json` 和 `.soloua_sessions/`）。同一目录不要并发跑两个 `soloua`。
 
 ## 测试
 
@@ -297,7 +298,7 @@ console.log("next page", page + 5, "missing?", not ok)
 make test
 ```
 
-`test.sh` 运行 `tests/soloua_tests.py`：在本地启动 mock OpenAI endpoint，把模型响应脚本化，覆盖 provider 请求 schema、REPL 命令、会话恢复/清空、基础工具、`define_tool` 自定义工具（直接调用、codemode 调用、schema 更新、持久化、超时、递归保护）、LuaJIT codemode（fork worker 工具桥接、store、发现接口、选项、超时/内存/输出限制、错误格式、沙盒逃逸面、SIGINT）、bash 截断/超时、上下文配置（文件/环境变量/API context_window 与 128K 回退）、自动/手动压缩、工作集整文件携带、recall（query/index/codemode）、Agent Skills 发现与调用、hook 插件（ABI 编译、发现与覆盖、prompt 改写、pre/post 工具决策、codemode structured 脱敏、hook 工具桥接与重入隔离、turn_end 摘要、fail-open/fail-closed、超时、损坏共享库）、MCP stdio 与 Streamable HTTP server（initialize/tools/list/tools/call、headers、session id、JSON 与 SSE 响应、codemode 调用）等。无需网络和 API key。
+`test.sh` 运行 `tests/soloua_tests.py`：在本地启动 mock OpenAI endpoint，把模型响应脚本化，覆盖 provider 请求 schema、REPL 命令、会话恢复/清空、基础工具、`define_tool` 自定义工具（直接调用、codemode 调用、schema 更新、项目/全局 `tools.json` 分层与持久化、超时、递归保护）、LuaJIT codemode（fork worker 工具桥接、store、发现接口、选项、超时/内存/输出限制、错误格式、沙盒逃逸面、SIGINT）、bash 截断/超时、上下文配置（文件/环境变量/API context_window 与 128K 回退）、自动/手动压缩、工作集整文件携带、recall（query/index/codemode）、Agent Skills 发现与调用、hook 插件（ABI 编译、发现与覆盖、prompt 改写、pre/post 工具决策、codemode structured 脱敏、hook 工具桥接与重入隔离、turn_end 摘要、fail-open/fail-closed、超时、损坏共享库）、MCP stdio 与 Streamable HTTP server（initialize/tools/list/tools/call、headers、session id、JSON 与 SSE 响应、codemode 调用）等。无需网络和 API key。
 
 ## 故障排查
 
