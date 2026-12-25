@@ -179,6 +179,7 @@ typedef struct {
   char err[256];
 } L2J;
 
+static void l2j_err(L2J *st, const char *fmt, ...) PRINTF_FMT(2, 3);
 static void l2j_err(L2J *st, const char *fmt, ...) {
   va_list ap; va_start(ap, fmt);
   vsnprintf(st->err, sizeof st->err, fmt, ap);
@@ -191,6 +192,65 @@ static int absidx(lua_State *L, int i) {
 typedef struct { char *key; json_object *val; } KV;
 static int kv_cmp(const void *a, const void *b) {
   return strcmp(((const KV *)a)->key, ((const KV *)b)->key);
+}
+
+static json_object *lua2json(L2J *st, int idx);
+
+static json_object *lua2json_object(L2J *st, int idx) {
+  lua_State *L = st->L;
+  int base = lua_gettop(L);
+  KV *kvs = 0; size_t nkv = 0, cap = 0;
+  lua_pushnil(L);
+  while(lua_next(L, idx) != 0) {
+    int kt = lua_type(L, -2);
+    char *ks = 0;
+    if(kt == LUA_TSTRING) {
+      size_t kl = 0; const char *s = lua_tolstring(L, -2, &kl);
+      ks = xstrndup(s, kl);
+    } else if(kt == LUA_TNUMBER) {
+      char tmp[64];
+      double d = (double)lua_tonumber(L, -2);
+      if(floor(d) == d) snprintf(tmp, sizeof tmp, "%lld", (long long)d);
+      else snprintf(tmp, sizeof tmp, "%.14g", d);
+      ks = xstrdup(tmp);
+    } else {
+      l2j_err(st, "object keys must be strings or numbers");
+      goto fail;
+    }
+    json_object *v = lua2json(st, -1);
+    lua_pop(L, 1);
+    if(!v) { free(ks); goto fail; }
+    if(nkv == cap) { cap = cap ? cap * 2 : 8; kvs = xrealloc(kvs, cap * sizeof *kvs); }
+    kvs[nkv].key = ks;
+    kvs[nkv].val = v;
+    nkv++;
+  }
+  if(nkv > 1) qsort(kvs, nkv, sizeof *kvs, kv_cmp);
+  json_object *obj = json_object_new_object();
+  for(size_t i = 0; i < nkv; i++) {
+    json_object_object_add(obj, kvs[i].key, kvs[i].val);
+    free(kvs[i].key);
+  }
+  free(kvs);
+  return obj;
+fail:
+  lua_settop(L, base);
+  for(size_t i = 0; i < nkv; i++) { free(kvs[i].key); json_object_put(kvs[i].val); }
+  free(kvs);
+  return NULL;
+}
+
+static json_object *lua2json_array(L2J *st, int idx, int len) {
+  lua_State *L = st->L;
+  json_object *arr = json_object_new_array();
+  for(int i = 1; i <= len; i++) {
+    lua_rawgeti(L, idx, i);
+    json_object *v = lua2json(st, -1);
+    lua_pop(L, 1);
+    if(!v) { json_object_put(arr); return NULL; }
+    json_object_array_add(arr, v);
+  }
+  return arr;
 }
 
 static json_object *lua2json(L2J *st, int idx) {
@@ -233,60 +293,12 @@ static json_object *lua2json(L2J *st, int idx) {
         }
         lua_pop(L, 1);
       }
-      if(array_ok && count == len) {
-        json_object *arr = json_object_new_array();
-        for(int i = 1; i <= len; i++) {
-          lua_rawgeti(L, idx, i);
-          json_object *v = lua2json(st, -1);
-          lua_pop(L, 1);
-          if(!v) { json_object_put(arr); st->depth--; lua_settop(L, base); return NULL; }
-          json_object_array_add(arr, v);
-        }
-        st->depth--;
-        return arr;
-      }
-      KV *kvs = 0; size_t nkv = 0, cap = 0;
-      lua_pushnil(L);
-      while(lua_next(L, idx) != 0) {
-        int kt = lua_type(L, -2);
-        char *ks = 0;
-        if(kt == LUA_TSTRING) {
-          size_t kl = 0; const char *s = lua_tolstring(L, -2, &kl);
-          ks = xstrndup(s, kl);
-        } else if(kt == LUA_TNUMBER) {
-          char tmp[64];
-          double d = (double)lua_tonumber(L, -2);
-          if(floor(d) == d) snprintf(tmp, sizeof tmp, "%lld", (long long)d);
-          else snprintf(tmp, sizeof tmp, "%.14g", d);
-          ks = xstrdup(tmp);
-        } else {
-          l2j_err(st, "object keys must be strings or numbers");
-          lua_pop(L, 1);
-          goto obj_fail;
-        }
-        json_object *v = lua2json(st, -1);
-        lua_pop(L, 1);
-        if(!v) { free(ks); goto obj_fail; }
-        if(nkv == cap) { cap = cap ? cap * 2 : 8; kvs = realloc(kvs, cap * sizeof *kvs); }
-        kvs[nkv].key = ks;
-        kvs[nkv].val = v;
-        nkv++;
-      }
-      if(nkv > 1) qsort(kvs, nkv, sizeof *kvs, kv_cmp);
-      json_object *obj = json_object_new_object();
-      for(size_t i = 0; i < nkv; i++) {
-        json_object_object_add(obj, kvs[i].key, kvs[i].val);
-        free(kvs[i].key);
-      }
-      free(kvs);
-      st->depth--;
-      return obj;
-    obj_fail:
+      json_object *out = 0;
+      if(array_ok && count == len) out = lua2json_array(st, idx, len);
+      else out = lua2json_object(st, idx);
       lua_settop(L, base);
-      for(size_t i = 0; i < nkv; i++) { free(kvs[i].key); json_object_put(kvs[i].val); }
-      free(kvs);
       st->depth--;
-      return NULL;
+      return out;
     }
     default:
       l2j_err(st, "cannot serialize %s to JSON", lua_typename(L, type));
@@ -909,51 +921,26 @@ static const char *options_directive(const char *line, size_t len) {
   return line + i;
 }
 
-static int parse_source(const char *input, const char **code_out, int *max_tokens_out,
-                        int *timeout_ms_out, char **err_out) {
-  *max_tokens_out = DEFAULT_MAX_OUTPUT_TOKENS;
-  *timeout_ms_out = 0;
-  *err_out = 0;
-  *code_out = input;
-  const char *p = input;
-  while(*p && isspace((unsigned char)*p)) p++;
-  if(!*p) {
-    *err_out = xstrdup("Expected Lua source text (non-empty). Provide LuaJIT only, optionally with a first line `-- @options: {\"max_output_tokens\": 1000}`.");
-    return -1;
-  }
-  const char *nl = strchr(input, '\n');
-  size_t first_len = nl ? (size_t)(nl - input) : strlen(input);
-  {
-    int lineno = 1;
-    const char *lp = nl ? nl + 1 : 0;
-    while(lp) {
-      lineno++;
-      const char *le = strchr(lp, '\n');
-      size_t ll = le ? (size_t)(le - lp) : strlen(lp);
-      if(options_directive(lp, ll)) {
-        BUF b; bg(&b);
-        bf(&b, "The -- @options: line must be the first line of the input; found one on line %d", lineno);
-        *err_out = b.p;
-        return -1;
-      }
-      lp = le ? le + 1 : 0;
+static int check_options_late(const char *nl, char **err_out) {
+  int lineno = 1;
+  const char *lp = nl ? nl + 1 : 0;
+  while(lp) {
+    lineno++;
+    const char *le = strchr(lp, '\n');
+    size_t ll = le ? (size_t)(le - lp) : strlen(lp);
+    if(options_directive(lp, ll)) {
+      BUF b; bg(&b);
+      bf(&b, "The -- @options: line must be the first line of the input; found one on line %d", lineno);
+      *err_out = b.p;
+      return -1;
     }
+    lp = le ? le + 1 : 0;
   }
-  const char *dir = options_directive(input, first_len);
-  if(!dir) return 0;
-  if(!nl) {
-    *err_out = xstrdup("The @options line must be followed by Lua source on subsequent lines");
-    return -1;
-  }
-  const char *rest = nl;
-  const char *code = nl + 1;
-  const char *q = code;
-  while(*q && isspace((unsigned char)*q)) q++;
-  if(!*q) {
-    *err_out = xstrdup("The @options line must be followed by Lua source on subsequent lines");
-    return -1;
-  }
-  size_t dlen = first_len - (size_t)(dir - input);
+  return 0;
+}
+
+static int parse_options_directive(const char *dir, size_t dlen, int *max_tokens_out,
+                                   int *timeout_ms_out, char **err_out) {
   while(dlen > 0 && isspace((unsigned char)dir[dlen - 1])) dlen--;
   if(dlen == 0) {
     *err_out = xstrdup("@options must be a JSON object with supported fields `max_output_tokens` and `timeout_ms`");
@@ -1010,6 +997,40 @@ static int parse_source(const char *input, const char **code_out, int *max_token
     *timeout_ms_out = (int)json_object_get_int64(to);
   }
   json_object_put(o);
+  return 0;
+}
+
+static int parse_source(const char *input, const char **code_out, int *max_tokens_out,
+                        int *timeout_ms_out, char **err_out) {
+  *max_tokens_out = DEFAULT_MAX_OUTPUT_TOKENS;
+  *timeout_ms_out = 0;
+  *err_out = 0;
+  *code_out = input;
+  const char *p = input;
+  while(*p && isspace((unsigned char)*p)) p++;
+  if(!*p) {
+    *err_out = xstrdup("Expected Lua source text (non-empty). Provide LuaJIT only, optionally with a first line `-- @options: {\"max_output_tokens\": 1000}`.");
+    return -1;
+  }
+  const char *nl = strchr(input, '\n');
+  size_t first_len = nl ? (size_t)(nl - input) : strlen(input);
+  if(check_options_late(nl, err_out) != 0) return -1;
+  const char *dir = options_directive(input, first_len);
+  if(!dir) return 0;
+  if(!nl) {
+    *err_out = xstrdup("The @options line must be followed by Lua source on subsequent lines");
+    return -1;
+  }
+  const char *rest = nl;
+  const char *code = nl + 1;
+  const char *q = code;
+  while(*q && isspace((unsigned char)*q)) q++;
+  if(!*q) {
+    *err_out = xstrdup("The @options line must be followed by Lua source on subsequent lines");
+    return -1;
+  }
+  size_t dlen = first_len - (size_t)(dir - input);
+  if(parse_options_directive(dir, dlen, max_tokens_out, timeout_ms_out, err_out) != 0) return -1;
   *code_out = rest;
   return 0;
 }
@@ -1137,101 +1158,112 @@ static int cm_msghandler(lua_State *L) {
 /* ------------------------------------------------------------------------- */
 /* Child sandbox                                                             */
 
-static void sandbox_child(const char *code, json_object *args, const char *chunkname,
-                          int allow_store, int fd_in, int fd_out) {
-  CM cm;
-  memset(&cm, 0, sizeof cm);
-  cm.fd_in = fd_in;
-  cm.fd_out = fd_out;
-  cm.allow_store = allow_store;
-  cm.mem.limit = CM_MEMORY_LIMIT;
+static void child_init_cm(CM *cm, int allow_store, int fd_in, int fd_out) {
+  memset(cm, 0, sizeof *cm);
+  cm->fd_in = fd_in;
+  cm->fd_out = fd_out;
+  cm->allow_store = allow_store;
+  cm->mem.limit = CM_MEMORY_LIMIT;
   if(allow_store) {
     json_object *ss = SSN ? G(SSN, "codemode_store") : 0;
     if(ss && json_object_get_type(ss) == json_type_object) {
       const char *sj = json_object_to_json_string_ext(ss, JSON_PLAIN);
-      cm.store = sj ? json_tokener_parse(sj) : 0;
-      if(!cm.store || json_object_get_type(cm.store) != json_type_object) {
-        if(cm.store) json_object_put(cm.store);
-        cm.store = json_object_new_object();
+      cm->store = sj ? json_tokener_parse(sj) : 0;
+      if(!cm->store || json_object_get_type(cm->store) != json_type_object) {
+        if(cm->store) json_object_put(cm->store);
+        cm->store = json_object_new_object();
       }
-    } else cm.store = json_object_new_object();
+    } else cm->store = json_object_new_object();
   }
-  cm.ndefs = tool_collect_callable(&cm.defs, &cm.owned_params);
-  char *error = 0;
-  int ok = 0;
-  lua_State *L = lua_newstate(cm_alloc, &cm.mem);
-  if(!L) {
-    error = xstrdup("cannot create Lua state");
-  } else {
-    build_env(L, &cm, args);
-    int env = 1;
-    lua_pushcfunction(L, cm_msghandler);
-    int lstatus = luaL_loadbuffer(L, code, strlen(code), chunkname);
-    if(lstatus != 0) {
-      const char *m = lua_tostring(L, -1);
-      BUF eb; bg(&eb);
-      bs(&eb, m && *m ? m : "syntax error");
-      bs(&eb, "\nHint: scripts are Lua 5.1 (LuaJIT), not Python or Lua 5.2+; use bit.* for bitwise ops, unpack not table.unpack, .. for concat, ~= for inequality, and 1-based tables.");
-      error = eb.p ? eb.p : xstrdup("syntax error");
-    } else {
-      lua_pushvalue(L, env);
-      lua_setfenv(L, -2);
-      int status = lua_pcall(L, 0, LUA_MULTRET, 2);
-      const char *m = status != 0 ? lua_tostring(L, -1) : 0;
-      if(cm.exited && cm.error_kind == CM_ERR_NONE) {
-        ok = 1;
-      } else if(cm.error_kind != CM_ERR_NONE) {
-        ok = 0;
-        error = xstrdup(cm.out_err[0] ? cm.out_err : "sandbox error");
-      } else if(status != 0) {
-        ok = 0;
-        if(cm.mem.failed) error = xstrdup("not enough memory");
-        else error = xstrdup(m && *m ? m : "Lua error");
-      } else if(cm.mem.failed) {
-        ok = 0;
-        error = xstrdup("not enough memory");
-      } else {
-        ok = 1;
-        int top = lua_gettop(L);
-        for(int i = 3; i <= top; i++) {
-          int t = lua_type(L, i);
-          if(t == LUA_TNIL) continue;
-          char *js = 0, *err = 0;
-          if(t == LUA_TSTRING) {
-            size_t n = 0; const char *s = lua_tolstring(L, i, &n);
-            js = xstrndup(s, n);
-          } else if(lua_json_string_safe(L, i, &js, &err) != 0) {
-            ok = 0;
-            error = err ? err : xstrdup("cannot serialize return value");
-            break;
-          }
-          if(cm_add_item_raw(&cm, js, strlen(js)) != 0) {
-            ok = 0;
-            free(error);
-            error = xstrdup(cm.out_err[0] ? cm.out_err : "output error");
-            free(js);
-            break;
-          }
-          free(js);
-        }
-        if(ok && cm.error_kind != CM_ERR_NONE) {
-          ok = 0;
-          error = xstrdup(cm.out_err[0] ? cm.out_err : "sandbox error");
-        }
-      }
+  cm->ndefs = tool_collect_callable(&cm->defs, &cm->owned_params);
+}
+
+static int child_collect_returns(lua_State *L, CM *cm, char **err_out) {
+  int top = lua_gettop(L);
+  for(int i = 3; i <= top; i++) {
+    int t = lua_type(L, i);
+    if(t == LUA_TNIL) continue;
+    char *js = 0, *err = 0;
+    if(t == LUA_TSTRING) {
+      size_t n = 0; const char *s = lua_tolstring(L, i, &n);
+      js = xstrndup(s, n);
+    } else if(lua_json_string_safe(L, i, &js, &err) != 0) {
+      *err_out = err ? err : xstrdup("cannot serialize return value");
+      return -1;
     }
+    if(cm_add_item_raw(cm, js, strlen(js)) != 0) {
+      free(js);
+      *err_out = xstrdup(cm->out_err[0] ? cm->out_err : "output error");
+      return -1;
+    }
+    free(js);
   }
+  if(cm->error_kind != CM_ERR_NONE) {
+    *err_out = xstrdup(cm->out_err[0] ? cm->out_err : "sandbox error");
+    return -1;
+  }
+  return 0;
+}
+
+static char *child_eval(CM *cm, lua_State *L, json_object *args, const char *code,
+                        const char *chunkname, int *ok_out) {
+  *ok_out = 0;
+  build_env(L, cm, args);
+  int env = 1;
+  lua_pushcfunction(L, cm_msghandler);
+  int lstatus = luaL_loadbuffer(L, code, strlen(code), chunkname);
+  if(lstatus != 0) {
+    const char *m = lua_tostring(L, -1);
+    BUF eb; bg(&eb);
+    bs(&eb, m && *m ? m : "syntax error");
+    bs(&eb, "\nHint: scripts are Lua 5.1 (LuaJIT), not Python or Lua 5.2+; use bit.* for bitwise ops, unpack not table.unpack, .. for concat, ~= for inequality, and 1-based tables.");
+    return eb.p ? eb.p : xstrdup("syntax error");
+  }
+  lua_pushvalue(L, env);
+  lua_setfenv(L, -2);
+  int status = lua_pcall(L, 0, LUA_MULTRET, 2);
+  const char *m = status != 0 ? lua_tostring(L, -1) : 0;
+  char *error = 0;
+  if(cm->exited && cm->error_kind == CM_ERR_NONE) {
+    *ok_out = 1;
+  } else if(cm->error_kind != CM_ERR_NONE) {
+    error = xstrdup(cm->out_err[0] ? cm->out_err : "sandbox error");
+  } else if(status != 0) {
+    if(cm->mem.failed) error = xstrdup("not enough memory");
+    else error = xstrdup(m && *m ? m : "Lua error");
+  } else if(cm->mem.failed) {
+    error = xstrdup("not enough memory");
+  } else {
+    *ok_out = 1;
+    if(child_collect_returns(L, cm, &error) != 0) *ok_out = 0;
+  }
+  return error;
+}
+
+static void child_send_done(int fd_out, int ok, const char *error, CM *cm, int allow_store) {
   json_object *done = json_object_new_object();
   A(done, "t", S("done"));
   A(done, "ok", B(ok));
   if(ok) {
-    if(allow_store && cm.store_dirty && cm.store)
-      A(done, "store", json_object_get(cm.store));
+    if(allow_store && cm->store_dirty && cm->store)
+      A(done, "store", json_object_get(cm->store));
   } else {
     A(done, "error", S(error ? error : "unknown error"));
   }
   ipc_send_json(fd_out, done);
   json_object_put(done);
+}
+
+static void sandbox_child(const char *code, json_object *args, const char *chunkname,
+                          int allow_store, int fd_in, int fd_out) {
+  CM cm;
+  child_init_cm(&cm, allow_store, fd_in, fd_out);
+  char *error = 0;
+  int ok = 0;
+  lua_State *L = lua_newstate(cm_alloc, &cm.mem);
+  if(!L) error = xstrdup("cannot create Lua state");
+  else error = child_eval(&cm, L, args, code, chunkname, &ok);
+  child_send_done(fd_out, ok, error, &cm, allow_store);
   free(error);
   if(L) lua_close(L);
   tool_free_collected(cm.defs, cm.owned_params, cm.ndefs);
@@ -1245,7 +1277,7 @@ static void sandbox_child(const char *code, json_object *args, const char *chunk
 static void pc_add_item(SB_RESULT *sb, const char *s, size_t n) {
   if(sb->nitems == sb->cap_items) {
     sb->cap_items = sb->cap_items ? sb->cap_items * 2 : 8;
-    sb->items = realloc(sb->items, sb->cap_items * sizeof *sb->items);
+    sb->items = xrealloc(sb->items, sb->cap_items * sizeof *sb->items);
   }
   sb->items[sb->nitems].data = xstrndup(s, n);
   sb->items[sb->nitems].len = n;
@@ -1261,7 +1293,7 @@ static void pc_add_console(SB_RESULT *sb, const char *s, size_t n) {
 static void pc_record_call(SB_RESULT *sb, const char *name, int ok) {
   if(sb->ncalls == sb->cap_calls) {
     sb->cap_calls = sb->cap_calls ? sb->cap_calls * 2 : 8;
-    sb->calls = realloc(sb->calls, sb->cap_calls * sizeof *sb->calls);
+    sb->calls = xrealloc(sb->calls, sb->cap_calls * sizeof *sb->calls);
   }
   sb->calls[sb->ncalls].name = xstrdup(name ? name : "");
   sb->calls[sb->ncalls].ok = ok;
@@ -1375,10 +1407,9 @@ static void set_timeout_error(SB_RESULT *sb, int timeout_ms) {
 /* ------------------------------------------------------------------------- */
 /* Forked sandbox runner                                                     */
 
-static int run_sandbox(const char *code_input, json_object *args, const char *chunkname,
-                       int allow_store, double caller_deadline, SB_RESULT *sb) {
-  memset(sb, 0, sizeof *sb);
-  double started = now_mono();
+static int sandbox_prepare(const char *code_input, double caller_deadline, double started,
+                           const char **code_out, SB_RESULT *sb, int *timeout_ms_out,
+                           double *deadline_out) {
   const char *code = 0;
   int max_tokens = DEFAULT_MAX_OUTPUT_TOKENS, timeout_ms = 0;
   char *perr = 0;
@@ -1387,7 +1418,7 @@ static int run_sandbox(const char *code_input, json_object *args, const char *ch
     sb->error = perr ? perr : xstrdup("invalid source");
     sb->max_tokens = max_tokens;
     sb->wall = now_mono() - started;
-    return 0;
+    return -1;
   }
   sb->max_tokens = max_tokens;
   double deadline = timeout_ms > 0 ? started + (double)timeout_ms / 1000.0 : 0;
@@ -1395,44 +1426,85 @@ static int run_sandbox(const char *code_input, json_object *args, const char *ch
   if(deadline > 0 && now_mono() >= deadline) {
     set_timeout_error(sb, timeout_ms);
     sb->wall = now_mono() - started;
-    return 0;
+    return -1;
   }
-  int p2c[2], c2p[2];
-  if(pipe(p2c) != 0) {
-    sb->error = xstrdup("cannot create pipe");
-    return 0;
-  }
-  if(pipe(c2p) != 0) {
-    close(p2c[0]); close(p2c[1]);
-    sb->error = xstrdup("cannot create pipe");
-    return 0;
-  }
-  pid_t pid = fork();
-  if(pid < 0) {
-    close(p2c[0]); close(p2c[1]); close(c2p[0]); close(c2p[1]);
-    sb->error = xstrdup("cannot fork sandbox worker");
-    return 0;
-  }
-  if(pid == 0) {
-    close(p2c[1]);
-    close(c2p[0]);
-    setpgid(0, 0);
-    signal(SIGINT, SIG_IGN);
-    sandbox_child(code, args, chunkname, allow_store, p2c[0], c2p[1]);
-    close(p2c[0]);
-    close(c2p[1]);
-    _exit(0);
-  }
-  close(p2c[0]);
-  close(c2p[1]);
-  (void)setpgid(pid, pid);
+  *code_out = code;
+  *timeout_ms_out = timeout_ms;
+  *deadline_out = deadline;
+  return 0;
+}
 
+/* Handles one "call" message from the sandbox. Consumes msg; returns 1 to stop the loop. */
+static int sandbox_handle_call(SB_RESULT *sb, json_object *msg, double deadline, int fd) {
+  const char *name = GS(msg, "name");
+  if(!name) name = "";
+  json_object *a = G(msg, "args");
+  if(!a || json_object_get_type(a) != json_type_object) {
+    if(a) json_object_get(a);
+    else a = json_object_new_object();
+  } else json_object_get(a);
+  int id = GN(msg, "id", 0);
+  if(IN) {
+    sb->interrupted = 1;
+    json_object_put(a);
+    json_object_put(msg);
+    return 1;
+  }
+  if(deadline > 0 && now_mono() >= deadline) {
+    sb->timed_out = 1;
+    json_object_put(a);
+    json_object_put(msg);
+    return 1;
+  }
+  TOOLRES res;
+  memset(&res, 0, sizeof res);
+  tool_execute(name, a, &res, 1, deadline);
+  pc_record_call(sb, name, res.is_error ? 0 : 1);
+  if(res.images && json_object_get_type(res.images) == json_type_array) {
+    size_t nimg = json_object_array_length(res.images);
+    if(nimg) {
+      if(!sb->images) sb->images = json_object_new_array();
+      for(size_t ii = 0; ii < nimg; ii++)
+        json_object_array_add(sb->images, json_object_get(json_object_array_get_idx(res.images, (int)ii)));
+    }
+  }
+  if(deadline > 0 && now_mono() >= deadline) {
+    sb->timed_out = 1;
+    toolres_free(&res);
+    json_object_put(a);
+    json_object_put(msg);
+    return 1;
+  }
+  json_object *resp = json_object_new_object();
+  A(resp, "t", S("result"));
+  A(resp, "id", N(id));
+  if(res.structured) {
+    A(resp, "ok", B(1));
+    A(resp, "value", json_object_get(res.structured));
+  } else if(res.is_error) {
+    A(resp, "ok", B(0));
+    A(resp, "error", S(res.text ? res.text : "tool failed"));
+  } else {
+    A(resp, "ok", B(1));
+    A(resp, "value", S(res.text ? res.text : ""));
+  }
+  ipc_send_json(fd, resp);
+  json_object_put(resp);
+  toolres_free(&res);
+  json_object_put(a);
+  json_object_put(msg);
+  return 0;
+}
+
+/* Parent-side IPC loop: streams output back, executes tool calls, then reaps the worker. */
+static void sandbox_session(SB_RESULT *sb, pid_t pid, int to_child, int from_child,
+                            double deadline, int timeout_ms, int allow_store, double started) {
   BUF inbuf; bg(&inbuf);
   int done_received = 0;
   for(;;) {
     char *line = 0;
     int rstatus = 0;
-    if(ipc_read_line(c2p[0], &inbuf, &line, deadline, 1, &rstatus) != 0) {
+    if(ipc_read_line(from_child, &inbuf, &line, deadline, 1, &rstatus) != 0) {
       if(rstatus == 2) sb->timed_out = 1;
       else if(rstatus == 3) sb->interrupted = 1;
       else if(rstatus == 1) {
@@ -1462,63 +1534,7 @@ static int run_sandbox(const char *code_input, json_object *args, const char *ch
       if(sv && json_object_get_type(sv) == json_type_string)
         pc_add_console(sb, json_object_get_string(sv), (size_t)json_object_get_string_len(sv));
     } else if(!strcmp(t, "call")) {
-      const char *name = GS(msg, "name");
-      if(!name) name = "";
-      json_object *a = G(msg, "args");
-      if(!a || json_object_get_type(a) != json_type_object) {
-        if(a) json_object_get(a);
-        else a = json_object_new_object();
-      } else json_object_get(a);
-      int id = GN(msg, "id", 0);
-      if(IN) {
-        sb->interrupted = 1;
-        json_object_put(a);
-        json_object_put(msg);
-        break;
-      }
-      if(deadline > 0 && now_mono() >= deadline) {
-        sb->timed_out = 1;
-        json_object_put(a);
-        json_object_put(msg);
-        break;
-      }
-      TOOLRES res;
-      memset(&res, 0, sizeof res);
-      tool_execute(name, a, &res, 1, deadline);
-      pc_record_call(sb, name, res.is_error ? 0 : 1);
-      if(res.images && json_object_get_type(res.images) == json_type_array) {
-        size_t nimg = json_object_array_length(res.images);
-        if(nimg) {
-          if(!sb->images) sb->images = json_object_new_array();
-          for(size_t ii = 0; ii < nimg; ii++)
-            json_object_array_add(sb->images, json_object_get(json_object_array_get_idx(res.images, (int)ii)));
-        }
-      }
-      if(deadline > 0 && now_mono() >= deadline) {
-        sb->timed_out = 1;
-        toolres_free(&res);
-        json_object_put(a);
-        json_object_put(msg);
-        break;
-      }
-      json_object *resp = json_object_new_object();
-      A(resp, "t", S("result"));
-      A(resp, "id", N(id));
-      if(res.structured) {
-        A(resp, "ok", B(1));
-        A(resp, "value", json_object_get(res.structured));
-      } else if(res.is_error) {
-        A(resp, "ok", B(0));
-        A(resp, "error", S(res.text ? res.text : "tool failed"));
-      } else {
-        A(resp, "ok", B(1));
-        A(resp, "value", S(res.text ? res.text : ""));
-      }
-      ipc_send_json(p2c[1], resp);
-      json_object_put(resp);
-      toolres_free(&res);
-      json_object_put(a);
-      json_object_put(msg);
+      if(sandbox_handle_call(sb, msg, deadline, to_child)) break;
       continue;
     } else if(!strcmp(t, "done")) {
       sb->ok = GB(msg, "ok", 0);
@@ -1539,8 +1555,8 @@ static int run_sandbox(const char *code_input, json_object *args, const char *ch
   if(!done_received) kill(pid, SIGKILL);
   int ws = 0;
   waitpid(pid, &ws, 0);
-  close(p2c[1]);
-  close(c2p[0]);
+  close(to_child);
+  close(from_child);
   sb->wall = now_mono() - started;
   if(sb->timed_out) {
     set_timeout_error(sb, timeout_ms);
@@ -1555,6 +1571,47 @@ static int run_sandbox(const char *code_input, json_object *args, const char *ch
   if(sb->ok && allow_store && sb->store && SSN) {
     A(SSN, "codemode_store", json_object_get(sb->store));
   }
+}
+
+static int run_sandbox(const char *code_input, json_object *args, const char *chunkname,
+                       int allow_store, double caller_deadline, SB_RESULT *sb) {
+  memset(sb, 0, sizeof *sb);
+  double started = now_mono();
+  const char *code = 0;
+  int timeout_ms = 0;
+  double deadline = 0;
+  if(sandbox_prepare(code_input, caller_deadline, started, &code, sb, &timeout_ms, &deadline) != 0)
+    return 0;
+  int p2c[2], c2p[2];
+  if(pipe(p2c) != 0) {
+    sb->error = xstrdup("cannot create pipe");
+    return 0;
+  }
+  if(pipe(c2p) != 0) {
+    close(p2c[0]); close(p2c[1]);
+    sb->error = xstrdup("cannot create pipe");
+    return 0;
+  }
+  pid_t pid = fork();
+  if(pid < 0) {
+    close(p2c[0]); close(p2c[1]); close(c2p[0]); close(c2p[1]);
+    sb->error = xstrdup("cannot fork sandbox worker");
+    return 0;
+  }
+  if(pid == 0) {
+    close_extra_fds(p2c[0], c2p[1]);
+    setpgid(0, 0);
+    signal(SIGINT, SIG_IGN);
+    sandbox_child(code, args, chunkname, allow_store, p2c[0], c2p[1]);
+    close(p2c[0]);
+    close(c2p[1]);
+    COV_DUMP();
+    _exit(0);
+  }
+  close(p2c[0]);
+  close(c2p[1]);
+  (void)setpgid(pid, pid);
+  sandbox_session(sb, pid, p2c[1], c2p[0], deadline, timeout_ms, allow_store, started);
   return sb->ok ? 0 : -1;
 }
 

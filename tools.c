@@ -119,11 +119,6 @@ static const TOOL_DEF DEFS[] = {
 };
 
 int tool_def_count(void) { return (int)(sizeof DEFS / sizeof DEFS[0]); }
-const TOOL_DEF *tool_find(const char *name) {
-  if(!name) return 0;
-  for(int i = 0; i < tool_def_count(); i++) if(!strcmp(DEFS[i].name, name)) return &DEFS[i];
-  return 0;
-}
 
 /* Active custom tools from the tools.json layer merge. Runtime only: sessions
    never store custom tool definitions. */
@@ -237,30 +232,21 @@ static void custom_arr_set(json_object *arr, const char *name, const char *desc,
   json_object_array_add(arr, def);
 }
 
-static int custom_name_conflicts(const char *name, const char *norm, json_object *arr, const char **kind) {
-  for(int i = 0; i < tool_def_count(); i++) {
-    if(normalized_eq(norm, DEFS[i].name)) {
-      if(kind) *kind = DEFS[i].name;
-      return 1;
-    }
+/* Built-in > MCP > custom precedence, matching the original conflict checks. */
+static int custom_name_conflicts(const char *name, const char *norm, const char **kind) {
+  int best = 0;
+  const char *who = 0;
+  int n = tool_catalog_count();
+  for(int i = 0; i < n; i++) {
+    TOOL_ENTRY e;
+    if(!tool_catalog_get(i, &e)) continue;
+    if(e.source == TOOL_SRC_CUSTOM && !strcmp(e.name, name)) continue;
+    if(!normalized_eq(norm, e.name)) continue;
+    int k = e.source == TOOL_SRC_BUILTIN ? 1 : e.source == TOOL_SRC_MCP ? 2 : 3;
+    if(!best || k < best) { best = k; who = e.name; }
   }
-  for(int i = 0; i < mcp_tool_count(); i++) {
-    const char *mn = mcp_tool_name(i);
-    if(mn && normalized_eq(norm, mn)) {
-      if(kind) *kind = mn;
-      return 2;
-    }
-  }
-  if(arr) for(size_t i = 0; i < json_object_array_length(arr); i++) {
-    json_object *d = json_object_array_get_idx(arr, (int)i);
-    const char *on = d && json_object_get_type(d) == json_type_object ? GS(d, "name") : 0;
-    if(!on || !strcmp(on, name)) continue;
-    if(normalized_eq(norm, on)) {
-      if(kind) *kind = on;
-      return 3;
-    }
-  }
-  return 0;
+  if(best && kind) *kind = who;
+  return best;
 }
 
 static json_object *custom_read_file(const char *path) {
@@ -324,7 +310,7 @@ static void custom_merge_file(json_object *arr, const char *path) {
     if(!nonblank) continue;
     char norm[128];
     normalize_name(name, norm, sizeof norm);
-    if(custom_name_conflicts(name, norm, arr, 0)) continue;
+    if(custom_name_conflicts(name, norm, 0)) continue;
     int perr = 0;
     json_object *params = custom_params_owned(G(d, "parameters"), &perr);
     if(!params) continue;
@@ -379,97 +365,131 @@ static void schema_append(json_object *arr, const char *name, const char *desc, 
   json_object_array_add(arr, o);
 }
 
-static void tool_build_schema_append_custom(json_object *arr) {
-  json_object *cust = tool_custom_array(0);
-  if(!cust) return;
-  for(size_t i = 0; i < json_object_array_length(cust); i++) {
-    json_object *d = json_object_array_get_idx(cust, (int)i);
-    if(!d || json_object_get_type(d) != json_type_object) continue;
-    const char *name = GS(d, "name");
-    if(!name || !*name) continue;
-    const char *desc = GS(d, "description");
-    json_object *p = G(d, "parameters");
-    json_object *params = (p && json_object_get_type(p) == json_type_object) ? json_object_get(p) : json_object_new_object();
-    schema_append(arr, name, desc, params);
+/* ------------------------------------------------------------------------- */
+/* Unified tool catalog                                                     */
+
+static int builtin_entry(int i, TOOL_ENTRY *e) {
+  if(i < 0 || i >= tool_def_count()) return 0;
+  const TOOL_DEF *d = &DEFS[i];
+  memset(e, 0, sizeof *e);
+  e->name = d->name;
+  e->description = d->description ? d->description : "";
+  e->guidelines = d->guidelines;
+  e->output_type = d->output_type;
+  e->params_json = d->params_json;
+  e->source = TOOL_SRC_BUILTIN;
+  e->index = i;
+  e->def = d;
+  return 1;
+}
+
+static int custom_entry(int i, TOOL_ENTRY *e) {
+  json_object *a = tool_custom_array(0);
+  if(!a || i < 0 || (size_t)i >= json_object_array_length(a)) return 0;
+  json_object *d = json_object_array_get_idx(a, i);
+  if(!d || json_object_get_type(d) != json_type_object) return 0;
+  const char *name = GS(d, "name");
+  if(!name || !*name) return 0;
+  const char *desc = GS(d, "description");
+  json_object *p = G(d, "parameters");
+  memset(e, 0, sizeof *e);
+  e->name = name;
+  e->description = desc ? desc : "";
+  e->output_type = "string";
+  e->params_json = (p && json_object_get_type(p) == json_type_object)
+    ? json_object_to_json_string_ext(p, JSON_C_TO_STRING_PLAIN)
+    : "{\"type\":\"object\",\"properties\":{}}";
+  e->source = TOOL_SRC_CUSTOM;
+  e->index = i;
+  e->custom = d;
+  return 1;
+}
+
+static int mcp_entry(int i, TOOL_ENTRY *e) {
+  const char *name = mcp_tool_name(i);
+  if(!name || !*name) return 0;
+  const char *desc = mcp_tool_description(i);
+  const char *pj = mcp_tool_params_json(i);
+  memset(e, 0, sizeof *e);
+  e->name = name;
+  e->description = desc ? desc : "";
+  e->output_type = "string";
+  e->params_json = pj && *pj ? pj : "{\"type\":\"object\",\"properties\":{}}";
+  e->source = TOOL_SRC_MCP;
+  e->index = i;
+  return 1;
+}
+
+int tool_catalog_count(void) {
+  return tool_def_count() + tool_custom_count() + mcp_tool_count();
+}
+
+int tool_catalog_get(int idx, TOOL_ENTRY *e) {
+  if(!e || idx < 0) return 0;
+  int nb = tool_def_count();
+  if(idx < nb) return builtin_entry(idx, e);
+  idx -= nb;
+  int nc = tool_custom_count();
+  if(idx < nc) return custom_entry(idx, e);
+  idx -= nc;
+  return mcp_entry(idx, e);
+}
+
+int tool_catalog_find(const char *name, TOOL_ENTRY *e) {
+  if(!name || !*name) return 0;
+  int n = tool_catalog_count();
+  for(int i = 0; i < n; i++) {
+    TOOL_ENTRY x;
+    if(!tool_catalog_get(i, &x)) continue;
+    if(!strcmp(x.name, name)) {
+      if(e) *e = x;
+      return 1;
+    }
   }
+  return 0;
+}
+
+static json_object *catalog_params(const TOOL_ENTRY *e) {
+  json_object *params = e->params_json ? json_tokener_parse(e->params_json) : 0;
+  if(!params || json_object_get_type(params) != json_type_object) {
+    if(params) json_object_put(params);
+    params = json_object_new_object();
+    A(params, "type", S("object"));
+  }
+  return params;
 }
 
 json_object *tool_build_schema(void) {
   json_object *arr = json_object_new_array();
-  for(int i = 0; i < tool_def_count(); i++) {
-    const TOOL_DEF *d = &DEFS[i];
-    if(!strcmp(d->name, "recall") && !tuck_has_compaction()) continue;
-    json_object *params = json_tokener_parse(d->params_json);
-    if(!params) params = json_object_new_object();
-    schema_append(arr, d->name, d->description, params);
-  }
-  tool_build_schema_append_custom(arr);
-  for(int i = 0; i < mcp_tool_count(); i++) {
-    const char *name = mcp_tool_name(i);
-    if(!name || !*name) continue;
-    const char *desc = mcp_tool_description(i);
-    const char *pj = mcp_tool_params_json(i);
-    json_object *params = pj ? json_tokener_parse(pj) : 0;
-    if(!params || json_object_get_type(params) != json_type_object) {
-      if(params) json_object_put(params);
-      params = json_object_new_object();
-      A(params, "type", S("object"));
-    }
-    schema_append(arr, name, desc, params);
+  int n = tool_catalog_count();
+  for(int i = 0; i < n; i++) {
+    TOOL_ENTRY e;
+    if(!tool_catalog_get(i, &e)) continue;
+    if(!strcmp(e.name, "recall") && !tuck_has_compaction()) continue;
+    schema_append(arr, e.name, e.description, catalog_params(&e));
   }
   return arr;
 }
 
 int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out) {
   *defs_out = 0; *owned_params_out = 0;
-  int nb = 0;
-  for(int i = 0; i < tool_def_count(); i++) {
-    if(!strcmp(DEFS[i].name, "codemode")) continue;
-    if(!strcmp(DEFS[i].name, "recall") && !tuck_has_compaction()) continue;
-    nb++;
-  }
-  int nc = tool_custom_count();
-  int nm = mcp_tool_count();
-  int total = nb + nc + nm;
+  int total = tool_catalog_count();
   int alloc = total > 0 ? total : 1;
   TOOL_DEF *defs = calloc((size_t)alloc, sizeof *defs);
   char **owned = calloc((size_t)alloc, sizeof *owned);
   if(!defs || !owned) { free(defs); free(owned); return 0; }
   int k = 0;
-  for(int i = 0; i < tool_def_count(); i++) {
-    if(!strcmp(DEFS[i].name, "codemode")) continue;
-    if(!strcmp(DEFS[i].name, "recall") && !tuck_has_compaction()) continue;
-    defs[k++] = DEFS[i];
-  }
-  json_object *cust = tool_custom_array(0);
-  if(cust) for(size_t i = 0; i < json_object_array_length(cust); i++) {
-    json_object *d = json_object_array_get_idx(cust, (int)i);
-    if(!d || json_object_get_type(d) != json_type_object) continue;
-    const char *name = GS(d, "name");
-    if(!name || !*name) continue;
-    const char *desc = GS(d, "description");
-    json_object *p = G(d, "parameters");
-    const char *pj = (p && json_object_get_type(p) == json_type_object)
-      ? json_object_to_json_string_ext(p, JSON_C_TO_STRING_PLAIN)
-      : "{\"type\":\"object\",\"properties\":{}}";
-    defs[k].name = name;
-    defs[k].description = desc ? desc : "";
-    defs[k].guidelines = 0;
-    owned[k] = xstrdup(pj ? pj : "{}");
+  for(int i = 0; i < total; i++) {
+    TOOL_ENTRY e;
+    if(!tool_catalog_get(i, &e)) continue;
+    if(!strcmp(e.name, "codemode")) continue;
+    if(!strcmp(e.name, "recall") && !tuck_has_compaction()) continue;
+    defs[k].name = e.name;
+    defs[k].description = e.description;
+    defs[k].guidelines = e.guidelines;
+    defs[k].output_type = e.output_type;
+    owned[k] = xstrdup(e.params_json ? e.params_json : "{\"type\":\"object\",\"properties\":{}}");
     defs[k].params_json = owned[k];
-    defs[k].output_type = "string";
-    k++;
-  }
-  for(int i = 0; i < nm; i++) {
-    const char *name = mcp_tool_name(i);
-    if(!name || !*name) continue;
-    const char *desc = mcp_tool_description(i);
-    const char *pj = mcp_tool_params_json(i);
-    defs[k].name = name;
-    defs[k].description = desc ? desc : "";
-    defs[k].guidelines = 0;
-    defs[k].params_json = pj ? pj : "{\"type\":\"object\",\"properties\":{}}";
-    defs[k].output_type = "string";
     k++;
   }
   *defs_out = defs; *owned_params_out = owned;
@@ -492,6 +512,7 @@ void toolres_free(TOOLRES *r) {
   r->dispatched = 0;
 }
 
+static void terr(TOOLRES *r, const char *fmt, ...) PRINTF_FMT(2, 3);
 static void terr(TOOLRES *r, const char *fmt, ...) {
   BUF b; bg(&b);
   va_list ap; va_start(ap, fmt);
@@ -537,10 +558,11 @@ int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
   if(pipe(f)) { *out = xstrdup(""); return -1; }
   if((k = fork()) < 0) { close(f[0]); close(f[1]); *out = xstrdup(""); return -1; }
   if(!k) {
-    close(f[0]);
     setpgid(0, 0);
     dup2(f[1], 1);
     dup2(f[1], 2);
+    close_extra_fds(f[0], f[1]);
+    close(f[0]);
     close(f[1]);
     extern char **environ;
     char **envp = 0;
@@ -556,6 +578,7 @@ int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
       }
     }
     char *const argv[] = { SH, "-c", (char *)cmd, 0 };
+    COV_DUMP();
     if(envp) execve(SH, argv, envp);
     else execl(SH, SH, "-c", cmd, (char *)0);
     _exit(127);
@@ -852,21 +875,19 @@ static int edit_cmp(const void *a, const void *b) {
   return x->idx - y->idx;
 }
 
-static void tool_edit(json_object *args, TOOLRES *res) {
-  const char *path = GS(args, "path");
-  if(!path || !*path) { terr(res, "edit: \"path\" is required"); return; }
+static json_object *edit_normalize_input(json_object *args, TOOLRES *res) {
   json_object *edits = G(args, "edits");
-  json_object *owned_edits = 0;
+  json_object *owned = 0;
   if(edits && json_object_get_type(edits) == json_type_string) {
     json_object *p = json_tokener_parse(json_object_get_string(edits));
-    if(p) { owned_edits = p; edits = p; }
+    if(p) { owned = p; edits = p; }
   }
   if(edits && json_object_get_type(edits) == json_type_object &&
      G(edits, "oldText") && G(edits, "newText")) {
     json_object *arr = json_object_new_array();
     json_object_array_add(arr, json_object_get(edits));
-    if(owned_edits) json_object_put(owned_edits);
-    owned_edits = arr;
+    if(owned) json_object_put(owned);
+    owned = arr;
     edits = arr;
   }
   /* Legacy single-edit form: path + oldText + newText. */
@@ -874,26 +895,30 @@ static void tool_edit(json_object *args, TOOLRES *res) {
     json_object *e = json_object_new_object();
     A(e, "oldText", S(GS(args, "oldText")));
     A(e, "newText", S(GS(args, "newText")));
-    if(owned_edits) json_object_put(owned_edits);
-    owned_edits = json_object_new_array();
-    json_object_array_add(owned_edits, e);
-    edits = owned_edits;
+    if(owned) json_object_put(owned);
+    owned = json_object_new_array();
+    json_object_array_add(owned, e);
+    edits = owned;
   }
   if(!edits || json_object_get_type(edits) != json_type_array || json_object_array_length(edits) == 0) {
     terr(res, "Edit tool input is invalid. edits must contain at least one replacement.");
-    if(owned_edits) json_object_put(owned_edits);
-    return;
+    if(owned) json_object_put(owned);
+    return 0;
   }
-  size_t n_edits = json_object_array_length(edits);
-  EDIT_ITEM *items = calloc(n_edits, sizeof *items);
-  BUF norm; bg(&norm);
-  char *raw = 0;
-  int fail = 0;
+  return owned ? owned : json_object_get(edits);
+}
+
+/* Reads and normalizes the file, locates each edit and rejects overlaps. */
+static int edit_prepare(const char *path, json_object *edits, EDIT_ITEM *items, size_t n_edits,
+                        BUF *norm, char **raw_out, int *has_bom_out, int *had_crlf_out, TOOLRES *res) {
+  *raw_out = 0;
+  *has_bom_out = 0;
+  *had_crlf_out = 0;
   for(size_t i = 0; i < n_edits; i++) {
     json_object *e = json_object_array_get_idx(edits, (int)i);
     const char *ot = GS(e, "oldText"), *nt = GS(e, "newText");
-    if(!ot || !nt) { terr(res, "edit: edits[%zu] must have string oldText and newText", i); fail = 1; break; }
-    if(!*ot) { terr(res, "edit: edits[%zu].oldText must not be empty", i); fail = 1; break; }
+    if(!ot || !nt) { terr(res, "edit: edits[%zu] must have string oldText and newText", i); return -1; }
+    if(!*ot) { terr(res, "edit: edits[%zu].oldText must not be empty", i); return -1; }
     items[i].oldtext = ot;
     items[i].newtext = xstrdup(nt);
     items[i].oldlen = strlen(ot);
@@ -901,74 +926,84 @@ static void tool_edit(json_object *args, TOOLRES *res) {
     items[i].idx = (int)i;
   }
   size_t raw_len = 0; int e = 0;
-  if(!fail) {
-    raw = read_file_all(path, &raw_len, &e);
-    if(!raw) { terr(res, "Could not edit file: %s: %s", path, strerror(e)); fail = 1; }
+  char *raw = read_file_all(path, &raw_len, &e);
+  if(!raw) { terr(res, "Could not edit file: %s: %s", path, strerror(e)); return -1; }
+  *raw_out = raw;
+  int has_bom = raw_len >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF;
+  *has_bom_out = has_bom;
+  const char *content = raw + (has_bom ? 3 : 0);
+  size_t clen = raw_len - (has_bom ? 3 : 0);
+  for(size_t i = 0; i + 1 < clen; i++) if(content[i] == '\r' && content[i + 1] == '\n') { *had_crlf_out = 1; break; }
+  for(size_t i = 0; i < clen; i++) {
+    if(content[i] == '\r' && i + 1 < clen && content[i + 1] == '\n') continue;
+    ba(norm, content + i, 1);
   }
+  const char *ncontent = norm->p ? norm->p : "";
+  size_t nlen = norm->n;
+  for(size_t i = 0; i < n_edits; i++) {
+    size_t first = 0;
+    int cnt = count_occurrences(ncontent, nlen, items[i].oldtext, items[i].oldlen, &first);
+    if(cnt == 0) { terr(res, "edit: edits[%zu].oldText not found in %s", i, path); return -1; }
+    if(cnt > 1) { terr(res, "edit: edits[%zu].oldText matches %d places in %s; make it unique", i, cnt, path); return -1; }
+    items[i].start = first;
+  }
+  qsort(items, n_edits, sizeof *items, edit_cmp);
+  for(size_t i = 1; i < n_edits; i++) {
+    if(items[i].start < items[i - 1].start + items[i - 1].oldlen) {
+      terr(res, "edit: edits overlap in %s", path);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static void edit_write(const char *path, const char *ncontent, size_t nlen, EDIT_ITEM *items,
+                       size_t n_edits, int has_bom, int had_crlf, TOOLRES *res) {
+  BUF out; bg(&out);
+  size_t cur = 0;
+  for(size_t i = 0; i < n_edits; i++) {
+    ba(&out, ncontent + cur, items[i].start - cur);
+    ba(&out, items[i].newtext, items[i].newlen);
+    cur = items[i].start + items[i].oldlen;
+  }
+  ba(&out, ncontent + cur, nlen - cur);
+  BUF final; bg(&final);
+  if(has_bom) ba(&final, "\xEF\xBB\xBF", 3);
+  const char *oc = out.p ? out.p : "";
+  if(had_crlf) {
+    for(size_t i = 0; i < out.n; i++) {
+      if(oc[i] == '\n') ba(&final, "\r\n", 2);
+      else ba(&final, oc + i, 1);
+    }
+  } else ba(&final, oc, out.n);
+  bfree(&out);
+  if(write_file_all(path, final.p ? final.p : "", final.n, 0) != 0) {
+    terr(res, "Could not edit file: %s: %s", path, strerror(errno));
+  } else {
+    BUF msg; bg(&msg);
+    bf(&msg, "Successfully replaced %zu block(s) in %s.", n_edits, path);
+    tok(res, msg.p);
+  }
+  bfree(&final);
+}
+
+static void tool_edit(json_object *args, TOOLRES *res) {
+  const char *path = GS(args, "path");
+  if(!path || !*path) { terr(res, "edit: \"path\" is required"); return; }
+  json_object *edits = edit_normalize_input(args, res);
+  if(!edits) return;
+  size_t n_edits = json_object_array_length(edits);
+  EDIT_ITEM *items = calloc(n_edits, sizeof *items);
+  BUF norm; bg(&norm);
+  char *raw = 0;
   int has_bom = 0, had_crlf = 0;
-  const char *ncontent = "";
-  size_t nlen = 0;
-  if(!fail) {
-    has_bom = raw_len >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF;
-    const char *content = raw + (has_bom ? 3 : 0);
-    size_t clen = raw_len - (has_bom ? 3 : 0);
-    for(size_t i = 0; i + 1 < clen; i++) if(content[i] == '\r' && content[i + 1] == '\n') { had_crlf = 1; break; }
-    for(size_t i = 0; i < clen; i++) {
-      if(content[i] == '\r' && i + 1 < clen && content[i + 1] == '\n') continue;
-      ba(&norm, content + i, 1);
-    }
-    ncontent = norm.p ? norm.p : "";
-    nlen = norm.n;
-    for(size_t i = 0; i < n_edits; i++) {
-      size_t first = 0;
-      int cnt = count_occurrences(ncontent, nlen, items[i].oldtext, items[i].oldlen, &first);
-      if(cnt == 0) { terr(res, "edit: edits[%zu].oldText not found in %s", i, path); fail = 1; break; }
-      if(cnt > 1) { terr(res, "edit: edits[%zu].oldText matches %d places in %s; make it unique", i, cnt, path); fail = 1; break; }
-      items[i].start = first;
-    }
-  }
-  if(!fail) {
-    qsort(items, n_edits, sizeof *items, edit_cmp);
-    for(size_t i = 1; i < n_edits; i++) {
-      if(items[i].start < items[i - 1].start + items[i - 1].oldlen) {
-        terr(res, "edit: edits overlap in %s", path);
-        fail = 1; break;
-      }
-    }
-  }
-  if(!fail) {
-    BUF out; bg(&out);
-    size_t cur = 0;
-    for(size_t i = 0; i < n_edits; i++) {
-      ba(&out, ncontent + cur, items[i].start - cur);
-      ba(&out, items[i].newtext, items[i].newlen);
-      cur = items[i].start + items[i].oldlen;
-    }
-    ba(&out, ncontent + cur, nlen - cur);
-    BUF final; bg(&final);
-    if(has_bom) ba(&final, "\xEF\xBB\xBF", 3);
-    const char *oc = out.p ? out.p : "";
-    if(had_crlf) {
-      for(size_t i = 0; i < out.n; i++) {
-        if(oc[i] == '\n') ba(&final, "\r\n", 2);
-        else ba(&final, oc + i, 1);
-      }
-    } else ba(&final, oc, out.n);
-    bfree(&out);
-    if(write_file_all(path, final.p ? final.p : "", final.n, 0) != 0) {
-      terr(res, "Could not edit file: %s: %s", path, strerror(errno));
-    } else {
-      BUF msg; bg(&msg);
-      bf(&msg, "Successfully replaced %zu block(s) in %s.", n_edits, path);
-      tok(res, msg.p);
-    }
-    bfree(&final);
-  }
+  if(edit_prepare(path, edits, items, n_edits, &norm, &raw, &has_bom, &had_crlf, res) == 0)
+    edit_write(path, norm.p ? norm.p : "", norm.n, items, n_edits, has_bom, had_crlf, res);
   bfree(&norm);
   free(raw);
   for(size_t i = 0; i < n_edits; i++) free(items[i].newtext);
   free(items);
-  if(owned_edits) json_object_put(owned_edits);
+  if(edits) json_object_put(edits);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1071,7 +1106,7 @@ static void ignore_load(IGNORE_STACK *st, const char *dir_full, const char *dir_
       if(wl > 0 && w[wl - 1] == '/') { dir_only = 1; w[--wl] = 0; }
       if(wl > 0 && w[0] == '/') { anchored = 1; w++; wl--; }
       if(wl > 0) {
-        if(st->n == st->cap) { st->cap = st->cap ? st->cap * 2 : 16; st->v = realloc(st->v, st->cap * sizeof *st->v); }
+        if(st->n == st->cap) { st->cap = st->cap ? st->cap * 2 : 16; st->v = xrealloc(st->v, st->cap * sizeof *st->v); }
         IGNORE_RULE *r = &st->v[st->n++];
         r->base = xstrdup(dir_rel ? dir_rel : "");
         r->pat = xstrdup(w);
@@ -1136,7 +1171,7 @@ static int list_dir_sorted(const char *path, int follow, ENTRY **out, size_t *co
   struct dirent *de;
   while((de = readdir(d))) {
     if(!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-    if(n == cap) { cap = cap ? cap * 2 : 32; v = realloc(v, cap * sizeof *v); }
+    if(n == cap) { cap = cap ? cap * 2 : 32; v = xrealloc(v, cap * sizeof *v); }
     v[n].name = xstrdup(de->d_name);
     v[n].is_dir = 0;
     v[n].ok = 0;
@@ -1286,7 +1321,7 @@ static int find_cb(const char *rel, const char *full, int is_dir, void *ud) {
   (void)is_dir;
   if(m) {
     if(c->n < c->max_keep) {
-      if(c->n == c->cap) { c->cap = c->cap ? c->cap * 2 : 128; c->matches = realloc(c->matches, c->cap * sizeof *c->matches); }
+      if(c->n == c->cap) { c->cap = c->cap ? c->cap * 2 : 128; c->matches = xrealloc(c->matches, c->cap * sizeof *c->matches); }
       c->matches[c->n++] = xstrdup(rel);
     }
     if(c->n >= c->max_keep) return 1;
@@ -1389,7 +1424,7 @@ static void grep_file(GREP_CTX *g, const char *full, const char *rel) {
     char *s = p;
     if(ll && s[ll - 1] == '\r') s[ll - 1] = 0;
     if(nl) *nl = 0;
-    if(nlines == cap) { cap = cap ? cap * 2 : 64; lines = realloc(lines, cap * sizeof *lines); }
+    if(nlines == cap) { cap = cap ? cap * 2 : 64; lines = xrealloc(lines, cap * sizeof *lines); }
     lines[nlines].s = s; lines[nlines].no = lineno;
     nlines++;
     if(!nl) break;
@@ -1653,7 +1688,7 @@ static void tool_define_tool(json_object *args, TOOLRES *res) {
   normalize_name(name, norm, sizeof norm);
   json_object *arr = tool_custom_array(1);
   const char *conflict = 0;
-  int ck = custom_name_conflicts(name, norm, arr, &conflict);
+  int ck = custom_name_conflicts(name, norm, &conflict);
   if(ck == 1) {
     terr(res, "define_tool: \"%s\" conflicts with built-in tool \"%s\"", name, conflict);
     return;
@@ -1712,10 +1747,8 @@ static void tool_define_tool(json_object *args, TOOLRES *res) {
 int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, double deadline) {
   memset(res, 0, sizeof *res);
   if(!name || !*name) { terr(res, "tool call has no name"); return 0; }
-  const TOOL_DEF *def = tool_find(name);
-  json_object *custom = def ? 0 : tool_custom_find(name);
-  int ismcp = (!def && !custom) ? mcp_is_tool(name) : 0;
-  if(!def && !custom && !ismcp) { terr(res, "Unknown tool: %s", name); return 0; }
+  TOOL_ENTRY entry;
+  if(!tool_catalog_find(name, &entry)) { terr(res, "Unknown tool: %s", name); return 0; }
   if(nested && !strcmp(name, "codemode")) {
     terr(res, "Scripts cannot call codemode; use the other tools directly.");
     return 0;
@@ -1734,7 +1767,7 @@ int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, 
     json_object_put(args);
     return res->dispatched;
   }
-  if(def) {
+  if(entry.source == TOOL_SRC_BUILTIN) {
     if(!strcmp(name, "read")) tool_read(args, res);
     else if(!strcmp(name, "write")) tool_write(args, res);
     else if(!strcmp(name, "edit")) tool_edit(args, res);
@@ -1748,8 +1781,8 @@ int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, 
       if(!tuck_has_compaction()) terr(res, "No compacted history; recall is only available after context compaction.");
       else tuck_recall_tool(args, res);
     }
-  } else if(custom) {
-    run_custom_tool(custom, args, res, deadline);
+  } else if(entry.source == TOOL_SRC_CUSTOM) {
+    run_custom_tool(entry.custom, args, res, deadline);
   } else {
     mcp_call_tool(name, args, res);
   }

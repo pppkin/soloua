@@ -8,6 +8,20 @@
 
 #define SOLOUA_VERSION "0.1.1"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define PRINTF_FMT(a, b) __attribute__((format(printf, a, b)))
+#else
+#define PRINTF_FMT(a, b)
+#endif
+
+/* Fork children that end with _exit skip the gcov atexit flush. */
+#ifdef SOLOUA_COVERAGE
+void __gcov_dump(void);
+#define COV_DUMP() __gcov_dump()
+#else
+#define COV_DUMP() ((void)0)
+#endif
+
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,12 +56,14 @@ typedef struct { char *p; size_t n, c; } BUF;
 void bg(BUF *b);
 void ba(BUF *b, const char *s, size_t l);
 void bs(BUF *b, const char *s);
-void bf(BUF *b, const char *fmt, ...);
+void bf(BUF *b, const char *fmt, ...) PRINTF_FMT(2, 3);
 void bfree(BUF *b);
 
 double now_mono(void);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);
+void *xrealloc(void *p, size_t n);
+void close_extra_fds(int keep1, int keep2);
 int write_all(int fd, const char *p, size_t n);
 int is_json_number(json_object *v);
 void normalize_name(const char *s, char *out, size_t n);
@@ -108,7 +124,23 @@ typedef struct {
 } TOOLRES;
 void toolres_free(TOOLRES *r);
 int tool_def_count(void);
-const TOOL_DEF *tool_find(const char *name);
+
+/* One ordered view over built-in, custom and MCP tools. */
+enum { TOOL_SRC_BUILTIN = 0, TOOL_SRC_CUSTOM = 1, TOOL_SRC_MCP = 2 };
+typedef struct {
+  const char *name;
+  const char *description;
+  const char *guidelines;
+  const char *output_type;
+  const char *params_json;
+  int source;
+  int index;
+  const TOOL_DEF *def;      /* built-in only */
+  json_object *custom;      /* borrowed custom definition, custom only */
+} TOOL_ENTRY;
+int tool_catalog_count(void);
+int tool_catalog_get(int idx, TOOL_ENTRY *e);
+int tool_catalog_find(const char *name, TOOL_ENTRY *e);
 json_object *tool_build_schema(void); /* new array of OpenAI tool objects */
 int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, double deadline);
 void tool_custom_load_layers(void);
@@ -125,7 +157,6 @@ int mcp_tool_count(void);
 const char *mcp_tool_name(int idx);
 const char *mcp_tool_description(int idx);
 const char *mcp_tool_params_json(int idx);
-int mcp_is_tool(const char *name);
 void mcp_call_tool(const char *name, json_object *args, TOOLRES *res);
 void mcp_list_info(void);
 

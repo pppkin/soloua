@@ -250,6 +250,7 @@ static void sb_add(SB *s, const char *t, size_t n) {
   ba(&s->b, t, n);
 }
 static void sb_puts(SB *s, const char *t) { if(t) sb_add(s, t, strlen(t)); }
+static void sb_printf(SB *s, const char *fmt, ...) PRINTF_FMT(2, 3);
 static void sb_printf(SB *s, const char *fmt, ...) {
   if(s->b.n >= s->budget) return;
   char tmp[2048];
@@ -364,7 +365,7 @@ static void results_build(RESULTS *rs, json_object *ms, size_t len) {
     const char *content = GS(m, "content");
     if(rs->n == rs->cap) {
       rs->cap = rs->cap ? rs->cap * 2 : 16;
-      rs->v = realloc(rs->v, rs->cap * sizeof *rs->v);
+      rs->v = xrealloc(rs->v, rs->cap * sizeof *rs->v);
     }
     rs->v[rs->n].id = xstrdup(id ? id : "");
     rs->v[rs->n].index = (int)i;
@@ -402,7 +403,7 @@ static void file_ledger_add(FILE_ITEM **v, size_t *n, size_t *cap, const char *p
     if(!strcmp((*v)[i].path, path)) { k = i; break; }
   }
   if(k == *n) {
-    if(*n == *cap) { *cap = *cap ? *cap * 2 : 16; *v = realloc(*v, *cap * sizeof **v); }
+    if(*n == *cap) { *cap = *cap ? *cap * 2 : 16; *v = xrealloc(*v, *cap * sizeof **v); }
     (*v)[*n].path = xstrdup(path);
     (*n)++;
   }
@@ -436,7 +437,7 @@ static void append_dialogue_lines(BUF *out, json_object *ms, size_t from, size_t
     char *flat = flatten_clip(content, 300);
     size_t line_len = strlen(role) + strlen(flat) + 36;
     if(used + line_len > limit) { free(flat); continue; }
-    if(n == cap) { cap = cap ? cap * 2 : 16; lines = realloc(lines, cap * sizeof *lines); }
+    if(n == cap) { cap = cap ? cap * 2 : 16; lines = xrealloc(lines, cap * sizeof *lines); }
     lines[n].idx = i;
     lines[n].role = xstrdup(role);
     lines[n].text = flat;
@@ -452,10 +453,22 @@ static void append_dialogue_lines(BUF *out, json_object *ms, size_t from, size_t
   free(lines);
 }
 
-/* Render the volatile summary sections (prompts, ledgers, working set, kept reads). */
-static char *render_volatile_summary(json_object *ms, size_t len, size_t boundary, size_t budget) {
-  SB s; bg(&s.b); s.budget = budget;
-  RESULTS rs; results_build(&rs, ms, len);
+typedef struct { char *path; int call_index; int result_index; int is_write; } TOUCH;
+typedef struct { char *path; int count; int last_call; int result_index; const char *content; } RINFO;
+typedef struct { char *path; char *content; int locator; int is_write; int reads; } WS;
+typedef struct { WS *v; size_t n; } WS_LIST;
+typedef struct { char *path; int order; } MUT;
+typedef struct { char *path; int call_index; int result_index; int order; const char *content; } KR;
+
+static void ws_list_free(WS_LIST *l) {
+  if(!l) return;
+  for(size_t i = 0; i < l->n; i++) { free(l->v[i].path); free(l->v[i].content); }
+  free(l->v);
+  l->v = 0;
+  l->n = 0;
+}
+
+static void render_user_prompts(SB *s, json_object *ms, size_t len, size_t boundary) {
   int first_user = -1, last_user = -1;
   for(size_t i = 1; i < len; i++) {
     json_object *m = json_object_array_get_idx(ms, (int)i);
@@ -465,17 +478,18 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
   if(first_user > 0 && (size_t)first_user < boundary) {
     const char *c = GS(json_object_array_get_idx(ms, first_user), "content");
     char *clip = clip_head_tail(c ? c : "", MAX_PROMPT_CHARS);
-    sb_printf(&s, "First user request (#%d):\n%s\n", first_user, clip);
+    sb_printf(s, "First user request (#%d):\n%s\n", first_user, clip);
     free(clip);
   }
   if(last_user > 0 && (size_t)last_user < boundary && last_user != first_user) {
     const char *c = GS(json_object_array_get_idx(ms, last_user), "content");
     char *clip = clip_head_tail(c ? c : "", MAX_PROMPT_CHARS);
-    sb_printf(&s, "Latest user request (#%d):\n%s\n", last_user, clip);
+    sb_printf(s, "Latest user request (#%d):\n%s\n", last_user, clip);
     free(clip);
   }
+}
 
-  /* File and action ledgers from the compacted prefix. */
+static void render_ledgers(SB *s, json_object *ms, size_t boundary, RESULTS *rs) {
   FILE_ITEM *files = 0; size_t nfiles = 0, capfiles = 0;
   ACTION_ITEM *acts = 0; size_t nacts = 0, capacts = 0;
   for(size_t i = 1; i < boundary; i++) {
@@ -496,7 +510,7 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
         const char *path = args ? GS(args, "path") : 0;
         if(ledger_path_ok(path)) {
           int op = !strcmp(name, "read") ? 1 : 0;
-          RESULT *r = result_find(&rs, id);
+          RESULT *r = result_find(rs, id);
           if(op == 0 && (!r || r->error)) { /* failed write/edit excluded */ }
           else {
             int loc = (op == 1 && r) ? r->index : (int)i;
@@ -504,8 +518,8 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
           }
         }
       } else if(strcmp(name, "recall")) {
-        if(nacts == capacts) { capacts = capacts ? capacts * 2 : 16; acts = realloc(acts, capacts * sizeof *acts); }
-        RESULT *r = result_find(&rs, id);
+        if(nacts == capacts) { capacts = capacts ? capacts * 2 : 16; acts = xrealloc(acts, capacts * sizeof *acts); }
+        RESULT *r = result_find(rs, id);
         BUF raw; bg(&raw);
         const char *cmd = args ? GS(args, "command") : 0;
         if(cmd) bs(&raw, cmd);
@@ -530,35 +544,48 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
       if(args) json_object_put(args);
     }
   }
-
   if(nfiles) {
-    sb_puts(&s, "Files touched before the cut (newest first; read with recall {\"index\":N}):\n");
+    sb_puts(s, "Files touched before the cut (newest first; read with recall {\"index\":N}):\n");
     size_t shown = 0;
     for(size_t k = nfiles; k > 0 && shown < MAX_LEDGER_LINES; k--) {
       FILE_ITEM *it = &files[k - 1];
       char *path = clip_head_tail(it->path, 200);
-      sb_printf(&s, "- %s %s (recall #%d)\n", it->op == 0 ? "wrote/edited" : "read", path, it->locator);
+      sb_printf(s, "- %s %s (recall #%d)\n", it->op == 0 ? "wrote/edited" : "read", path, it->locator);
       free(path);
       shown++;
     }
-    if(nfiles > shown) sb_printf(&s, "+%zu older files: use recall\n", nfiles - shown);
+    if(nfiles > shown) sb_printf(s, "+%zu older files: use recall\n", nfiles - shown);
   }
   if(nacts) {
-    sb_puts(&s, "Actions before the cut (newest first; recall {\"index\":N} for full output):\n");
+    sb_puts(s, "Actions before the cut (newest first; recall {\"index\":N} for full output):\n");
     size_t shown = 0;
     for(size_t k = nacts; k > 0 && shown < MAX_ACTION_LINES; k--) {
       ACTION_ITEM *it = &acts[k - 1];
-      sb_printf(&s, "- %s%s (recall #%d)\n", it->text, it->failed ? " (failed)" : "", it->locator);
-      if(it->tail) sb_printf(&s, "  tail: %s\n", it->tail);
+      sb_printf(s, "- %s%s (recall #%d)\n", it->text, it->failed ? " (failed)" : "", it->locator);
+      if(it->tail) sb_printf(s, "  tail: %s\n", it->tail);
       shown++;
     }
-    if(nacts > shown) sb_printf(&s, "+%zu older calls: use recall\n", nacts - shown);
+    if(nacts > shown) sb_printf(s, "+%zu older calls: use recall\n", nacts - shown);
   }
+  for(size_t i = 0; i < nfiles; i++) free(files[i].path);
+  free(files);
+  for(size_t i = 0; i < nacts; i++) { free(acts[i].text); free(acts[i].tail); }
+  free(acts);
+}
 
-  /* Working set: written/edited since the last user prompt, plus files read whole more than once. */
-  typedef struct { char *path; int call_index; int result_index; int is_write; } TOUCH;
+typedef struct { TOUCH *touches; size_t ntouches; RINFO *reads; size_t nreads; } WR_COLLECT;
+
+static void wr_collect_free(WR_COLLECT *wr) {
+  for(size_t i = 0; i < wr->ntouches; i++) free(wr->touches[i].path);
+  free(wr->touches);
+  for(size_t i = 0; i < wr->nreads; i++) free(wr->reads[i].path);
+  free(wr->reads);
+  memset(wr, 0, sizeof *wr);
+}
+
+static void collect_touches_reads(json_object *ms, size_t len, RESULTS *rs, WR_COLLECT *wr) {
+  memset(wr, 0, sizeof *wr);
   TOUCH *touches = 0; size_t ntouches = 0, captouches = 0;
-  typedef struct { char *path; int count; int last_call; int result_index; const char *content; } RINFO;
   RINFO *reads = 0; size_t nreads = 0, capreads = 0;
   for(size_t i = 1; i < len; i++) {
     json_object *m = json_object_array_get_idx(ms, (int)i);
@@ -576,11 +603,11 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
       if(strcmp(name, "read") && strcmp(name, "write") && strcmp(name, "edit")) continue;
       json_object *args = call_args(call);
       const char *path = args ? GS(args, "path") : 0;
-      RESULT *r = result_find(&rs, id);
+      RESULT *r = result_find(rs, id);
       if(ledger_path_ok(path)) {
         if(!strcmp(name, "write") || !strcmp(name, "edit")) {
           if(r && !r->error) {
-            if(ntouches == captouches) { captouches = captouches ? captouches * 2 : 16; touches = realloc(touches, captouches * sizeof *touches); }
+            if(ntouches == captouches) { captouches = captouches ? captouches * 2 : 16; touches = xrealloc(touches, captouches * sizeof *touches); }
             touches[ntouches].path = xstrdup(path);
             touches[ntouches].call_index = (int)i;
             touches[ntouches].result_index = r->index;
@@ -592,7 +619,7 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
           size_t k = nreads;
           for(size_t j = 0; j < nreads; j++) if(!strcmp(reads[j].path, path)) { k = j; break; }
           if(k == nreads) {
-            if(nreads == capreads) { capreads = capreads ? capreads * 2 : 16; reads = realloc(reads, capreads * sizeof *reads); }
+            if(nreads == capreads) { capreads = capreads ? capreads * 2 : 16; reads = xrealloc(reads, capreads * sizeof *reads); }
             reads[nreads].path = xstrdup(path);
             reads[nreads].count = 0;
             nreads++;
@@ -606,27 +633,40 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
       if(args) json_object_put(args);
     }
   }
-  typedef struct { char *path; char *content; int locator; int is_write; int reads; } WS;
-  WS *ws = 0; size_t nws = 0, capws = 0;
+  wr->touches = touches;
+  wr->ntouches = ntouches;
+  wr->reads = reads;
+  wr->nreads = nreads;
+}
+
+static void build_ws_entries(json_object *ms, size_t len, size_t boundary, WR_COLLECT *wr, WS_LIST *out) {
+  int last_user = -1;
+  for(size_t i = 1; i < len; i++) {
+    json_object *m = json_object_array_get_idx(ms, (int)i);
+    const char *role = m ? GS(m, "role") : 0;
+    if(role && !strcmp(role, "user")) last_user = (int)i;
+  }
+  size_t nws = 0, capws = 0;
+  WS *ws = 0;
   /* latest successful touch per path */
-  for(size_t t = 0; t < ntouches; t++) {
-    TOUCH *tc = &touches[t];
+  for(size_t t = 0; t < wr->ntouches; t++) {
+    TOUCH *tc = &wr->touches[t];
     int later = 0;
-    for(size_t u = t + 1; u < ntouches; u++) {
-      if(!strcmp(touches[u].path, tc->path)) { later = 1; break; }
+    for(size_t u = t + 1; u < wr->ntouches; u++) {
+      if(!strcmp(wr->touches[u].path, tc->path)) { later = 1; break; }
     }
     if(later) continue;
     if(tc->call_index < last_user) continue;
     int whole_in_tail = 0;
-    for(size_t j = 0; j < nreads; j++) {
-      if(!strcmp(reads[j].path, tc->path) && reads[j].last_call > tc->call_index &&
-         (size_t)reads[j].result_index >= boundary) { whole_in_tail = 1; break; }
+    for(size_t j = 0; j < wr->nreads; j++) {
+      if(!strcmp(wr->reads[j].path, tc->path) && wr->reads[j].last_call > tc->call_index &&
+         (size_t)wr->reads[j].result_index >= boundary) { whole_in_tail = 1; break; }
     }
     if(whole_in_tail) continue;
     size_t flen = 0; int e = 0;
     char *data = read_file_all(tc->path, &flen, &e);
     if(!data || !flen || flen > MAX_FILE_BYTES) { free(data); continue; }
-    if(nws == capws) { capws = capws ? capws * 2 : 8; ws = realloc(ws, capws * sizeof *ws); }
+    if(nws == capws) { capws = capws ? capws * 2 : 8; ws = xrealloc(ws, capws * sizeof *ws); }
     ws[nws].path = xstrdup(tc->path);
     ws[nws].content = data;
     ws[nws].locator = tc->result_index;
@@ -635,8 +675,8 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
     nws++;
   }
   /* read files: read whole more than once, last read before boundary, disk still equals recorded text */
-  for(size_t j = 0; j < nreads; j++) {
-    RINFO *rd = &reads[j];
+  for(size_t j = 0; j < wr->nreads; j++) {
+    RINFO *rd = &wr->reads[j];
     if(rd->count < 2) continue;
     if((size_t)rd->result_index >= boundary) continue;
     int already = 0;
@@ -649,7 +689,7 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
       free(disk);
       continue;
     }
-    if(nws == capws) { capws = capws ? capws * 2 : 8; ws = realloc(ws, capws * sizeof *ws); }
+    if(nws == capws) { capws = capws ? capws * 2 : 8; ws = xrealloc(ws, capws * sizeof *ws); }
     ws[nws].path = xstrdup(rd->path);
     ws[nws].content = disk;
     ws[nws].locator = rd->result_index;
@@ -670,113 +710,128 @@ static char *render_volatile_summary(json_object *ms, size_t len, size_t boundar
       if(swap) { WS tmp = ws[a]; ws[a] = ws[b]; ws[b] = tmp; }
     }
   }
-  if(nws) {
-    int any = 0;
-    for(size_t k = 0; k < nws; k++) {
-      BUF hdr; bg(&hdr);
-      if(ws[k].is_write) bf(&hdr, "--- wrote/edited %s (as of #%d) ---\n", ws[k].path, ws[k].locator);
-      else bf(&hdr, "--- read %s x%d (matches disk as of #%d) ---\n", ws[k].path, ws[k].reads, ws[k].locator);
-      size_t need = hdr.n + strlen(ws[k].content) + 2;
-      if(s.b.n + need <= s.budget) {
-        if(!any) { sb_puts(&s, "Working set (whole files; verify with read if changed):\n"); any = 1; }
-        sb_add(&s, hdr.p, hdr.n);
-        sb_puts(&s, ws[k].content);
-        sb_puts(&s, "\n");
-      }
-      bfree(&hdr);
-    }
-  }
-  /* Kept reads: newest whole successful reads from the prefix, not already in working set, not mutated by write/edit. */
-  {
-    typedef struct { char *path; int call_index; int result_index; int order; const char *content; } KR;
-    KR *kr = 0; size_t nkr = 0, capkr = 0;
-    typedef struct { char *path; int order; } MUT;
-    MUT *mut = 0; size_t nmut = 0, capmut = 0;
-    int order = 0;
-    for(size_t i = 1; i < len; i++) {
-      json_object *m = json_object_array_get_idx(ms, (int)i);
-      if(!m || json_object_get_type(m) != json_type_object) continue;
-      const char *role = GS(m, "role");
-      if(!role || strcmp(role, "assistant")) continue;
-      json_object *tc = G(m, "tool_calls");
-      if(!tc || json_object_get_type(tc) != json_type_array) continue;
-      for(size_t c = 0; c < json_object_array_length(tc); c++) {
-        json_object *call = json_object_array_get_idx(tc, (int)c);
-        json_object *fn = call ? G(call, "function") : 0;
-        const char *name = fn ? GS(fn, "name") : 0;
-        const char *id = call ? GS(call, "id") : 0;
-        if(!name) continue;
-        order++;
-        json_object *args = call_args(call);
-        const char *path = args ? GS(args, "path") : 0;
-        if(path && *path && (!strcmp(name, "write") || !strcmp(name, "edit"))) {
-          if(nmut == capmut) { capmut = capmut ? capmut * 2 : 16; mut = realloc(mut, capmut * sizeof *mut); }
-          mut[nmut].path = xstrdup(path);
-          mut[nmut].order = order;
-          nmut++;
-        } else if(path && *path && !strcmp(name, "read") && args && !G(args, "offset") && !G(args, "limit")) {
-          RESULT *r = result_find(&rs, id);
-          if(r && !r->error && r->content && *r->content && (size_t)r->index < boundary) {
-            if(nkr == capkr) { capkr = capkr ? capkr * 2 : 8; kr = realloc(kr, capkr * sizeof *kr); }
-            kr[nkr].path = xstrdup(path);
-            kr[nkr].call_index = (int)i;
-            kr[nkr].result_index = r->index;
-            kr[nkr].order = order;
-            kr[nkr].content = r->content;
-            nkr++;
-          }
-        }
-        if(args) json_object_put(args);
-      }
-    }
-    int shown = 0;
-    for(size_t k = nkr; k > 0 && shown < 4; k--) {
-      KR *it = &kr[k - 1];
-      int dup = 0;
-      for(size_t j = 0; j < nws; j++) if(!strcmp(ws[j].path, it->path)) { dup = 1; break; }
-      if(dup) continue;
-      int dup_earlier = 0;
-      for(size_t j = k; j < nkr; j++) if(!strcmp(kr[j].path, it->path)) { dup_earlier = 1; break; }
-      if(dup_earlier) continue;
-      int mutated = 0;
-      for(size_t j = 0; j < nmut; j++) if(!strcmp(mut[j].path, it->path) && mut[j].order > it->order) { mutated = 1; break; }
-      if(mutated) continue;
-      size_t disk_len = 0; int disk_err = 0;
-      char *disk = read_file_all(it->path, &disk_len, &disk_err);
-      if(!disk || disk_len > MAX_FILE_BYTES || strlen(it->content) != disk_len ||
-         memcmp(disk, it->content, disk_len) != 0) {
-        free(disk);
-        continue;
-      }
-      free(disk);
-      BUF hdr; bg(&hdr);
-      bf(&hdr, "Kept read (as recorded at #%d; no write or edit since):\nread %s:\n", it->result_index, it->path);
-      size_t need = hdr.n + strlen(it->content) + 2;
-      if(s.b.n + need > s.budget) { bfree(&hdr); continue; }
-      sb_add(&s, hdr.p, hdr.n);
-      sb_puts(&s, it->content);
-      sb_puts(&s, "\n");
-      bfree(&hdr);
-      shown++;
-    }
-    for(size_t i = 0; i < nkr; i++) free(kr[i].path);
-    free(kr);
-    for(size_t i = 0; i < nmut; i++) free(mut[i].path);
-    free(mut);
-  }
+  out->v = ws;
+  out->n = nws;
+}
 
-  for(size_t i = 0; i < nfiles; i++) free(files[i].path);
-  free(files);
-  for(size_t i = 0; i < nacts; i++) { free(acts[i].text); free(acts[i].tail); }
-  free(acts);
-  for(size_t i = 0; i < ntouches; i++) free(touches[i].path);
-  free(touches);
-  for(size_t i = 0; i < nreads; i++) free(reads[i].path);
-  free(reads);
-  for(size_t i = 0; i < nws; i++) { free(ws[i].path); free(ws[i].content); }
-  free(ws);
+static void print_working_set(SB *s, const WS_LIST *wsl) {
+  if(!wsl->n) return;
+  const WS *ws = wsl->v;
+  int any = 0;
+  for(size_t k = 0; k < wsl->n; k++) {
+    BUF hdr; bg(&hdr);
+    if(ws[k].is_write) bf(&hdr, "--- wrote/edited %s (as of #%d) ---\n", ws[k].path, ws[k].locator);
+    else bf(&hdr, "--- read %s x%d (matches disk as of #%d) ---\n", ws[k].path, ws[k].reads, ws[k].locator);
+    size_t need = hdr.n + strlen(ws[k].content) + 2;
+    if(s->b.n + need <= s->budget) {
+      if(!any) { sb_puts(s, "Working set (whole files; verify with read if changed):\n"); any = 1; }
+      sb_add(s, hdr.p, hdr.n);
+      sb_puts(s, ws[k].content);
+      sb_puts(s, "\n");
+    }
+    bfree(&hdr);
+  }
+}
+
+/* Working set: written/edited since the last user prompt, plus files read whole more than once. */
+static void render_working_set(SB *s, json_object *ms, size_t len, size_t boundary, RESULTS *rs, WS_LIST *out) {
+  WR_COLLECT wr;
+  collect_touches_reads(ms, len, rs, &wr);
+  build_ws_entries(ms, len, boundary, &wr, out);
+  print_working_set(s, out);
+  wr_collect_free(&wr);
+}
+
+/* Kept reads: newest whole successful reads from the prefix, not already in working set, not mutated by write/edit. */
+static void render_kept_reads(SB *s, json_object *ms, size_t len, size_t boundary, RESULTS *rs, const WS_LIST *wsl) {
+  KR *kr = 0; size_t nkr = 0, capkr = 0;
+  MUT *mut = 0; size_t nmut = 0, capmut = 0;
+  int order = 0;
+  for(size_t i = 1; i < len; i++) {
+    json_object *m = json_object_array_get_idx(ms, (int)i);
+    if(!m || json_object_get_type(m) != json_type_object) continue;
+    const char *role = GS(m, "role");
+    if(!role || strcmp(role, "assistant")) continue;
+    json_object *tc = G(m, "tool_calls");
+    if(!tc || json_object_get_type(tc) != json_type_array) continue;
+    for(size_t c = 0; c < json_object_array_length(tc); c++) {
+      json_object *call = json_object_array_get_idx(tc, (int)c);
+      json_object *fn = call ? G(call, "function") : 0;
+      const char *name = fn ? GS(fn, "name") : 0;
+      const char *id = call ? GS(call, "id") : 0;
+      if(!name) continue;
+      order++;
+      json_object *args = call_args(call);
+      const char *path = args ? GS(args, "path") : 0;
+      if(path && *path && (!strcmp(name, "write") || !strcmp(name, "edit"))) {
+        if(nmut == capmut) { capmut = capmut ? capmut * 2 : 16; mut = xrealloc(mut, capmut * sizeof *mut); }
+        mut[nmut].path = xstrdup(path);
+        mut[nmut].order = order;
+        nmut++;
+      } else if(path && *path && !strcmp(name, "read") && args && !G(args, "offset") && !G(args, "limit")) {
+        RESULT *r = result_find(rs, id);
+        if(r && !r->error && r->content && *r->content && (size_t)r->index < boundary) {
+          if(nkr == capkr) { capkr = capkr ? capkr * 2 : 8; kr = xrealloc(kr, capkr * sizeof *kr); }
+          kr[nkr].path = xstrdup(path);
+          kr[nkr].call_index = (int)i;
+          kr[nkr].result_index = r->index;
+          kr[nkr].order = order;
+          kr[nkr].content = r->content;
+          nkr++;
+        }
+      }
+      if(args) json_object_put(args);
+    }
+  }
+  int shown = 0;
+  for(size_t k = nkr; k > 0 && shown < 4; k--) {
+    KR *it = &kr[k - 1];
+    int dup = 0;
+    for(size_t j = 0; j < wsl->n; j++) if(!strcmp(wsl->v[j].path, it->path)) { dup = 1; break; }
+    if(dup) continue;
+    int dup_earlier = 0;
+    for(size_t j = k; j < nkr; j++) if(!strcmp(kr[j].path, it->path)) { dup_earlier = 1; break; }
+    if(dup_earlier) continue;
+    int mutated = 0;
+    for(size_t j = 0; j < nmut; j++) if(!strcmp(mut[j].path, it->path) && mut[j].order > it->order) { mutated = 1; break; }
+    if(mutated) continue;
+    size_t disk_len = 0; int disk_err = 0;
+    char *disk = read_file_all(it->path, &disk_len, &disk_err);
+    if(!disk || disk_len > MAX_FILE_BYTES || strlen(it->content) != disk_len ||
+       memcmp(disk, it->content, disk_len) != 0) {
+      free(disk);
+      continue;
+    }
+    free(disk);
+    BUF hdr; bg(&hdr);
+    bf(&hdr, "Kept read (as recorded at #%d; no write or edit since):\nread %s:\n", it->result_index, it->path);
+    size_t need = hdr.n + strlen(it->content) + 2;
+    if(s->b.n + need > s->budget) { bfree(&hdr); continue; }
+    sb_add(s, hdr.p, hdr.n);
+    sb_puts(s, it->content);
+    sb_puts(s, "\n");
+    bfree(&hdr);
+    shown++;
+  }
+  for(size_t i = 0; i < nkr; i++) free(kr[i].path);
+  free(kr);
+  for(size_t i = 0; i < nmut; i++) free(mut[i].path);
+  free(mut);
+}
+
+/* Render the volatile summary sections (prompts, ledgers, working set, kept reads). */
+static char *render_volatile_summary(json_object *ms, size_t len, size_t boundary, size_t budget) {
+  SB s; bg(&s.b); s.budget = budget;
+  RESULTS rs; results_build(&rs, ms, len);
+  render_user_prompts(&s, ms, len, boundary);
+  render_ledgers(&s, ms, boundary, &rs);
+  WS_LIST wsl = { 0 };
+  render_working_set(&s, ms, len, boundary, &rs, &wsl);
+  render_kept_reads(&s, ms, len, boundary, &rs, &wsl);
+  ws_list_free(&wsl);
   results_free(&rs);
-  return s.b.p ? s.b.p : xstrdup("");}
+  return s.b.p ? s.b.p : xstrdup("");
+}
 
 /* Build a summary in two parts: a cache-stable dialogue prefix (kept unchanged
    from the previous compaction while it fits) and freshly rebuilt volatile
@@ -1008,96 +1063,71 @@ static int recall_err(TOOLRES *res, const char *msg) {
   return 0;
 }
 
-int tuck_recall_tool(json_object *args, TOOLRES *res) {
-  json_object *ms = SSN ? G(SSN, "messages") : 0;
-  if(!ms || json_object_get_type(ms) != json_type_array)
-    return recall_err(res, "recall: no conversation history");
-  size_t len = json_object_array_length(ms);
-  const char *query = GS(args, "query");
-  json_object *iv = G(args, "index");
-  int has_index = is_json_number(iv);
-  if(!query && !has_index)
-    return recall_err(res, "recall: provide query or index");
-  long limit = DEFAULT_RECALL_CHARS;
-  if(G(args, "limit")) {
-    if(!is_json_number(G(args, "limit")))
-      return recall_err(res, "recall: limit must be a number");
-    limit = GN(args, "limit", DEFAULT_RECALL_CHARS);
-    if(limit < 1 || limit > MAX_RECALL_CHARS)
-      return recall_err(res, "recall: limit must be between 1 and 16000 characters");
-  }
-  long offset = 0;
-  if(G(args, "offset")) {
-    if(!is_json_number(G(args, "offset")))
-      return recall_err(res, "recall: offset must be a number");
-    offset = GN(args, "offset", 0);
-    if(offset < 0)
-      return recall_err(res, "recall: offset must be a non-negative number");
-  }
-  if(has_index) {
-    long idx = GN(args, "index", -1);
-    if(idx < 1 || (size_t)idx >= len) {
-      BUF b; bg(&b);
-      bf(&b, "recall: index %ld is out of range (valid 1..%zu)", idx, len ? len - 1 : 0);
-      res->text = b.p ? b.p : xstrdup("recall: index out of range");
-      res->is_error = 1;
-      return 0;
+static int is_recall_result(json_object *ms, size_t len, json_object *m) {
+  const char *role = m ? GS(m, "role") : 0;
+  if(!role || strcmp(role, "tool")) return 0;
+  const char *cid = GS(m, "tool_call_id");
+  if(!cid) return 0;
+  for(size_t j = 1; j < len; j++) {
+    json_object *am = json_object_array_get_idx(ms, (int)j);
+    if(!am || json_object_get_type(am) != json_type_object) continue;
+    const char *ar = GS(am, "role");
+    if(!ar || strcmp(ar, "assistant")) continue;
+    json_object *tc = G(am, "tool_calls");
+    if(!tc || json_object_get_type(tc) != json_type_array) continue;
+    for(size_t c = 0; c < json_object_array_length(tc); c++) {
+      json_object *call = json_object_array_get_idx(tc, (int)c);
+      const char *id = call ? GS(call, "id") : 0;
+      json_object *fn = call ? G(call, "function") : 0;
+      const char *nm = fn ? GS(fn, "name") : 0;
+      if(id && nm && !strcmp(id, cid) && !strcmp(nm, "recall")) return 1;
     }
-    BUF txt; bg(&txt);
-    message_readable(&txt, json_object_array_get_idx(ms, (int)idx));
-    const char *role = GS(json_object_array_get_idx(ms, (int)idx), "role");
-    size_t total = txt.n;
-    if((size_t)offset > total) {
-      BUF b; bg(&b);
-      bf(&b, "#%ld %s: offset %ld is beyond end (%zu characters)", idx, role ? role : "?", offset, total);
-      res->text = b.p ? b.p : xstrdup("");
-      res->is_error = 1;
-      bfree(&txt);
-      return 0;
-    }
-    size_t take = (size_t)limit;
-    if((size_t)offset + take > total) take = total - (size_t)offset;
-    BUF out; bg(&out);
-    bf(&out, "#%ld %s:\n", idx, role ? role : "?");
-    ba(&out, txt.p ? txt.p + offset : "", take);
-    if((size_t)offset + take < total)
-      bf(&out, "\n[Showing chars %ld-%zu of %zu. Use offset=%zu to continue.]", offset, (size_t)offset + take, total, (size_t)offset + take);
-    res->text = out.p ? out.p : xstrdup("");
-    out.p = 0;
-    res->is_error = 0;
-    bfree(&out);
+  }
+  return 0;
+}
+
+static int recall_read_index(json_object *ms, size_t len, long idx, long offset, long limit, TOOLRES *res) {
+  if(idx < 1 || (size_t)idx >= len) {
+    BUF b; bg(&b);
+    bf(&b, "recall: index %ld is out of range (valid 1..%zu)", idx, len ? len - 1 : 0);
+    res->text = b.p ? b.p : xstrdup("recall: index out of range");
+    res->is_error = 1;
+    return 0;
+  }
+  BUF txt; bg(&txt);
+  message_readable(&txt, json_object_array_get_idx(ms, (int)idx));
+  const char *role = GS(json_object_array_get_idx(ms, (int)idx), "role");
+  size_t total = txt.n;
+  if((size_t)offset > total) {
+    BUF b; bg(&b);
+    bf(&b, "#%ld %s: offset %ld is beyond end (%zu characters)", idx, role ? role : "?", offset, total);
+    res->text = b.p ? b.p : xstrdup("");
+    res->is_error = 1;
     bfree(&txt);
     return 0;
   }
-  if(!*query || strlen(query) > 256)
-    return recall_err(res, "recall: query must be 1-256 characters");
+  size_t take = (size_t)limit;
+  if((size_t)offset + take > total) take = total - (size_t)offset;
+  BUF out; bg(&out);
+  bf(&out, "#%ld %s:\n", idx, role ? role : "?");
+  ba(&out, txt.p ? txt.p + offset : "", take);
+  if((size_t)offset + take < total)
+    bf(&out, "\n[Showing chars %ld-%zu of %zu. Use offset=%zu to continue.]", offset, (size_t)offset + take, total, (size_t)offset + take);
+  res->text = out.p ? out.p : xstrdup("");
+  out.p = 0;
+  res->is_error = 0;
+  bfree(&out);
+  bfree(&txt);
+  return 0;
+}
+
+static int recall_search(json_object *ms, size_t len, const char *query, long limit, TOOLRES *res) {
   BUF out; bg(&out);
   int hits = 0;
   for(size_t i = 1; i < len && hits < MAX_RECALL_RESULTS; i++) {
     json_object *m = json_object_array_get_idx(ms, (int)i);
     const char *role = m ? GS(m, "role") : 0;
-    if(role && !strcmp(role, "tool")) {
-      const char *cid = GS(m, "tool_call_id");
-      int is_recall = 0;
-      if(cid) {
-        for(size_t j = 1; j < len && !is_recall; j++) {
-          json_object *am = json_object_array_get_idx(ms, (int)j);
-          if(!am || json_object_get_type(am) != json_type_object) continue;
-          const char *ar = GS(am, "role");
-          if(!ar || strcmp(ar, "assistant")) continue;
-          json_object *tc = G(am, "tool_calls");
-          if(!tc || json_object_get_type(tc) != json_type_array) continue;
-          for(size_t c = 0; c < json_object_array_length(tc); c++) {
-            json_object *call = json_object_array_get_idx(tc, (int)c);
-            const char *id = call ? GS(call, "id") : 0;
-            json_object *fn = call ? G(call, "function") : 0;
-            const char *nm = fn ? GS(fn, "name") : 0;
-            if(id && nm && !strcmp(id, cid) && !strcmp(nm, "recall")) { is_recall = 1; break; }
-          }
-        }
-      }
-      if(is_recall) continue;
-    }
+    if(is_recall_result(ms, len, m)) continue;
     BUF txt; bg(&txt);
     message_readable(&txt, m);
     const char *tp = txt.p ? txt.p : "";
@@ -1137,4 +1167,36 @@ int tuck_recall_tool(json_object *args, TOOLRES *res) {
   bfree(&final);
   bfree(&out);
   return 0;
+}
+
+int tuck_recall_tool(json_object *args, TOOLRES *res) {
+  json_object *ms = SSN ? G(SSN, "messages") : 0;
+  if(!ms || json_object_get_type(ms) != json_type_array)
+    return recall_err(res, "recall: no conversation history");
+  size_t len = json_object_array_length(ms);
+  const char *query = GS(args, "query");
+  json_object *iv = G(args, "index");
+  int has_index = is_json_number(iv);
+  if(!query && !has_index)
+    return recall_err(res, "recall: provide query or index");
+  long limit = DEFAULT_RECALL_CHARS;
+  if(G(args, "limit")) {
+    if(!is_json_number(G(args, "limit")))
+      return recall_err(res, "recall: limit must be a number");
+    limit = GN(args, "limit", DEFAULT_RECALL_CHARS);
+    if(limit < 1 || limit > MAX_RECALL_CHARS)
+      return recall_err(res, "recall: limit must be between 1 and 16000 characters");
+  }
+  long offset = 0;
+  if(G(args, "offset")) {
+    if(!is_json_number(G(args, "offset")))
+      return recall_err(res, "recall: offset must be a number");
+    offset = GN(args, "offset", 0);
+    if(offset < 0)
+      return recall_err(res, "recall: offset must be a non-negative number");
+  }
+  if(has_index) return recall_read_index(ms, len, GN(args, "index", -1), offset, limit, res);
+  if(!*query || strlen(query) > 256)
+    return recall_err(res, "recall: query must be 1-256 characters");
+  return recall_search(ms, len, query, limit, res);
 }

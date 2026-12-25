@@ -21,14 +21,16 @@ ifneq ($(UNAME_S),Darwin)
 PLUGIN_LIBS := -ldl
 endif
 
-CFLAGS ?= -Wall -Wextra -O2 -std=c99 -march=native
+CFLAGS ?= -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99 -march=native
 CPPFLAGS += $(PKG_CFLAGS)
 LDLIBS += $(PKG_LIBS) $(PLUGIN_LIBS)
 
 TARGET = soloua
 SRCS = main.c util.c tools.c codemode.c tuck.c mcp.c plugin.c
 OBJS = $(SRCS:.c=.o)
-DEBUG_CFLAGS ?= -Wall -Wextra -O0 -g -std=c99
+DEBUG_CFLAGS ?= -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O0 -g -std=c99
+SAN_CFLAGS ?= -Wall -Wextra -O1 -g -std=c99 -fsanitize=address,undefined -fno-omit-frame-pointer
+COV_CFLAGS ?= -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O0 -g -std=c99 --coverage -DSOLOUA_COVERAGE
 
 all: $(TARGET)
 
@@ -50,6 +52,18 @@ plugin.o: plugin.c soloua.h soloua_plugin.h
 test: $(TARGET)
 	sh test.sh
 
+# LeakSanitizer needs ptrace and fails in restricted containers; Valgrind covers leaks.
+sanitize: $(SRCS) soloua.h soloua_plugin.h
+	$(CC) $(SAN_CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TARGET)-asan $(SRCS) $(LDLIBS)
+	ASAN_OPTIONS='detect_leaks=0:abort_on_error=1:strict_string_checks=1' \
+	UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1' \
+	python3 tests/soloua_tests.py ./$(TARGET)-asan
+
+coverage:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(COV_CFLAGS)" test
+	python3 tests/coverage.py
+
 debug: $(TARGET)-debug
 
 $(TARGET)-debug: $(SRCS) soloua.h soloua_plugin.h
@@ -57,6 +71,9 @@ $(TARGET)-debug: $(SRCS) soloua.h soloua_plugin.h
 
 valgrind: debug
 	python3 tests/valgrind.py ./$(TARGET)-debug
+
+valgrind-full: debug
+	python3 tests/valgrind.py --full ./$(TARGET)-debug
 
 install: $(TARGET)
 	@d="$(if $(DIR),$(DIR),$(if $(BINDIR),$(BINDIR),$(PREFIX)/bin))"; \
@@ -70,6 +87,6 @@ uninstall:
 	rm -f "$(DESTDIR)$$d/$(TARGET)"
 
 clean:
-	rm -f $(TARGET) $(TARGET).new $(TARGET)-debug $(OBJS)
+	rm -f $(TARGET) $(TARGET).new $(TARGET)-debug $(TARGET)-asan $(OBJS) *.gcda *.gcno *.gcov *.gcov.json.gz
 
-.PHONY: all test debug valgrind install installdir uninstall clean
+.PHONY: all test sanitize coverage debug valgrind valgrind-full install installdir uninstall clean

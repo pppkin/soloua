@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/select.h>
+#include <dirent.h>
 #include <ctype.h>
 #include <math.h>
 
@@ -45,11 +46,16 @@ int is_json_number(json_object *v) {
 
 void bg(BUF *b) { b->p = 0; b->n = b->c = 0; }
 void ba(BUF *b, const char *s, size_t l) {
-  if(b->n + l + 1 > b->c) {
+  size_t need = l + 1;
+  if(!need || b->n > (size_t)-1 - need) { fputs("soloua: buffer too large\n", stderr); exit(1); }
+  need += b->n;
+  if(!b->p || need > b->c) {
     size_t m = b->c ? b->c * 2 : 4096;
-    while(m < b->n + l + 1) m *= 2;
-    b->p = realloc(b->p, m);
-    if(!b->p) { fputs("soloua: out of memory\n", stderr); exit(1); }
+    while(m < need) {
+      if(m > (size_t)-1 / 2) { m = need; break; }
+      m *= 2;
+    }
+    b->p = xrealloc(b->p, m);
     b->c = m;
   }
   if(l) memcpy(b->p + b->n, s, l);
@@ -62,7 +68,7 @@ void bf(BUF *b, const char *fmt, ...) {
   va_list ap; va_start(ap, fmt);
   int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
   va_end(ap);
-  if(n < 0) return;
+  if(n < 0) { ba(b, "", 0); return; }
   if((size_t)n < sizeof tmp) { ba(b, tmp, (size_t)n); return; }
   char *big = malloc((size_t)n + 1);
   if(!big) { fputs("soloua: out of memory\n", stderr); exit(1); }
@@ -90,6 +96,35 @@ char *xstrndup(const char *s, size_t n) {
   memcpy(p, s, n);
   p[n] = 0;
   return p;
+}
+void *xrealloc(void *p, size_t n) {
+  void *q = realloc(p, n);
+  if(!q && n) { fputs("soloua: out of memory\n", stderr); exit(1); }
+  return q;
+}
+
+void close_extra_fds(int keep1, int keep2) {
+  DIR *d = opendir("/proc/self/fd");
+  if(d) {
+    int dfd = dirfd(d);
+    struct dirent *e;
+    while((e = readdir(d))) {
+      char *end = 0;
+      long fd = strtol(e->d_name, &end, 10);
+      /* Valgrind lists synthetic 2M+ descriptors in /proc/self/fd. */
+      if(!end || *end || fd < 3 || fd >= (1L << 20) || fd == dfd ||
+         fd == keep1 || fd == keep2) continue;
+      close((int)fd);
+    }
+    closedir(d);
+    return;
+  }
+  long max = sysconf(_SC_OPEN_MAX);
+  if(max < 0 || max > 65536) max = 65536;
+  for(int fd = 3; fd < max; fd++) {
+    if(fd == keep1 || fd == keep2) continue;
+    if(fcntl(fd, F_GETFD) != -1) close(fd);
+  }
 }
 int write_all(int fd, const char *p, size_t n) {
   while(n) {
@@ -199,8 +234,11 @@ char *read_file_all(const char *path, size_t *len_out, int *err_out) {
   if(!f) { if(err_out) *err_out = errno; if(len_out) *len_out = 0; return 0; }
   BUF b; bg(&b);
   char tmp[65536];
-  size_t r;
-  while((r = fread(tmp, 1, sizeof tmp, f)) > 0) ba(&b, tmp, r);
+  for(;;) {
+    size_t r = fread(tmp, 1, sizeof tmp, f);
+    if(r == 0) break;
+    ba(&b, tmp, r);
+  }
   int e = ferror(f) ? (errno ? errno : EIO) : 0;
   fclose(f);
   if(e) { bfree(&b); if(err_out) *err_out = e; if(len_out) *len_out = 0; return 0; }
@@ -399,7 +437,7 @@ void truncate_tail(const char *s, size_t len, int max_lines, size_t max_bytes, T
       }
       break;
     }
-    if(nkeep == cap) { cap = cap ? cap * 2 : 64; keep = realloc(keep, cap * sizeof *keep); }
+    if(nkeep == cap) { cap = cap ? cap * 2 : 64; keep = xrealloc(keep, cap * sizeof *keep); }
     keep[nkeep].a = start; keep[nkeep].b = end;
     out_bytes += need;
     nkeep++;

@@ -80,7 +80,7 @@ static MSRV *msvr_find(const char *name) {
 static MSRV *msvr_get(void) {
   if(NSRV == CSRV) {
     CSRV = CSRV ? CSRV * 2 : 4;
-    SRVS = realloc(SRVS, (size_t)CSRV * sizeof *SRVS);
+    SRVS = xrealloc(SRVS, (size_t)CSRV * sizeof *SRVS);
     memset(SRVS + NSRV, 0, (size_t)(CSRV - NSRV) * sizeof *SRVS);
   }
   MSRV *s = &SRVS[NSRV++];
@@ -90,14 +90,14 @@ static MSRV *msvr_get(void) {
 }
 
 static void msvr_add_arg(MSRV *s, const char *v) {
-  s->args = realloc(s->args, (size_t)(s->nargs + 1) * sizeof *s->args);
+  s->args = xrealloc(s->args, (size_t)(s->nargs + 1) * sizeof *s->args);
   s->args[s->nargs++] = xstrdup(v ? v : "");
 }
 
 static void msvr_add_env(MSRV *s, const char *k, const char *v) {
   BUF b; bg(&b);
   bf(&b, "%s=%s", k ? k : "", v ? v : "");
-  s->env = realloc(s->env, (size_t)(s->nenv + 1) * sizeof *s->env);
+  s->env = xrealloc(s->env, (size_t)(s->nenv + 1) * sizeof *s->env);
   s->env[s->nenv++] = b.p ? b.p : xstrdup("");
 }
 
@@ -143,7 +143,7 @@ static void parse_mcp_json(const char *path) {
           if(!hv) continue;
           BUF hb; bg(&hb);
           bf(&hb, "%s: %s", hk ? hk : "", value_text(hv));
-          s->headers = realloc(s->headers, (size_t)(s->nheaders + 1) * sizeof *s->headers);
+          s->headers = xrealloc(s->headers, (size_t)(s->nheaders + 1) * sizeof *s->headers);
           s->headers[s->nheaders++] = hb.p ? hb.p : xstrdup("");
         }
       }
@@ -582,7 +582,7 @@ static int load_server_tools(MSRV *s) {
         if(!sc) sc = json_object_new_object();
         if(!G(sc, "type")) A(sc, "type", S("object"));
         const char *sj = json_object_to_json_string_ext(sc, JSON_C_TO_STRING_PLAIN);
-        s->tools = realloc(s->tools, (size_t)(s->ntools + 1) * sizeof *s->tools);
+        s->tools = xrealloc(s->tools, (size_t)(s->ntools + 1) * sizeof *s->tools);
         memset(&s->tools[s->ntools], 0, sizeof *s->tools);
         add_mcp_tool(s, name, desc, sj ? sj : "{}");
         json_object_put(sc);
@@ -632,6 +632,10 @@ static int start_server(MSRV *s) {
     fail_server(s, "pipe failed");
     return 0;
   }
+  fcntl(pin[0], F_SETFD, FD_CLOEXEC);
+  fcntl(pin[1], F_SETFD, FD_CLOEXEC);
+  fcntl(pout[0], F_SETFD, FD_CLOEXEC);
+  fcntl(pout[1], F_SETFD, FD_CLOEXEC);
   pid_t pid = fork();
   if(pid < 0) {
     close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
@@ -639,12 +643,7 @@ static int start_server(MSRV *s) {
     return 0;
   }
   if(pid == 0) {
-    close(pin[1]);
-    close(pout[0]);
-    for(int i = 0; i < NSRV; i++) {
-      if(SRVS[i].in_fd >= 0) close(SRVS[i].in_fd);
-      if(SRVS[i].out_fd >= 0) close(SRVS[i].out_fd);
-    }
+    close_extra_fds(pin[0], pout[1]);
     setpgid(0, 0);
     signal(SIGPIPE, SIG_DFL);
     signal(SIGINT, SIG_DFL);
@@ -665,6 +664,7 @@ static int start_server(MSRV *s) {
     av[0] = s->command;
     for(int i = 0; i < s->nargs; i++) av[i + 1] = s->args[i];
     av[s->nargs + 1] = 0;
+    COV_DUMP();
     execvp(s->command, av);
     fprintf(stderr, "soloua: mcp server \"%s\": exec %s: %s\n", s->name, s->command, strerror(errno));
     _exit(127);
@@ -750,10 +750,6 @@ static MTOOL *find_tool(const char *name, MSRV **srv_out) {
     }
   }
   return 0;
-}
-
-int mcp_is_tool(const char *name) {
-  return name && *name && find_tool(name, 0) != 0;
 }
 
 void mcp_call_tool(const char *name, json_object *args, TOOLRES *res) {

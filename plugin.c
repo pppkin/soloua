@@ -425,6 +425,7 @@ int plugin_worker_main(int argc, char **argv) {
   if(argc < 5) return 2;
   int fd = atoi(argv[2]);
   if(fd < 0) return 2;
+  close_extra_fds(fd, -1);
   const char *event = argv[3];
   const char *path = argv[4];
   signal(SIGPIPE, SIG_IGN);
@@ -434,6 +435,8 @@ int plugin_worker_main(int argc, char **argv) {
   if(!strcmp(event, "probe")) rc = worker_probe(fd, path);
   else rc = worker_hook(fd, event, path);
   /* Skip plugin destructors: a misbehaving plugin must not hang the worker. */
+  close(fd);
+  COV_DUMP();
   _exit(rc == 0 ? 0 : 1);
 }
 
@@ -467,9 +470,10 @@ static char *self_exe(void) {
   return SELF_EXE;
 }
 
-static int fd_above2(int fd) {
+static int fd_above2(int fd, int *err) {
   if(fd > 2) return fd;
   int nfd = fcntl(fd, F_DUPFD, 3);
+  if(nfd < 0) *err = errno;
   close(fd);
   return nfd;
 }
@@ -479,12 +483,13 @@ static int spawn_worker(const char *event, const char *path, pid_t *pid_out, int
   if(!exe) return ENOENT;
   int sv[2];
   if(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return errno ? errno : EIO;
-  int pfd = fd_above2(sv[0]);
-  int cfd = fd_above2(sv[1]);
+  int ferr = 0;
+  int pfd = fd_above2(sv[0], &ferr);
+  int cfd = fd_above2(sv[1], &ferr);
   if(pfd < 0 || cfd < 0) {
     if(pfd >= 0) close(pfd);
     if(cfd >= 0) close(cfd);
-    return errno ? errno : EMFILE;
+    return ferr ? ferr : EMFILE;
   }
   int fl = fcntl(cfd, F_GETFD, 0);
   if(fl >= 0) fcntl(cfd, F_SETFD, fl & ~FD_CLOEXEC);
@@ -548,9 +553,7 @@ static void probe_free(PROBE *p) {
   memset(p, 0, sizeof *p);
 }
 
-static int plugin_probe_path(const char *path, PROBE *out, char **err_out) {
-  memset(out, 0, sizeof *out);
-  *err_out = 0;
+static int probe_collect(const char *path, double deadline, char **line_out, char **err_out) {
   pid_t pid = -1;
   int fd = -1;
   int rc = spawn_worker("probe", path, &pid, &fd);
@@ -560,7 +563,6 @@ static int plugin_probe_path(const char *path, PROBE *out, char **err_out) {
     *err_out = b.p;
     return -1;
   }
-  double deadline = now_mono() + (double)PROBE_TIMEOUT_MS / 1000.0;
   LINER lin;
   liner_init(&lin, fd);
   BUF line; bg(&line);
@@ -569,8 +571,8 @@ static int plugin_probe_path(const char *path, PROBE *out, char **err_out) {
   close(fd);
   wait_worker(pid, deadline);
   liner_free(&lin);
-  BUF err; bg(&err);
   if(lr != 0) {
+    BUF err; bg(&err);
     if(st == 2) bf(&err, "plugin probe timed out");
     else if(st == 3) bf(&err, "plugin probe interrupted");
     else if(st == 1) bf(&err, "plugin worker exited unexpectedly");
@@ -579,8 +581,12 @@ static int plugin_probe_path(const char *path, PROBE *out, char **err_out) {
     bfree(&line);
     return -1;
   }
-  json_object *o = json_tokener_parse(line.p ? line.p : "");
-  bfree(&line);
+  *line_out = line.p ? line.p : xstrdup("");
+  return 0;
+}
+
+static int probe_parse(const char *line, PROBE *out, char **err_out) {
+  json_object *o = json_tokener_parse(line ? line : "");
   if(!o || json_object_get_type(o) != json_type_object) {
     if(o) json_object_put(o);
     *err_out = xstrdup("invalid probe response from plugin worker");
@@ -623,8 +629,123 @@ static int plugin_probe_path(const char *path, PROBE *out, char **err_out) {
   return 0;
 }
 
+static int plugin_probe_path(const char *path, PROBE *out, char **err_out) {
+  memset(out, 0, sizeof *out);
+  *err_out = 0;
+  double deadline = now_mono() + (double)PROBE_TIMEOUT_MS / 1000.0;
+  char *line = 0;
+  if(probe_collect(path, deadline, &line, err_out) != 0) return -1;
+  int ok = probe_parse(line, out, err_out);
+  free(line);
+  return ok;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Parent side: running one hook                                             */
+
+static int hook_answer_call(int fd, json_object *msg, double deadline, BUF *errmsg) {
+  const char *cname = GS(msg, "name");
+  if(!cname) cname = "";
+  json_object *cargs = G(msg, "args");
+  json_object *resp = json_object_new_object();
+  if(!cargs || json_object_get_type(cargs) != json_type_object) {
+    A(resp, "text", S("plugin call_tool: args must be a JSON object"));
+    A(resp, "is_error", B(1));
+  } else {
+    TOOLRES res;
+    memset(&res, 0, sizeof res);
+    HOOK_BYPASS++;
+    tool_execute(cname, cargs, &res, 1, deadline);
+    HOOK_BYPASS--;
+    A(resp, "text", S(res.text ? res.text : ""));
+    A(resp, "is_error", B(res.is_error ? 1 : 0));
+    if(res.structured) A(resp, "structured", json_object_get(res.structured));
+    toolres_free(&res);
+  }
+  int sr = send_json_line(fd, resp, deadline, 1);
+  json_object_put(resp);
+  json_object_put(msg);
+  if(sr != 0) {
+    if(sr == 1) bs(errmsg, "hook interrupted");
+    else if(sr == 2) bs(errmsg, "hook timed out");
+    else bs(errmsg, "plugin worker disconnected");
+    return -1;
+  }
+  return 0;
+}
+
+static int hook_handle_done(json_object *msg, json_object **decision_out, BUF *errmsg) {
+  int ok = GB(msg, "ok", 0);
+  int failed = 0;
+  if(!ok) {
+    const char *e = GS(msg, "error");
+    bs(errmsg, e && *e ? e : "hook failed");
+    failed = 1;
+  } else {
+    json_object *r = G(msg, "result");
+    if(r && json_object_get_type(r) != json_type_null) {
+      if(json_object_get_type(r) != json_type_object) {
+        bs(errmsg, "hook decision must be a JSON object");
+        failed = 1;
+      } else {
+        *decision_out = json_object_get(r);
+      }
+    }
+  }
+  json_object_put(msg);
+  return failed ? -1 : 0;
+}
+
+static int hook_run_loop(LINER *lin, int fd, double deadline, json_object **decision_out, char **err_out) {
+  *decision_out = 0;
+  *err_out = 0;
+  json_object *decision = 0;
+  int failed = 0;
+  BUF errmsg; bg(&errmsg);
+  for(;;) {
+    BUF line; bg(&line);
+    int st = 0;
+    int lr = liner_read(lin, &line, deadline, 1, &st);
+    if(lr != 0) {
+      if(st == 2) bs(&errmsg, "hook timed out");
+      else if(st == 3) bs(&errmsg, "hook interrupted");
+      else if(st == 1) bs(&errmsg, "plugin worker exited unexpectedly");
+      else bs(&errmsg, "plugin worker I/O error");
+      failed = 1;
+      bfree(&line);
+      break;
+    }
+    json_object *msg = json_tokener_parse(line.p ? line.p : "");
+    bfree(&line);
+    if(!msg || json_object_get_type(msg) != json_type_object) {
+      if(msg) json_object_put(msg);
+      bs(&errmsg, "invalid message from plugin worker");
+      failed = 1;
+      break;
+    }
+    const char *t = GS(msg, "t");
+    if(t && !strcmp(t, "call")) {
+      if(hook_answer_call(fd, msg, deadline, &errmsg) != 0) { failed = 1; break; }
+      continue;
+    }
+    if(t && !strcmp(t, "done")) {
+      if(hook_handle_done(msg, &decision, &errmsg) != 0) failed = 1;
+      break;
+    }
+    json_object_put(msg);
+    bs(&errmsg, "unexpected message from plugin worker");
+    failed = 1;
+    break;
+  }
+  if(failed) {
+    if(decision) json_object_put(decision);
+    *err_out = errmsg.p ? errmsg.p : xstrdup("hook failed");
+    return -1;
+  }
+  bfree(&errmsg);
+  *decision_out = decision;
+  return 0;
+}
 
 static int run_plugin_hook(const PLUGIN *p, const char *event, const char *ctx_json,
                            double outer_deadline, json_object **decision_out, char **err_out) {
@@ -661,97 +782,17 @@ static int run_plugin_hook(const PLUGIN *p, const char *event, const char *ctx_j
     *err_out = msg;
     return -1;
   }
-  /* wst == 3: worker may have closed early after sending a done/error message. */
   json_object *decision = 0;
-  int failed = 0;
-  BUF errmsg; bg(&errmsg);
-  for(;;) {
-    BUF line; bg(&line);
-    int st = 0;
-    int lr = liner_read(&lin, &line, deadline, 1, &st);
-    if(lr != 0) {
-      if(st == 2) bs(&errmsg, "hook timed out");
-      else if(st == 3) bs(&errmsg, "hook interrupted");
-      else if(st == 1) bs(&errmsg, "plugin worker exited unexpectedly");
-      else bs(&errmsg, "plugin worker I/O error");
-      failed = 1;
-      bfree(&line);
-      break;
-    }
-    json_object *msg = json_tokener_parse(line.p ? line.p : "");
-    bfree(&line);
-    if(!msg || json_object_get_type(msg) != json_type_object) {
-      if(msg) json_object_put(msg);
-      bs(&errmsg, "invalid message from plugin worker");
-      failed = 1;
-      break;
-    }
-    const char *t = GS(msg, "t");
-    if(t && !strcmp(t, "call")) {
-      const char *cname = GS(msg, "name");
-      if(!cname) cname = "";
-      json_object *cargs = G(msg, "args");
-      json_object *resp = json_object_new_object();
-      if(!cargs || json_object_get_type(cargs) != json_type_object) {
-        A(resp, "text", S("plugin call_tool: args must be a JSON object"));
-        A(resp, "is_error", B(1));
-      } else {
-        TOOLRES res;
-        memset(&res, 0, sizeof res);
-        HOOK_BYPASS++;
-        tool_execute(cname, cargs, &res, 1, deadline);
-        HOOK_BYPASS--;
-        A(resp, "text", S(res.text ? res.text : ""));
-        A(resp, "is_error", B(res.is_error ? 1 : 0));
-        if(res.structured) A(resp, "structured", json_object_get(res.structured));
-        toolres_free(&res);
-      }
-      int sr = send_json_line(fd, resp, deadline, 1);
-      json_object_put(resp);
-      json_object_put(msg);
-      if(sr != 0) {
-        if(sr == 1) bs(&errmsg, "hook interrupted");
-        else if(sr == 2) bs(&errmsg, "hook timed out");
-        else bs(&errmsg, "plugin worker disconnected");
-        failed = 1;
-        break;
-      }
-      continue;
-    }
-    if(t && !strcmp(t, "done")) {
-      int ok = GB(msg, "ok", 0);
-      if(!ok) {
-        const char *e = GS(msg, "error");
-        bs(&errmsg, e && *e ? e : "hook failed");
-        failed = 1;
-      } else {
-        json_object *r = G(msg, "result");
-        if(r && json_object_get_type(r) != json_type_null) {
-          if(json_object_get_type(r) != json_type_object) {
-            bs(&errmsg, "hook decision must be a JSON object");
-            failed = 1;
-          } else {
-            decision = json_object_get(r);
-          }
-        }
-      }
-      json_object_put(msg);
-      break;
-    }
-    json_object_put(msg);
-    bs(&errmsg, "unexpected message from plugin worker");
-    failed = 1;
-    break;
-  }
+  char *err = 0;
+  int failed = hook_run_loop(&lin, fd, deadline, &decision, &err) != 0;
   close(fd);
   wait_worker(pid, deadline);
   liner_free(&lin);
   if(failed) {
     if(decision) json_object_put(decision);
-    *err_out = errmsg.p ? errmsg.p : xstrdup("hook failed");
+    *err_out = err;
     return -1;
   }
-  bfree(&errmsg);
   *decision_out = decision;
   return 0;
 }
@@ -822,7 +863,7 @@ static void plugin_scan_dir(const char *dir) {
     } else {
       if(NPLUGIN == CPLUGIN) {
         CPLUGIN = CPLUGIN ? CPLUGIN * 2 : 8;
-        PLUGINS = realloc(PLUGINS, (size_t)CPLUGIN * sizeof *PLUGINS);
+        PLUGINS = xrealloc(PLUGINS, (size_t)CPLUGIN * sizeof *PLUGINS);
       }
       PLUGIN *p = &PLUGINS[NPLUGIN++];
       memset(p, 0, sizeof *p);

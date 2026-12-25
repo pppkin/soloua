@@ -18,6 +18,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+RUN_TIMEOUT = float(os.environ.get("SOLOUA_TEST_TIMEOUT", "20"))
+
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./soloua")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP_ROOTS = []
@@ -156,7 +158,9 @@ def make_workdir(files=None):
 
 
 def run(responses, args=None, files=None, env=None, input_text=None, workdir=None,
-        server=None, timeout=20):
+        server=None, timeout=None):
+    if timeout is None:
+        timeout = RUN_TIMEOUT
     own_server = server is None
     srv = server or Server(responses)
     d = workdir or make_workdir(files)
@@ -2762,6 +2766,479 @@ def test_bark_notify_example():
     check(len(posts) == 1, "bark minRunSeconds skips quick turns", str(posts))
 
 
+def test_tool_catalog_and_custom_edges():
+    responses = [
+        tool_call("define_tool", {"name": "noparams", "description": "No params.", "code": "return 1"}, "d1"),
+        tool_call("define_tool", {"name": "typeless", "description": "Typeless.",
+                                  "parameters": {"properties": {"x": {"type": "string"}}},
+                                  "code": "return args.x or 'none'"}, "d2"),
+        tool_call("noparams", {}, "c1"),
+        tool_call("typeless", {"x": "hi"}, "c2"),
+        tool_call("define_tool", {"name": "FooBar", "description": "FB.", "code": "return 1"}, "d3"),
+        tool_call("define_tool", {"name": "foo_bar", "description": "FB2.", "code": "return 2"}, "d4"),
+        tool_call("define_tool", {"name": "READ", "description": "x", "code": "return 1"}, "d5"),
+        tool_call("define_tool", {"name": "bad1", "description": "x", "parameters": "str", "code": "return 1"}, "d6"),
+        tool_call("define_tool", {"name": "bad2", "description": "x", "parameters": {"type": "array"}, "code": "return 1"}, "d7"),
+        {"role": "assistant", "content": "ok"},
+    ]
+    srv = Server(responses)
+    r = run(None, server=srv, timeout=30)
+    srv.close()
+    msgs = tool_messages(r)
+    check(len(msgs) == 9, "nine catalog edge tool messages", str(msgs))
+    contains(msgs[0], 'Defined custom tool "noparams"', "noparams defined")
+    contains(msgs[1], 'Defined custom tool "typeless"', "typeless defined")
+    contains(msgs[2], "1", "no-parameter custom tool runs")
+    contains(msgs[3], "hi", "typeless parameters tool receives args")
+    contains(msgs[4], 'Defined custom tool "FooBar"', "FooBar defined")
+    contains(msgs[5], 'conflicts with existing tool "FooBar"', "normalized custom name conflict")
+    contains(msgs[6], 'conflicts with built-in tool "read"', "normalized built-in conflict")
+    contains(msgs[7], '"parameters" must be a JSON Schema object', "non-object parameters rejected")
+    contains(msgs[8], 'parameters schema must have type "object"', "non-object parameter type rejected")
+    tools = [x["function"] for x in r["requests"][-1].get("tools", [])]
+    names = [x["name"] for x in tools]
+    check(names[:9] == ["read", "write", "edit", "bash", "grep", "find", "ls", "define_tool", "codemode"],
+          "catalog keeps built-ins first", str(names))
+    check(names[9:] == ["noparams", "typeless", "FooBar"],
+          "catalog lists custom tools after built-ins in order", str(names))
+    byname = {x["name"]: x for x in tools}
+    check(byname["noparams"]["parameters"] == {"type": "object", "properties": {}},
+          "missing parameters default to an empty object schema", str(byname["noparams"]["parameters"]))
+    check(byname["typeless"]["parameters"]["type"] == "object" and
+          byname["typeless"]["parameters"]["properties"]["x"]["type"] == "string",
+          "typeless parameters gain type object", str(byname["typeless"]["parameters"]))
+
+
+def test_edit_validation_edges():
+    files = {"multi.txt": "foo bar baz\n", "order.txt": "alpha beta gamma\n", "lf.txt": "one\ntwo\n"}
+    calls = [
+        ({"path": "missing.txt", "edits": [{"oldText": "a", "newText": "b"}]}, "Could not edit file: missing.txt"),
+        ({"path": "multi.txt", "edits": []}, "at least one replacement"),
+        ({"path": "multi.txt", "edits": 123}, "at least one replacement"),
+        ({"path": "multi.txt", "edits": "notjson"}, "at least one replacement"),
+        ({"path": "multi.txt", "edits": [{"oldText": "foo"}]}, "must have string oldText and newText"),
+        ({"path": "multi.txt", "edits": [{"oldText": "", "newText": "x"}]}, "oldText must not be empty"),
+        ({"path": "multi.txt", "edits": [{"oldText": 5, "newText": "x"}]}, "must have string oldText and newText"),
+        ({"path": "multi.txt", "edits": [{"oldText": "nope", "newText": "x"}]}, "not found"),
+        ({"path": "order.txt", "edits": [{"oldText": "gamma", "newText": "G"},
+                                           {"oldText": "alpha", "newText": "A"}]}, "Successfully replaced 2 block(s) in order.txt"),
+        ({"path": "order.txt", "edits": [{"oldText": "A beta", "newText": "AB"},
+                                           {"oldText": " G", "newText": "G"}]}, "Successfully replaced 2 block(s) in order.txt"),
+        ({"path": "lf.txt", "edits": [{"oldText": "one\ntwo", "newText": "TWO\nTHREE"}]}, "Successfully replaced 1 block(s) in lf.txt"),
+        ({"path": ""}, '"path" is required'),
+        ({"path": "multi.txt", "oldText": "", "newText": "x"}, "oldText must not be empty"),
+    ]
+    responses = [tool_call("edit", args, f"e{i}") for i, (args, _) in enumerate(calls)]
+    responses.append({"role": "assistant", "content": "ok"})
+    srv = Server(responses)
+    r = run(None, server=srv, files=files, timeout=30)
+    srv.close()
+    msgs = tool_messages(r)
+    check(len(msgs) == len(calls), "all edit edge calls recorded", str(len(msgs)))
+    for i, (_, needle) in enumerate(calls):
+        contains(msgs[i] if i < len(msgs) else "", needle, f"edit edge case {i}: {needle}")
+    d = r["dir"]
+    check(open(os.path.join(d, "order.txt")).read() == "ABG\n",
+          "out-of-order and adjacent edits apply correctly", open(os.path.join(d, "order.txt")).read())
+    check(open(os.path.join(d, "lf.txt"), "rb").read() == b"TWO\nTHREE\n",
+          "LF-only file keeps LF", repr(open(os.path.join(d, "lf.txt"), "rb").read()))
+    check(open(os.path.join(d, "multi.txt")).read() == "foo bar baz\n", "failed edits leave file untouched")
+
+
+def test_codemode_options_and_json_edges():
+    failures = [
+        ("-- @options:\nreturn 1", "@options must be a JSON object"),
+        ("-- @options: [1]\nreturn 1", "@options must be a JSON object"),
+        ('-- @options: {"timeout_ms": 1.5}\nreturn 1', 'timeout_ms` must be a positive integer'),
+        ('-- @options: {"timeout_ms": 2147483648}\nreturn 1', 'timeout_ms` must be a positive integer'),
+        ('-- @options: {"max_output_tokens": "10"}\nreturn 1', 'max_output_tokens` must be a non-negative safe integer'),
+        ('-- @options: {"max_output_tokens": 1e3}\nreturn 1', 'max_output_tokens` must be a non-negative safe integer'),
+        ('x=1\n\ny=2\n-- @options: {}\nreturn x', "found one on line 4"),
+        ("local t={}; t.self=t; return t", "cannot serialize a cyclic table"),
+        ("return function() end", "cannot serialize function to JSON"),
+        ("return 1/0", "cannot serialize non-finite number"),
+        ("return 0/0", "cannot serialize non-finite number"),
+        ("return {[true]=1}", "object keys must be strings or numbers"),
+        ("local t={}; for i=1,70 do t={t} end; return t", "table nesting is too deep"),
+        ("return {a=function()end}", "cannot serialize function to JSON"),
+    ]
+    successes = [
+        ('-- @options: {}\nreturn 41 + 1', "42"),
+        ('   // @options: {"timeout_ms": 100}\nreturn 7', "7"),
+        ('-- @options: {"timeout_ms": 100}   \nreturn 8', "8"),
+        ("return {}", "Output:\n{}"),
+        ('return {[1]="a",[3]="c"}', '{"1":"a","3":"c"}'),
+        ('return {[2]="b",[1]="a"}', '["a","b"]'),
+        ("return {b=2,a=1}", '{"a":1,"b":2}'),
+    ]
+    codes = [c for c, _ in failures] + [c for c, _ in successes]
+    responses = [tool_call("codemode", {"code": c}, f"cm{i}") for i, c in enumerate(codes)]
+    responses.append({"role": "assistant", "content": "ok"})
+    srv = Server(responses)
+    r = run(None, server=srv, timeout=40)
+    srv.close()
+    msgs = tool_messages(r)
+    check(len(msgs) == len(codes), "all codemode edge calls recorded", str(len(msgs)))
+    for i, (_, needle) in enumerate(failures):
+        res = msgs[i] if i < len(msgs) else ""
+        contains(res, "Script failed", f"codemode failure {i} fails")
+        contains(res, needle, f"codemode failure {i}: {needle}")
+    off = len(failures)
+    for i, (_, needle) in enumerate(successes):
+        res = msgs[off + i] if off + i < len(msgs) else ""
+        contains(res, "Script completed", f"codemode success {i} completes")
+        contains(res, needle, f"codemode success {i}: {needle}")
+
+
+def test_recall_validation_edges():
+    responses = [
+        tool_call("bash", {"command": "echo RECALL_MARKER"}, "b1"),
+        {"role": "assistant", "content": "done"},
+        tool_call("recall", {}, "q1"),
+        tool_call("recall", {"index": 0}, "q2"),
+        tool_call("recall", {"index": 99}, "q3"),
+        tool_call("recall", {"query": ""}, "q4"),
+        tool_call("recall", {"query": "x" * 300}, "q5"),
+        tool_call("recall", {"query": "RECALL_MARKER", "limit": 0}, "q6"),
+        tool_call("recall", {"query": "RECALL_MARKER", "limit": "x"}, "q7"),
+        tool_call("recall", {"query": "RECALL_MARKER", "offset": -1}, "q8"),
+        tool_call("recall", {"query": "RECALL_MARKER", "offset": "x"}, "q9"),
+        tool_call("recall", {"index": 2, "offset": 999999}, "q10"),
+        tool_call("recall", {"query": "NOPE_NOTFOUND"}, "q11"),
+        tool_call("recall", {"query": "RECALL_MARKER", "limit": 5}, "q12"),
+        tool_call("recall", {"query": "History matches for"}, "q13"),
+        {"role": "assistant", "content": "final"},
+    ]
+    srv = Server(responses)
+    r = run(None, args=[], server=srv, input_text="go\n/compact\ngo\n/quit\n",
+            env={"SOLOUA_CONTEXT_WINDOW": "8000", "SOLOUA_RESERVE_TOKENS": "0", "SOLOUA_CUT_AT": "1"})
+    srv.close()
+    msgs = tool_messages(r)
+    expected = [
+        "RECALL_MARKER",
+        "recall: provide query or index",
+        "recall: index 0 is out of range",
+        "recall: index 99 is out of range",
+        "recall: query must be 1-256 characters",
+        "recall: query must be 1-256 characters",
+        "recall: limit must be between 1 and 16000",
+        "recall: limit must be a number",
+        "recall: offset must be a non-negative number",
+        "recall: offset must be a number",
+        "#2 assistant: offset 999999 is beyond end",
+        "No matches found in history.",
+        'History matches for "RECALL_MARKER"',
+        "No matches found in history.",
+    ]
+    check(len(msgs) == len(expected), "recall validation messages recorded", str(len(msgs)))
+    for i, needle in enumerate(expected):
+        contains(msgs[i] if i < len(msgs) else "", needle, f"recall validation case {i}")
+
+
+def test_compaction_ledger_and_kept_read_edges():
+    srv = Server([
+        tool_call("read", {"path": "notes.txt"}, "r1"),
+        tool_call("bash", {"command": "seq 1 4000"}, "b1"),
+        tool_call("recall", {"query": "x"}, "q0"),
+        {"role": "assistant", "content": "done"},
+        tool_call("read", {"path": "notes.txt", "offset": 1}, "r2"),
+        {"role": "assistant", "content": "second done"},
+    ])
+    r = run(None, args=[], server=srv, input_text="go\nsecond\n/compact\n/quit\n",
+            files={"notes.txt": "KEPT_READ_MARKER\n"},
+            env={"SOLOUA_CONTEXT_WINDOW": "8000", "SOLOUA_RESERVE_TOKENS": "0", "SOLOUA_CUT_AT": "1"})
+    srv.close()
+    summary = session(r).get("compaction", {}).get("summary", "")
+    contains(summary, "Files touched before the cut", "ledger section present")
+    contains(summary, "- read notes.txt (recall #3)", "file ledger records read locator")
+    contains(summary, "Actions before the cut", "action ledger section present")
+    contains(summary, "- bash: seq 1 4000 (recall #5)", "action ledger records bash call")
+    contains(summary, "  tail: 3999\n4000", "action ledger keeps bash tail")
+    check("- recall" not in summary, "action ledger omits recall tool calls", summary[:1200])
+    contains(summary, "Kept read (as recorded at #3; no write or edit since):", "kept read section present")
+    contains(summary, "read notes.txt:\nKEPT_READ_MARKER", "kept read carries unchanged file content")
+    check("Working set" not in summary, "single unchanged read is not a working set entry", summary[:1200])
+
+    srv = Server([{"role": "assistant", "content": "ok"},
+                  {"role": "assistant", "content": "H" * 40000}])
+    r2 = run(None, args=[], server=srv, input_text="first\nsecond\n/compact\n/quit\n",
+             env={"SOLOUA_CONTEXT_WINDOW": "8000", "SOLOUA_RESERVE_TOKENS": "0", "SOLOUA_CUT_AT": "1"})
+    srv.close()
+    summary2 = session(r2).get("compaction", {}).get("summary", "")
+    contains(summary2, "First user request (#1):\nfirst", "first user prompt rendered")
+    contains(summary2, "Latest user request (#3):\nsecond", "latest user prompt rendered when both compact")
+
+
+def test_plugin_probe_parse_errors():
+    nohooks = r'''
+#include "soloua_plugin.h"
+const soloua_plugin_desc soloua_plugin = {
+  SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc), "nohooks", "no hooks", 0, 0
+};
+'''
+    badabi = r'''
+#include "soloua_plugin.h"
+const soloua_plugin_desc soloua_plugin = {
+  99, sizeof(soloua_plugin_desc), "badabi", "bad abi", 0, 0
+};
+int soloua_hook_turn_end(const soloua_api *api, const char *ctx) { (void)api; (void)ctx; return 0; }
+'''
+    badret = r'''
+#include "soloua_plugin.h"
+const soloua_plugin_desc soloua_plugin = {
+  SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc), "badret", "bad ret", 0, 0
+};
+int soloua_hook_pre_tool(const soloua_api *api, const char *ctx) { (void)api; (void)ctx; return 3; }
+'''
+    baddec = r'''
+#include "soloua_plugin.h"
+const soloua_plugin_desc soloua_plugin = {
+  SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc), "baddec", "bad dec", 0, 0
+};
+int soloua_hook_pre_tool(const soloua_api *api, const char *ctx) { (void)ctx; api->set_result(api->ctx, "not json"); return 0; }
+'''
+    d = make_workdir()
+    pdir = os.path.join(d, ".soloua", "plugins")
+    for name, src in [("nohooks", nohooks), ("badabi", badabi), ("badret", badret), ("baddec", baddec)]:
+        build_test_plugin(os.path.join(pdir, name + ".so"), src)
+    srv = Server([tool_call("bash", {"command": "echo ran"}), {"role": "assistant", "content": "ok"}])
+    r = run(None, args=["-p", "go"], server=srv, workdir=d)
+    srv.close()
+    contains(r["err"], 'plugin "badabi": unsupported plugin ABI version 99 (expected 1)',
+             "probe rejects unsupported ABI version")
+    contains(r["err"], 'plugin "nohooks": no soloua_hook_* symbols exported',
+             "probe rejects plugin without hook symbols")
+    contains(r["err"], 'plugin "baddec" (pre_tool): invalid decision JSON',
+             "hook rejects invalid decision JSON")
+    contains(r["err"], 'plugin "badret" (pre_tool): hook returned 3',
+             "hook reports non-zero return")
+    contains(last_tool(r), "ran", "fail-open plugin errors do not block tools")
+
+
+def test_mcp_config_env_and_transport_edges():
+    script = r'''import json,sys,os
+tools=[{"name":"probe","description":"Probe.","inputSchema":{"type":"object","properties":{}}}]
+for line in sys.stdin:
+    msg=json.loads(line)
+    if "id" not in msg: continue
+    m=msg.get("method")
+    if m=="initialize": result={"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0.1"}}
+    elif m=="tools/list": result={"tools":tools}
+    elif m=="tools/call": result={"content":[{"type":"text","text":"ENV="+os.environ.get("MYVAR","")+",N7="+os.environ.get("NVAL","")}],"isError":False}
+    else: result={}
+    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}),flush=True)
+'''
+    d = make_workdir({
+        "mcp_probe.py": script,
+        ".soloua/tools.json": json.dumps([
+            {"name": "mcp__envsrv__probe", "description": "exact conflict", "code": "return 1"},
+            {"name": "mcpenvsrvprobe", "description": "normalized conflict", "code": "return 2"},
+            {"name": "fine_tool", "description": "Fine.", "code": "return 9"},
+        ]),
+        ".mcp.json": json.dumps({"mcpServers": {
+            "envsrv": {"command": "python3", "args": ["mcp_probe.py", 7, {"x": 1}],
+                       "env": {"MYVAR": "hello", "NVAL": 7}},
+            "badcfg": 123,
+            "norun": {"command": ""},
+        }}),
+        "bad_mcp.json": "{not json",
+    })
+    srv = Server([tool_call("mcp__envsrv__probe", {}, "m1"), {"role": "assistant", "content": "ok"}])
+    r = run(None, args=["-p", "go"], server=srv, workdir=d,
+            env={"SOLOUA_MCP_CONFIG": os.path.join(d, "bad_mcp.json")})
+    srv.close()
+    contains(last_tool(r), "ENV=hello,N7=7", "MCP server receives env and stringified JSON args")
+    contains(r["err"], "bad_mcp.json: invalid MCP config", "invalid MCP config warns and continues")
+    names = [t["function"]["name"] for t in r["requests"][0].get("tools", [])]
+    check(names.count("mcp__envsrv__probe") == 1, "MCP tool catalog entry appears once", str(names))
+    check("fine_tool" in names, "non-conflicting custom tool coexists with MCP")
+    check("mcpenvsrvprobe" not in names, "normalized custom tool conflict with MCP is ignored", str(names))
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            msg = json.loads(self.rfile.read(n).decode())
+            mode = self.path.strip("/")
+            if "id" not in msg:
+                self.send_response(202)
+                self.end_headers()
+                return
+            if mode == "js":
+                m = msg.get("method")
+                if m == "initialize":
+                    result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                              "serverInfo": {"name": "js", "version": "0.1"}}
+                elif m == "tools/list":
+                    result = {"tools": [{"name": "ping", "description": "Ping.",
+                                          "inputSchema": {"type": "object", "properties": {}}}]}
+                elif m == "tools/call":
+                    result = {"content": [{"type": "text", "text": "pong"}], "isError": False}
+                else:
+                    result = {}
+                body = json.dumps([{"jsonrpc": "2.0", "id": msg["id"], "result": result}]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif mode == "err":
+                body = b"boom"
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                body = b"not json"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    httpd = HTTPServer(("127.0.0.1", 0), H)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        d2 = make_workdir({".mcp.json": json.dumps({"mcpServers": {
+            "js": {"url": "http://127.0.0.1:%d/js" % port},
+            "err": {"url": "http://127.0.0.1:%d/err" % port},
+            "bad": {"url": "http://127.0.0.1:%d/bad" % port},
+        }})})
+        srv = Server([tool_call("mcp__js__ping", {}, "m2"), {"role": "assistant", "content": "ok"}])
+        r2 = run(None, args=["-p", "go"], server=srv, workdir=d2, timeout=30)
+        srv.close()
+        contains(last_tool(r2), "pong", "HTTP MCP accepts batched JSON response")
+        contains(r2["err"], 'mcp server "err": initialize failed: HTTP 500', "HTTP MCP reports status errors")
+        contains(r2["err"], 'mcp server "bad": initialize failed: invalid response',
+                 "HTTP MCP reports invalid responses")
+        names2 = [t["function"]["name"] for t in r2["requests"][0].get("tools", [])]
+        check("mcp__js__ping" in names2 and not any(n.startswith(("mcp__err", "mcp__bad")) for n in names2),
+              "only healthy HTTP MCP tools listed", str(names2))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_malformed_tool_call_shapes():
+    noname = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "x1", "type": "function", "function": {}}]}
+    r = run([noname, {"role": "assistant", "content": "ok"}])
+    contains(tool_messages(r)[0], "no usable function name", "tool call without function name reports error")
+
+    emptyarg = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "x2", "type": "function", "function": {"name": "bash", "arguments": ""}}]}
+    numarg = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "x3", "type": "function", "function": {"name": "bash", "arguments": 123}}]}
+    r = run([emptyarg, numarg, {"role": "assistant", "content": "ok"}])
+    msgs = tool_messages(r)
+    check(len(msgs) == 2 and all("no arguments JSON object" in m for m in msgs),
+          "empty and non-object tool arguments report error", str(msgs))
+
+    arrarg = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "x4", "type": "function", "function": {"name": "bash", "arguments": "[]"}}]}
+    r = run([arrarg, tool_call("bash", {}), {"role": "assistant", "content": "ok"}])
+    msgs = tool_messages(r)
+    contains(msgs[0], "not a valid JSON object", "array tool arguments report error")
+    contains(msgs[1], '"command" is required', "bash without command reports error")
+    contains(r["out"], "--- bash\n", "bash preview without command is concise")
+
+
+def test_config_and_runtime_error_edges():
+    d = make_workdir()
+    cfg = os.path.join(d, "bad.conf")
+    with open(cfg, "wb") as f:
+        f.write(b"endpoint = http://127.0.0.1:1/api\n"
+                b"timeout = abc\n"
+                b"no_color = maybe\n"
+                b"context_window = 12x\n"
+                b"context_window = 0\n"
+                b"reserve_tokens = -5\n"
+                b"cut_at = 0\n"
+                b"cut_at = 1.5\n"
+                b"user_agent = bad\x01name\n"
+                b"session_header = bad name\n"
+                b"shell = /no/such/shell\n"
+                b"shell = " + b"x" * 300 + b"\n"
+                b"temperature = nan\n"
+                b"malformed line\n")
+    srv = Server([])
+    r = run(None, args=["-c", "show"], server=srv, env={"SOLOUA_CONFIG": cfg})
+    srv.close()
+    check(r["rc"] == 0, "invalid config values still allow startup", r)
+    for needle in ["invalid timeout", "invalid no_color", "invalid context_window \"12x\"",
+                   "invalid context_window \"0\"", "invalid reserve_tokens",
+                   'invalid cut_at "0"', 'invalid cut_at "1.5"',
+                   "invalid user_agent", "invalid session_header",
+                   'shell not executable "/no/such/shell"', "shell path too long",
+                   "invalid temperature \"nan\"", "expected key = value, got \"malformed line\""]:
+        contains(r["err"], needle, f"config validation diagnostic: {needle}")
+
+    srv = Server([])
+    r = run(None, args=["-c", ""], server=srv)
+    srv.close()
+    check(r["rc"] == 2 and "Usage: soloua -c" in r["err"], "empty -c value shows usage", r)
+
+    corrupt = make_workdir({".soloua_sess.json": "not json"})
+    srv = Server([])
+    r = run(None, args=["-r", "-p", "go"], server=srv, workdir=corrupt)
+    srv.close()
+    check(r["rc"] == 1, "corrupt session resume fails", r)
+    contains(r["err"], "failed to resume session", "corrupt session resume reports failure")
+
+    d2 = make_workdir()
+    os.makedirs(os.path.join(d2, ".soloua", "tools.json"), exist_ok=True)
+    r = run([tool_call("define_tool", {"name": "x", "description": "X.", "code": "return 1"}),
+             {"role": "assistant", "content": "ok"}], workdir=d2)
+    contains(last_tool(r), "cannot write", "define_tool reports unwritable tools.json")
+    contains(last_tool(r), "Is a directory", "define_tool includes OS write error")
+
+    d3 = make_workdir({".soloua_sess.json": json.dumps({
+        "session_id": "nosys", "messages": [{"role": "user", "content": "hi"}],
+        "model": "mock/model", "stream": False, "tool_choice": "auto", "tools": [],
+        "codemode_store": {}})})
+    srv = Server([])
+    r = run(None, args=["-r"], server=srv, workdir=d3, input_text="/refresh skills\n/quit\n")
+    srv.close()
+    msgs = session(r).get("messages", [])
+    check(msgs and msgs[0].get("role") == "system",
+          "refresh_system_message prepends a system message when missing", str(msgs[:2])[:200])
+
+    class BadModel(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(n)
+            body = b'{"choices":[{"message":[1,2]}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = HTTPServer(("127.0.0.1", 0), BadModel)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        scratch = tempfile.mkdtemp(prefix="soloua-test-tmp-")
+        TMP_ROOTS.append(scratch)
+        e = os.environ.copy()
+        e.update({"SOLOUA_ENDPOINT": f"http://127.0.0.1:{port}/api", "SOLOUA_API_KEY": "test",
+                  "NO_COLOR": "1", "SOLOUA_TMPDIR": scratch,
+                  "SOLOUA_CONFIG": os.path.join(scratch, "no-such-config")})
+        p = subprocess.run([BIN, "-p", "go"], cwd=make_workdir(), env=e,
+                           capture_output=True, text=True, timeout=20)
+        check(p.returncode == 1, "invalid provider response exits 1", str(p.returncode))
+        contains(p.stdout, "invalid response", "invalid provider response is reported")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def main():
     tests = [
         test_schemas_and_provider,
@@ -2822,11 +3299,23 @@ def main():
         test_recall_excludes_reasoning_and_paginates_index,
         test_resume_compacted_session_recall,
         test_manual_compact_and_clear,
+        test_tool_catalog_and_custom_edges,
+        test_edit_validation_edges,
+        test_codemode_options_and_json_edges,
+        test_recall_validation_edges,
+        test_compaction_ledger_and_kept_read_edges,
+        test_plugin_probe_parse_errors,
+        test_mcp_config_env_and_transport_edges,
+        test_malformed_tool_call_shapes,
+        test_config_and_runtime_error_edges,
         test_interrupts,
     ]
-    filters = [a for a in sys.argv[2:] if a]
+    filters = [a for a in sys.argv[2:] if a and not a.startswith("--skip=")]
+    skips = [a[len("--skip="):] for a in sys.argv[2:] if a.startswith("--skip=")]
     for t in tests:
         if filters and not any(f in t.__name__ for f in filters):
+            continue
+        if any(s and s in t.__name__ for s in skips):
             continue
         try:
             t()

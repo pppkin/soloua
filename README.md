@@ -37,16 +37,21 @@ sudo apt install build-essential pkg-config libcurl4-openssl-dev libjson-c-dev l
 
 make                # build ./soloua
 make test           # offline end-to-end tests; no network or API key required
+make sanitize       # ASan + UBSan build and full test run
+make coverage       # gcov line/branch report with regression floors
 make valgrind       # ./soloua-debug and a parallel Valgrind smoke suite
+make valgrind-full  # broader Valgrind suite with fd leak checks
 make install        # default $(PREFIX)/bin/soloua
 make clean
 ```
 
-Default flags are `-Wall -Wextra -O2 -std=c99 -march=native`. On a machine without `-march=native` support, rebuild with:
+Default flags are `-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99 -march=native`. On a machine without `-march=native` support, rebuild with:
 
 ```sh
-make CFLAGS="-Wall -Wextra -O2 -std=c99"
+make CFLAGS="-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99"
 ```
+
+Check the Clang build with `make clean && make CC=clang test`. `make sanitize` leaves LeakSanitizer off because it needs `ptrace` and fails in restricted containers; `make valgrind` and `make valgrind-full` cover leaks instead. `make valgrind-full` skips tests with wall-clock timeout assertions, which are too tight under Valgrind.
 
 ## Quick Start
 
@@ -183,7 +188,7 @@ return {count = #lines, lines = lines}
 
 ## Tests and Troubleshooting
 
-`make test` runs `tests/soloua_tests.py` against a local mock OpenAI endpoint, covering provider schema, REPL commands, sessions, tools, custom tools, codemode, compaction and recall, Skills, plugins, and MCP. No network or API key is required.
+`make test` runs `tests/soloua_tests.py` against a local mock OpenAI endpoint, covering provider schema, REPL commands, sessions, tools, custom tools, codemode, compaction and recall, Skills, plugins, and MCP. No network or API key is required. `make coverage` includes fork children via gcov dumps and enforces aggregate floors of 90% line and 64% branch coverage.
 
 | Symptom | Cause / fix |
 | --- | --- |

@@ -9,6 +9,10 @@ Soloua is a tiny coding agent in C99: readline REPL, OpenAI-compatible provider,
 ```sh
 make          # build ./soloua (needs libcurl, json-c, readline, LuaJIT)
 make test     # mock provider, no network/API key required
+make sanitize # ASan + UBSan full suite
+make coverage # gcov line/branch coverage with floors
+make valgrind # Valgrind smoke suite
+make valgrind-full # broader Valgrind suite with fd leak checks
 ```
 
 `make test` runs `tests/soloua_tests.py`. Add a regression test for every bug fix or behavior change.
@@ -19,11 +23,13 @@ make test     # mock provider, no network/API key required
 - `util.c` — buffers, filesystem, temp files, truncation helpers.
 - `tools.c` — built-in tools, custom tool definitions/schema, bash runner.
 - `codemode.c` — LuaJIT sandbox, fork worker IPC, tool bridge, store, discovery, output format.
-- `mcp.c` — minimal MCP stdio client: config discovery, initialize/tools/list/tools/call, exposed as `mcp__<server>__<tool>`.
+- `mcp.c` — minimal MCP stdio/HTTP client: config discovery, initialize/tools/list/tools/call, exposed as `mcp__<server>__<tool>`.
+- `tuck.c` — context window resolution, deterministic compaction summary, and the `recall` tool.
 - `plugin.c` — shared-library hook plugins: discovery, probe worker, C ABI vtable, `call_tool` bridge, event chains and failure policy; public ABI in `soloua_plugin.h`.
 - `soloua.h` — shared types/API.
 - `docs/codemode.md` — codemode contract; keep it in sync with behavior.
 - `tests/soloua_tests.py` — end-to-end tests against a scripted mock server.
+- `tests/valgrind.py` — Valgrind smoke/full runners; `tests/coverage.py` — gcov summary and thresholds.
 
 ## Rules
 

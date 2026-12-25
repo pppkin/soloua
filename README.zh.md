@@ -37,16 +37,21 @@ sudo apt install build-essential pkg-config libcurl4-openssl-dev libjson-c-dev l
 
 make                # 生成 ./soloua
 make test           # 离线端到端测试，不需要网络或 API key
+make sanitize       # ASan + UBSan 构建并运行全量测试
+make coverage       # gcov 行/分支覆盖率报告与回归阈值
 make valgrind       # 生成 ./soloua-debug 并并行运行 Valgrind 冒烟测试
+make valgrind-full  # 更完整的 Valgrind 测试（含 fd 泄漏检查）
 make install        # 默认 $(PREFIX)/bin/soloua
 make clean
 ```
 
-默认编译参数为 `-Wall -Wextra -O2 -std=c99 -march=native`。在不支持 `-march=native` 的机器上，使用以下命令重新构建：
+默认编译参数为 `-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99 -march=native`。在不支持 `-march=native` 的机器上，使用以下命令重新构建：
 
 ```sh
-make CFLAGS="-Wall -Wextra -O2 -std=c99"
+make CFLAGS="-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99"
 ```
+
+用 `make clean && make CC=clang test` 检查 Clang 构建。`make sanitize` 关闭 LeakSanitizer（它依赖 `ptrace`，在受限容器中会失败）；泄漏检查由 `make valgrind` / `make valgrind-full` 负责。`make valgrind-full` 会跳过依赖墙钟超时的测试，它们在 Valgrind 下过于紧张。
 
 ## 快速开始
 
@@ -183,7 +188,7 @@ return {count = #lines, lines = lines}
 
 ## 测试与故障排查
 
-`make test` 针对本地 mock OpenAI endpoint 运行 `tests/soloua_tests.py`，覆盖 provider schema、REPL 命令、会话、工具、自定义工具、codemode、压缩与 recall、Skills、插件与 MCP。不需要网络或 API key。
+`make test` 针对本地 mock OpenAI endpoint 运行 `tests/soloua_tests.py`，覆盖 provider schema、REPL 命令、会话、工具、自定义工具、codemode、压缩与 recall、Skills、插件与 MCP。不需要网络或 API key。`make coverage` 会通过 gcov 转储纳入 fork 子进程，并强制总行覆盖率不低于 90%、分支覆盖率不低于 64%。
 
 | 现象 | 原因 / 处理 |
 | --- | --- |

@@ -257,13 +257,7 @@ static char *config_file_path(void) {
   return p ? p : config_home_file();
 }
 
-static void apply_setting(int source, const char *where, const char *key, const char *val) {
-  const CFG_DEF *def = cfg_find(key);
-  if(!def) {
-    fprintf(stderr, "soloua: %s: unknown config key \"%s\" (run: soloua -c schema)\n", where, key);
-    return;
-  }
-  if(!*val && def->id != CK_SESSION_HEADER) return;
+static int apply_text_setting(const CFG_DEF *def, int source, const char *where, const char *val) {
   int changed = 0;
   switch(def->id) {
     case CK_ENDPOINT:
@@ -278,30 +272,6 @@ static void apply_setting(int source, const char *where, const char *key, const 
     case CK_REASONING:
       if(*val) { setstr(&RSN, val); if(source != CFG_SRC_DEFAULT) CFG_SET_REASON = 1; changed = 1; }
       break;
-    case CK_TEMPERATURE: {
-      double d = 0;
-      if(!parse_double_value(val, &d)) {
-        fprintf(stderr, "soloua: %s: invalid temperature \"%s\"\n", where, val);
-        break;
-      }
-      TEMP = d;
-      if(source != CFG_SRC_DEFAULT) CFG_SET_TEMP = 1;
-      changed = 1;
-      break;
-    }
-    case CK_TIMEOUT: {
-      char *end = 0;
-      errno = 0;
-      long v = strtol(val, &end, 10);
-      while(end && (*end == ' ' || *end == '\t')) end++;
-      if(end == val || errno || (end && *end) || v < INT_MIN || v > INT_MAX) {
-        fprintf(stderr, "soloua: %s: invalid timeout \"%s\"\n", where, val);
-        break;
-      }
-      TO = (int)v;
-      changed = 1;
-      break;
-    }
     case CK_SYSTEM_PROMPT:
       if(*val) { setstr(&SYS, val); changed = 1; }
       break;
@@ -326,6 +296,38 @@ static void apply_setting(int source, const char *where, const char *key, const 
         else { snprintf(SH, sizeof SH, "%s", val); changed = 1; }
       }
       break;
+    default: break;
+  }
+  return changed;
+}
+
+static int apply_numeric_setting(const CFG_DEF *def, int source, const char *where, const char *val) {
+  int changed = 0;
+  switch(def->id) {
+    case CK_TEMPERATURE: {
+      double d = 0;
+      if(!parse_double_value(val, &d)) {
+        fprintf(stderr, "soloua: %s: invalid temperature \"%s\"\n", where, val);
+        break;
+      }
+      TEMP = d;
+      if(source != CFG_SRC_DEFAULT) CFG_SET_TEMP = 1;
+      changed = 1;
+      break;
+    }
+    case CK_TIMEOUT: {
+      char *end = 0;
+      errno = 0;
+      long v = strtol(val, &end, 10);
+      while(end && (*end == ' ' || *end == '\t')) end++;
+      if(end == val || errno || (end && *end) || v < INT_MIN || v > INT_MAX) {
+        fprintf(stderr, "soloua: %s: invalid timeout \"%s\"\n", where, val);
+        break;
+      }
+      TO = (int)v;
+      changed = 1;
+      break;
+    }
     case CK_NO_COLOR: {
       int b = 0;
       if(parse_bool_value(val, &b)) { CFG_NO_COLOR = b; changed = 1; }
@@ -366,6 +368,18 @@ static void apply_setting(int source, const char *where, const char *key, const 
     }
     default: break;
   }
+  return changed;
+}
+
+static void apply_setting(int source, const char *where, const char *key, const char *val) {
+  const CFG_DEF *def = cfg_find(key);
+  if(!def) {
+    fprintf(stderr, "soloua: %s: unknown config key \"%s\" (run: soloua -c schema)\n", where, key);
+    return;
+  }
+  if(!*val && def->id != CK_SESSION_HEADER) return;
+  int changed = apply_text_setting(def, source, where, val);
+  if(!changed) changed = apply_numeric_setting(def, source, where, val);
   if(changed) CFG_SRC[def->id] = (unsigned char)source;
 }
 
@@ -645,6 +659,8 @@ static void hc(const char *m, const char *p, const char *body, int w) {
   if(c) curl_easy_cleanup(c);
   if(h) curl_slist_free_all(h);
   curl_global_cleanup();
+  close(w);
+  COV_DUMP();
   _exit(0);
 }
 
@@ -664,8 +680,9 @@ static json_object *hq_to(const char *m, const char *p, const char *body, int ti
   if(pipe(f)) return 0;
   if((k = fork()) < 0) { close(f[0]); close(f[1]); return 0; }
   if(!k) {
-    close(f[0]);
     dup2(f[1], 1);
+    close_extra_fds(f[0], f[1]);
+    close(f[0]);
     close(f[1]);
     hc(m, p, body, 1);
     _exit(1);
@@ -874,7 +891,7 @@ static int session_load_file(const char *path) {
 
 static void session_load(void) { session_load_file(SF); }
 
-static void append_limited_file(BUF *b, const char *path, const char *heading_fmt, size_t *budget) {
+static void append_limited_file(BUF *b, const char *path, const char *pre, const char *post, size_t *budget) {
   if(!b || !path || !budget || !*budget) return;
   size_t len = 0;
   int err = 0;
@@ -882,7 +899,7 @@ static void append_limited_file(BUF *b, const char *path, const char *heading_fm
   if(!data) return;
   size_t take = len > 32768 ? 32768 : len;
   if(take > *budget) take = *budget;
-  bf(b, heading_fmt, path);
+  bf(b, "%s%s%s\n", pre, path, post);
   ba(b, data, take);
   if(take && data[take - 1] != '\n') ba(b, "\n", 1);
   if(take < len) ba(b, "[truncated]\n", 12);
@@ -897,7 +914,7 @@ static void append_agents_file(BUF *b, const char *dir, size_t *budget) {
     free(path);
     path = path_join(dir, "CLAUDE.md");
   }
-  append_limited_file(b, path, "\n### %s\n", budget);
+  append_limited_file(b, path, "\n### ", "", budget);
   free(path);
 }
 
@@ -917,7 +934,7 @@ static void append_context_block(BUF *b) {
   size_t budget = 65536;
   char *gp = config_path("AGENTS.md");
   if(gp) {
-    append_limited_file(b, gp, "\n## Global instructions (%s)\n", &budget);
+    append_limited_file(b, gp, "\n## Global instructions (", ")", &budget);
     free(gp);
   }
   BUF ab; bg(&ab);
@@ -1100,6 +1117,7 @@ static void sync_globals_from_session(void) {
 
 static void print_tool_preview(const char *name, json_object *args) {
   char prev[300];
+  if(!name) return;
   if(!strcmp(name, "bash")) {
     const char *cmd = GS(args, "command");
     if(cmd) {
@@ -1585,7 +1603,7 @@ static void load_command_file(const char *path, const char *name) {
   }
   if(NUCMD == CUCMD) {
     CUCMD = CUCMD ? CUCMD * 2 : 8;
-    UCMDS = realloc(UCMDS, (size_t)CUCMD * sizeof *UCMDS);
+    UCMDS = xrealloc(UCMDS, (size_t)CUCMD * sizeof *UCMDS);
   }
   UCMDS[NUCMD].name = xstrdup(name);
   UCMDS[NUCMD].desc = m.desc;
@@ -1681,7 +1699,7 @@ static void load_skill_file(const char *path, const char *dir_name) {
   int found = -1;
   for(int i = 0; i < NSKILL; i++) if(!strcmp(SKILLS[i].name, name)) { found = i; break; }
   if(found < 0) {
-    if(NSKILL == CSKILL) { CSKILL = CSKILL ? CSKILL * 2 : 8; SKILLS = realloc(SKILLS, (size_t)CSKILL * sizeof *SKILLS); }
+    if(NSKILL == CSKILL) { CSKILL = CSKILL ? CSKILL * 2 : 8; SKILLS = xrealloc(SKILLS, (size_t)CSKILL * sizeof *SKILLS); }
     found = NSKILL++;
     SKILLS[found].name = 0;
     SKILLS[found].desc = 0;
@@ -1879,7 +1897,7 @@ static void list_sessions(void) {
   struct dirent *e;
   while((e = readdir(d))) {
     if(!session_json_name(e->d_name, 0)) continue;
-    if(n == c) { c = c ? c * 2 : 16; rows = realloc(rows, (size_t)c * sizeof *rows); }
+    if(n == c) { c = c ? c * 2 : 16; rows = xrealloc(rows, (size_t)c * sizeof *rows); }
     char *path = path_join(SDIR, e->d_name);
     struct stat st;
     time_t mt = path && stat(path, &st) == 0 ? st.st_mtime : 0;
@@ -2193,7 +2211,7 @@ static void load_session_ids(void) {
     if(!session_json_name(e->d_name, &stem)) continue;
     if(NSESSION_IDS == cap) {
       cap = cap ? cap * 2 : 16;
-      SESSION_IDS = realloc(SESSION_IDS, (size_t)cap * sizeof *SESSION_IDS);
+      SESSION_IDS = xrealloc(SESSION_IDS, (size_t)cap * sizeof *SESSION_IDS);
     }
     SESSION_IDS[NSESSION_IDS++] = xstrndup(e->d_name, stem);
   }
@@ -2601,15 +2619,18 @@ static int dispatch(const char *l) {
 /* ------------------------------------------------------------------------- */
 /* main                                                                      */
 
-int main(int argc, char **argv) {
-  if(argc >= 2 && !strcmp(argv[1], "--plugin-worker"))
-    return plugin_worker_main(argc, argv);
-  char cwd[4096], pb[64], *ln, *ac, *nx, *task;
-  const char *e, *prompt = 0, *cfgsub = 0;
-  struct stat st;
-  FILE *BN;
-  int one = 0, rc, resume_flag = 0, opt;
-  setvbuf(stdout, 0, _IOLBF, 0);
+typedef struct {
+  int one;
+  int resume_flag;
+  const char *prompt;
+  const char *cfgsub;
+} CLI;
+
+/* Parses arguments and handles immediate -h/-V/config info exits.
+   Returns -1 to continue startup, otherwise the process exit code. */
+static int parse_cli(int argc, char **argv, CLI *cli) {
+  const char *prompt = 0, *cfgsub = 0;
+  int resume_flag = 0, opt;
   static const struct option lopts[] = {
     {"prompt", required_argument, 0, 'p'},
     {"resume", no_argument, 0, 'r'},
@@ -2635,8 +2656,7 @@ int main(int argc, char **argv) {
     fputs("Use -p/--prompt to pass a task, or --help for usage.\n", stderr);
     return 2;
   }
-  int cfg_cli = cfgsub != 0;
-  if(cfg_cli) {
+  if(cfgsub) {
     if(prompt || resume_flag) {
       fputs("soloua: --config cannot be combined with --prompt or --resume\n", stderr);
       return 2;
@@ -2652,8 +2672,7 @@ int main(int argc, char **argv) {
       return 2;
     }
   }
-  one = prompt != 0;
-  if(one) {
+  if(prompt) {
     const char *q = prompt;
     while(*q && isspace((unsigned char)*q)) q++;
     if(!*q) {
@@ -2661,48 +2680,46 @@ int main(int argc, char **argv) {
       return 2;
     }
   }
+  cli->one = prompt != 0;
+  cli->resume_flag = resume_flag;
+  cli->prompt = prompt;
+  cli->cfgsub = cfgsub;
+  return -1;
+}
+
+static void init_runtime_config(void) {
   load_defaults();
   load_config_file();
   load_env_overrides();
   strip_trailing_slashes(EP);
   if(!TMP) {
-    e = getenv("TMPDIR");
+    const char *e = getenv("TMPDIR");
     e = e ? e : "/tmp";
     BUF tb; bg(&tb);
     bf(&tb, "%s/soloua", e);
     TMP = tb.p;
   }
   if(!SH[0]) {
+    const char *e = getenv("SHELL");
     if(!access("/bin/bash", X_OK)) snprintf(SH, sizeof SH, "/bin/bash");
-    else if((e = getenv("SHELL")) && *e && !access(e, X_OK) && strlen(e) < sizeof SH)
-      snprintf(SH, sizeof SH, "%s", e);
+    else if(e && *e && !access(e, X_OK) && strlen(e) < sizeof SH) snprintf(SH, sizeof SH, "%s", e);
     else snprintf(SH, sizeof SH, "/bin/sh");
   }
-  if(cfg_cli && !strcmp(cfgsub, "path")) { config_path_info(); return 0; }
+}
+
+static void init_session_paths(void) {
+  char cwd[4096];
   if(getcwd(cwd, sizeof cwd)) {
     size_t n = strlen(cwd) + 32;
     SF = malloc(n);
+    if(!SF) { fputs("soloua: out of memory\n", stderr); exit(1); }
     snprintf(SF, n, "%s/.soloua_sess.json", cwd);
     SDIR = path_join(cwd, ".soloua_sessions");
   }
-  if(cfg_cli) {
-    config_show_info();
-    return 0;
-  }
-  if(resume_flag && (!SF || !path_exists(SF))) {
-    fprintf(stderr, "soloua: no current session to resume: %s\n", SF ? SF : ".soloua_sess.json");
-    return 1;
-  }
-  if(stat(TMP, &st)) mkdir_p(TMP);
-  signal(SIGINT, onint);
-  signal(SIGPIPE, SIG_IGN);
-  load_user_commands();
-  load_skills();
-  mcp_init();
-  plugin_init();
-  rl_signal_event_hook = ci_hook;
-  rl_attempted_completion_function = command_completion;
+}
 
+/* Loads or creates the session, then re-applies explicit startup overrides. */
+static int start_session(int resume_flag) {
   char *ov_model = CFG_SET_MODEL ? xstrdup(MOD) : 0;
   char *ov_reason = CFG_SET_REASON ? xstrdup(RSN) : 0;
   int ov_temp = CFG_SET_TEMP;
@@ -2712,6 +2729,8 @@ int main(int argc, char **argv) {
     session_load();
     if(!SSN) {
       fprintf(stderr, "soloua: failed to resume session: %s\n", SF ? SF : ".soloua_sess.json");
+      free(ov_model);
+      free(ov_reason);
       return 1;
     }
   } else {
@@ -2727,25 +2746,11 @@ int main(int argc, char **argv) {
   if(ov_temp) { TEMP = ov_temp_val; A(SSN, "temperature", D(TEMP)); CFG_SRC[CK_TEMPERATURE] = ov_temp_src; }
   if(ov_reason) { setstr(&RSN, ov_reason); A(SSN, "reasoning_effort", S(ov_reason)); CFG_SRC[CK_REASONING] = ov_reason_src; free(ov_reason); }
   sync_session_defaults();
+  return 0;
+}
 
-  task = xstrdup(prompt ? prompt : "");
-  if(!isatty(1) || CFG_NO_COLOR) CLR = 0;
-  BN = one ? stderr : stdout;
-  fprintf(BN, "%sAgent Soloua ready%s%s [%s | %s | %s]%s\n", CLR ? BLD : "", CLR ? OF : "", CLR ? GRY : "", EP, MOD, RSN, CLR ? OF : "");
-  if(resume_flag) {
-    fprintf(BN, "Session resumed.\n");
-    print_resume_summary(BN);
-  }
-  if(!one) {
-    char *gcmd = greeting_commands();
-    fprintf(BN, "%s%s%s\n", CLR ? GRY : "", gcmd, CLR ? OF : "");
-    free(gcmd);
-    fprintf(BN, "%s  !cmd   run a shell command directly%s\n", CLR ? GRY : "", CLR ? OF : "");
-    fprintf(BN, "%sAnything else is sent to the agent as a task.%s\n", CLR ? GRY : "", CLR ? OF : "");
-    fflush(BN);
-  }
-  if(one) { IN = 0; rc = dispatch(task); free(task); return rc; }
-  free(task);
+static void repl_loop(void) {
+  char pb[64], *ln, *ac, *nx;
   refresh_models();
   while(!QUIT) {
     snprintf(pb, sizeof pb, "\001%s\002> \001%s\002", CLR ? BLD : "", CLR ? OF : "");
@@ -2765,7 +2770,7 @@ int main(int argc, char **argv) {
         break;
       }
       size_t nl = strlen(nx);
-      ac = realloc(ac, l + nl + 1);
+      ac = xrealloc(ac, l + nl + 1);
       ac[l - 1] = '\n';
       memcpy(ac + l, nx, nl + 1);
       free(nx);
@@ -2775,6 +2780,9 @@ int main(int argc, char **argv) {
     (void)dispatch(ac);
     free(ac);
   }
+}
+
+static void shutdown_runtime(void) {
   plugin_shutdown();
   free_user_commands();
   free_skills();
@@ -2782,5 +2790,57 @@ int main(int argc, char **argv) {
   free_session_ids();
   free(EP); free(KEY); free(MOD); free(RSN); free(SF); free(SDIR); free(TMP); free(UA); free(SESS_HDR); free(SYS);
   if(SSN) json_object_put(SSN);
+}
+
+int main(int argc, char **argv) {
+  if(argc >= 2 && !strcmp(argv[1], "--plugin-worker"))
+    return plugin_worker_main(argc, argv);
+  setvbuf(stdout, 0, _IOLBF, 0);
+  CLI cli;
+  memset(&cli, 0, sizeof cli);
+  int rc = parse_cli(argc, argv, &cli);
+  if(rc != -1) return rc;
+  init_runtime_config();
+  if(cli.cfgsub && !strcmp(cli.cfgsub, "path")) { config_path_info(); return 0; }
+  init_session_paths();
+  if(cli.cfgsub) {
+    config_show_info();
+    return 0;
+  }
+  if(cli.resume_flag && (!SF || !path_exists(SF))) {
+    fprintf(stderr, "soloua: no current session to resume: %s\n", SF ? SF : ".soloua_sess.json");
+    return 1;
+  }
+  struct stat st;
+  if(stat(TMP, &st)) mkdir_p(TMP);
+  signal(SIGINT, onint);
+  signal(SIGPIPE, SIG_IGN);
+  load_user_commands();
+  load_skills();
+  mcp_init();
+  plugin_init();
+  rl_signal_event_hook = ci_hook;
+  rl_attempted_completion_function = command_completion;
+  if(start_session(cli.resume_flag) != 0) return 1;
+  char *task = xstrdup(cli.prompt ? cli.prompt : "");
+  if(!isatty(1) || CFG_NO_COLOR) CLR = 0;
+  FILE *BN = cli.one ? stderr : stdout;
+  fprintf(BN, "%sAgent Soloua ready%s%s [%s | %s | %s]%s\n", CLR ? BLD : "", CLR ? OF : "", CLR ? GRY : "", EP, MOD, RSN, CLR ? OF : "");
+  if(cli.resume_flag) {
+    fprintf(BN, "Session resumed.\n");
+    print_resume_summary(BN);
+  }
+  if(!cli.one) {
+    char *gcmd = greeting_commands();
+    fprintf(BN, "%s%s%s\n", CLR ? GRY : "", gcmd, CLR ? OF : "");
+    free(gcmd);
+    fprintf(BN, "%s  !cmd   run a shell command directly%s\n", CLR ? GRY : "", CLR ? OF : "");
+    fprintf(BN, "%sAnything else is sent to the agent as a task.%s\n", CLR ? GRY : "", CLR ? OF : "");
+    fflush(BN);
+  }
+  if(cli.one) { IN = 0; rc = dispatch(task); free(task); return rc; }
+  free(task);
+  repl_loop();
+  shutdown_runtime();
   return 0;
 }
