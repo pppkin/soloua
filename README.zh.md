@@ -179,7 +179,7 @@ return {count = #lines, lines = lines}
 
 ## 会话
 
-工作目录中的 `.soloua_sess.json` 保存当前会话：会话 ID、名称、模型参数、完整消息历史、token 用量、压缩状态、codemode store 与工具 schema。每个会话同时镜像到 `.soloua_sessions/<session_id>.json`，供 `/resume` 与 `/fork` 使用。启动时总是开始新会话；`-r/--resume` 或 `/resume` 才会显式恢复旧会话。这些文件包含完整对话，可能含有密钥，已被 `.gitignore` 排除；不应提交，也不应在同一目录并发运行两个 Soloua 进程。
+工作目录中的 `.soloua_sess.json` 保存当前会话：会话 ID、名称、模型参数、完整消息历史、token 用量、压缩状态、codemode store 与工具 schema。每个会话同时镜像到 `.soloua_sessions/<session_id>.json`，供 `/resume` 与 `/fork` 使用。启动时总是开始新会话；`-r/--resume` 或 `/resume` 才会显式恢复旧会话，并打印最后一条用户提示与助手回复。这些文件包含完整对话，可能含有密钥，已被 `.gitignore` 排除；不应提交，也不应在同一目录并发运行两个 Soloua 进程。
 
 ## 测试与故障排查
 

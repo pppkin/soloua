@@ -1971,7 +1971,7 @@ static int resume_session(const char *arg) {
   return 1;
 }
 
-static void print_tail_block(const char *label, const char *text, int max_lines, size_t max_chars) {
+static void print_tail_block(FILE *f, const char *label, const char *text, int max_lines, size_t max_chars) {
   if(!text || !*text) return;
   size_t len = strlen(text);
   while(len && (text[len - 1] == '\n' || text[len - 1] == '\r')) len--;
@@ -1988,17 +1988,17 @@ static void print_tail_block(const char *label, const char *text, int max_lines,
     lines++;
   }
   if(len - start > max_chars) start = len - max_chars;
-  printf("%s:\n", label);
-  if(start > 0) puts("...");
-  fwrite(text + start, 1, len - start, stdout);
-  putchar('\n');
+  fprintf(f, "%s:\n", label);
+  if(start > 0) fputs("...\n", f);
+  fwrite(text + start, 1, len - start, f);
+  fputc('\n', f);
 }
 
-static void print_resume_summary(void) {
+static void print_resume_summary(FILE *f) {
   const char *sid = GS(SSN, "session_id");
   const char *name = GS(SSN, "name");
-  if(name && *name) printf("session: %s (%s)\n", sid ? sid : "", name);
-  else printf("session: %s\n", sid ? sid : "");
+  if(name && *name) fprintf(f, "session: %s (%s)\n", sid ? sid : "", name);
+  else fprintf(f, "session: %s\n", sid ? sid : "");
   json_object *ms = G(SSN, "messages");
   const char *last_user = 0, *last_assistant = 0;
   if(ms && json_object_get_type(ms) == json_type_array) {
@@ -2013,11 +2013,11 @@ static void print_resume_summary(void) {
     }
   }
   if(!last_user && !last_assistant) {
-    puts("(no conversation yet)");
+    fputs("(no conversation yet)\n", f);
     return;
   }
-  if(last_user) print_tail_block("last user", last_user, 3, 800);
-  if(last_assistant) print_tail_block("last assistant", last_assistant, 5, 1200);
+  if(last_user) print_tail_block(f, "last user", last_user, 3, 800);
+  if(last_assistant) print_tail_block(f, "last assistant", last_assistant, 5, 1200);
 }
 
 static void fork_session(const char *name) {
@@ -2302,7 +2302,7 @@ static int cmd_clear(char *l) {
 static int cmd_resume(char *l) {
   char *v = arg_of(l, 7);
   if(!*v) list_sessions();
-  else if(resume_session(v)) { puts("Session resumed."); print_resume_summary(); }
+  else if(resume_session(v)) { puts("Session resumed."); print_resume_summary(stdout); }
   else printf("no session: %s\n", v);
   return 0;
 }
@@ -2732,6 +2732,10 @@ int main(int argc, char **argv) {
   if(!isatty(1) || CFG_NO_COLOR) CLR = 0;
   BN = one ? stderr : stdout;
   fprintf(BN, "%sAgent Soloua ready%s%s [%s | %s | %s]%s\n", CLR ? BLD : "", CLR ? OF : "", CLR ? GRY : "", EP, MOD, RSN, CLR ? OF : "");
+  if(resume_flag) {
+    fprintf(BN, "Session resumed.\n");
+    print_resume_summary(BN);
+  }
   if(!one) {
     char *gcmd = greeting_commands();
     fprintf(BN, "%s%s%s\n", CLR ? GRY : "", gcmd, CLR ? OF : "");

@@ -179,7 +179,7 @@ return {count = #lines, lines = lines}
 
 ## Sessions
 
-`.soloua_sess.json` in the working directory holds the current session: session ID, name, model parameters, full message history, token usage, compaction state, codemode store, and tool schema. Each session is mirrored to `.soloua_sessions/<session_id>.json` for `/resume` and `/fork`. Startup always begins a fresh session; `-r/--resume` or `/resume` restores one explicitly. The files contain the full conversation and may include secrets and are excluded by `.gitignore`; they must not be committed, and two Soloua processes should not run concurrently in the same directory.
+`.soloua_sess.json` in the working directory holds the current session: session ID, name, model parameters, full message history, token usage, compaction state, codemode store, and tool schema. Each session is mirrored to `.soloua_sessions/<session_id>.json` for `/resume` and `/fork`. Startup always begins a fresh session; `-r/--resume` or `/resume` restores one explicitly and prints the last user prompt and assistant response. The files contain the full conversation and may include secrets and are excluded by `.gitignore`; they must not be committed, and two Soloua processes should not run concurrently in the same directory.
 
 ## Tests and Troubleshooting
 

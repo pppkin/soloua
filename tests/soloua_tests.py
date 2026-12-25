@@ -399,6 +399,17 @@ def test_startup_does_not_auto_resume():
           any("flag task" in (m.get("content") or "") for m in msgs4 if isinstance(m.get("content"), str)),
           "--resume carries prior messages into the task", str(msgs4)[-400:])
 
+    # Interactive --resume prints the same session summary as manual /resume.
+    srv6 = Server([])
+    r6 = run(None, args=["-r"], server=srv6, workdir=d, input_text="/quit\n")
+    srv6.close()
+    check(r6["rc"] == 0, "-r interactive exits 0", r6)
+    contains(r6["out"], "Session resumed.", "-r prints session resumed notice")
+    contains(r6["out"], "last user:", "-r prints last user label")
+    contains(r6["out"], "flag task", "-r prints last user prompt")
+    contains(r6["out"], "last assistant:", "-r prints last assistant label")
+    contains(r6["out"], "flag answer", "-r prints last response")
+
     srv5 = Server([])
     missing = run(None, args=["--resume", "-p", "x"], server=srv5, workdir=make_workdir())
     srv5.close()
