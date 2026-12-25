@@ -45,6 +45,80 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _sse(self, msg, usage):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+        def chunk(delta, finish=None, u=None):
+            o = {"id": "mock-stream", "object": "chat.completion.chunk",
+                 "model": "mock/model",
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            if u is not None:
+                o["usage"] = u
+            self.wfile.write(("data: " + json.dumps(o) + "\n\n").encode())
+            self.wfile.flush()
+
+        chunk({"role": "assistant"})
+        for field in ("reasoning", "reasoning_content"):
+            val = msg.get(field)
+            if isinstance(val, str) and val:
+                mid = len(val) // 2
+                for piece in (val[:mid], val[mid:]):
+                    if piece:
+                        chunk({field: piece})
+        co = msg.get("content")
+        if isinstance(co, str) and co:
+            mid = max(1, len(co) // 2)
+            for piece in (co[:mid], co[mid:]):
+                if piece:
+                    chunk({"content": piece})
+        elif co is not None:
+            chunk({"content": co})
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list):
+            for idx, tc in enumerate(tcs):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                first = {"index": idx}
+                if tc.get("id") is not None:
+                    first["id"] = tc["id"]
+                if tc.get("type") is not None:
+                    first["type"] = tc["type"]
+                fd = {}
+                if fn.get("name") is not None:
+                    fd["name"] = fn["name"]
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    if args:
+                        mid = max(1, len(args) // 2)
+                        fd["arguments"] = args[:mid]
+                        first["function"] = fd
+                        chunk({"tool_calls": [first]})
+                        rest = args[mid:]
+                        if rest:
+                            chunk({"tool_calls": [{"index": idx,
+                                                    "function": {"arguments": rest}}]})
+                    else:
+                        first["function"] = fd
+                        chunk({"tool_calls": [first]})
+                elif isinstance(args, (dict, list)):
+                    fd["arguments"] = json.dumps(args)
+                    first["function"] = fd
+                    chunk({"tool_calls": [first]})
+                elif args is not None:
+                    fd["arguments"] = args
+                    first["function"] = fd
+                    chunk({"tool_calls": [first]})
+                else:
+                    first["function"] = fd
+                    chunk({"tool_calls": [first]})
+        chunk({}, finish="stop", u=usage)
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
     def do_GET(self):
         if self.path.endswith("/models"):
             if self.server.models_status != 200:
@@ -72,17 +146,21 @@ class Handler(BaseHTTPRequestHandler):
             msg = self.server.responses[i]
         else:
             msg = {"role": "assistant", "content": "done"}
+        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        if obj.get("stream") is True and not self.server.force_json:
+            self._sse(msg, usage)
+            return
         self._send(200, {
             "id": "mock-response",
             "model": "mock/model",
             "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            "usage": usage,
         })
 
 
 class Server:
     def __init__(self, responses=None, models=None, models_status=200, models_error="models unavailable",
-                 post_status=200, post_error="chat unavailable"):
+                 post_status=200, post_error="chat unavailable", force_json=False):
         self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.responses = responses or []
         self.httpd.models = models if models is not None else [{"id": "mock/model"}, {"id": "mock/other"}]
@@ -90,6 +168,7 @@ class Server:
         self.httpd.models_error = models_error
         self.httpd.post_status = post_status
         self.httpd.post_error = post_error
+        self.httpd.force_json = force_json
         self.httpd.requests = []
         self.httpd.post_headers = []
         self.httpd.index = 0
@@ -224,7 +303,7 @@ def cm(code, **kw):
     return r
 
 
-def run_pty(input_bytes, timeout=10, server=None, workdir=None, files=None):
+def run_pty(input_bytes, timeout=10, server=None, workdir=None, files=None, env=None):
     d = workdir or make_workdir(files)
     scratch = tempfile.mkdtemp(prefix="soloua-test-tmp-")
     TMP_ROOTS.append(scratch)
@@ -236,6 +315,12 @@ def run_pty(input_bytes, timeout=10, server=None, workdir=None, files=None):
                              else "http://127.0.0.1:1/api")
     e["SOLOUA_API_KEY"] = "test"
     e["TERM"] = "xterm"
+    if env:
+        for k, v in env.items():
+            if v is None:
+                e.pop(k, None)
+            else:
+                e[k] = v
     master, slave = pty.openpty()
     p = subprocess.Popen([BIN], cwd=d, env=e, stdin=slave, stdout=slave, stderr=slave,
                          close_fds=True)
@@ -273,7 +358,7 @@ def run_pty(input_bytes, timeout=10, server=None, workdir=None, files=None):
         os.close(master)
     except OSError:
         pass
-    return {"out": out.decode(errors="replace"), "rc": rc}
+    return {"out": out.decode(errors="replace"), "rc": rc, "scratch": scratch}
 
 
 def session(r):
@@ -313,7 +398,9 @@ def test_schemas_and_provider():
     check(names == ["read", "write", "edit", "bash", "grep", "find", "ls", "define_tool", "codemode"],
           "all built-in tools declared to model", str(names))
     check(req.get("tool_choice") == "auto", "tool_choice auto")
-    check(req.get("stream") is False, "stream false")
+    check(req.get("stream") is True, "stream true by default")
+    check((req.get("stream_options") or {}).get("include_usage") is True,
+          "stream asks for usage", str(req.get("stream_options")))
     check("codemode_store" not in req, "session store is not sent to provider")
     check("Agent Soloua ready" in r["err"], "non-interactive banner goes to stderr")
     contains(r["out"], "hello", "assistant content printed")
@@ -321,6 +408,79 @@ def test_schemas_and_provider():
     contains(sysmsg, "soloua -c schema", "system prompt advertises config schema")
     contains(sysmsg, "/config", "system prompt advertises /config")
     contains(sysmsg, "config-file edits apply on restart", "system prompt explains config reload behavior")
+
+
+def test_streaming_and_fallback():
+    # Streaming is the default: SSE deltas are merged into one message, tool call
+    # arguments arrive in fragments, and usage comes from the final chunk.
+    srv = Server([
+        tool_call("bash", {"command": "echo streamed"}, "sc1"),
+        {"role": "assistant", "reasoning_content": "stream reason", "content": "stream done"},
+    ])
+    r = run(None, server=srv)
+    srv.close()
+    check(r["rc"] == 0, "streaming turn exits 0", r)
+    check(r["requests"][0].get("stream") is True, "request enables stream")
+    check((r["requests"][0].get("stream_options") or {}).get("include_usage") is True,
+          "stream requests usage", str(r["requests"][0].get("stream_options")))
+    contains(last_tool(r), "streamed", "fragmented tool arguments are reassembled")
+    contains(r["out"], "stream done", "streamed content is printed")
+    contains(r["out"], "--- tool use(1): bash\n--- Reasoning(13): stream reason\n",
+             "streamed status renders tool use and reasoning on two lines")
+    check(session(r).get("usage", {}).get("total_tokens") == 30,
+          "streamed usage is accumulated", str(session(r).get("usage")))
+
+    # A server that ignores stream and returns plain JSON still works.
+    srv2 = Server([{"role": "assistant", "content": "json fallback"}], force_json=True)
+    r2 = run(None, server=srv2)
+    srv2.close()
+    check(r2["rc"] == 0, "JSON fallback exits 0", r2)
+    check(r2["requests"][0].get("stream") is True, "fallback request still asks for stream")
+    contains(r2["out"], "json fallback", "JSON fallback prints response")
+
+    # /stream switches back to one JSON response and omits stream_options.
+    srv3 = Server([{"role": "assistant", "content": "no stream"}])
+    r3 = run(None, args=[], server=srv3,
+             input_text="/stream\n/stream off\ngo\n/stream\n/quit\n")
+    srv3.close()
+    contains(r3["out"], "stream = true", "/stream reports default on")
+    contains(r3["out"], "stream = false", "/stream off switches off")
+    check(r3["requests"][0].get("stream") is False, "/stream off disables stream")
+    check("stream_options" not in r3["requests"][0], "/stream off omits stream_options")
+    contains(r3["out"], "no stream", "non-stream response is printed")
+
+    # An SSE error event is reported as a provider error.
+    class StreamError(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(n)
+            body = b'data: {"error":{"message":"upstream exploded"}}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = HTTPServer(("127.0.0.1", 0), StreamError)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    scratch = tempfile.mkdtemp(prefix="soloua-test-tmp-")
+    TMP_ROOTS.append(scratch)
+    e = os.environ.copy()
+    e.update({"SOLOUA_ENDPOINT": f"http://127.0.0.1:{port}/api", "SOLOUA_API_KEY": "test",
+              "NO_COLOR": "1", "SOLOUA_TMPDIR": scratch,
+              "SOLOUA_CONFIG": os.path.join(scratch, "no-such-config")})
+    try:
+        p = subprocess.run([BIN, "-p", "go"], cwd=make_workdir(), env=e,
+                           capture_output=True, text=True, timeout=20)
+        check(p.returncode == 1, "stream error exits 1", str(p.returncode))
+        contains(p.stdout, "upstream exploded", "stream error event is surfaced")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_client_identity_headers():
@@ -503,12 +663,14 @@ cut_at = 0.5
 tmpdir = {cfg_tmp}
 shell = /bin/sh
 no_color = true
+stream = false
 """)
     unset = {k: None for k in [
         "SOLOUA_ENDPOINT", "SOLOUA_API_KEY", "SOLOUA_MODEL", "SOLOUA_REASON",
         "SOLOUA_TEMP", "SOLOUA_TIMEOUT", "SOLOUA_SYSPROMPT", "SOLOUA_TMPDIR",
         "SOLOUA_USER_AGENT", "SOLOUA_SESSION_HEADER", "SOLOUA_CONTEXT_WINDOW",
-        "SOLOUA_RESERVE_TOKENS", "SOLOUA_CUT_AT", "SOLOUA_SHELL",
+        "SOLOUA_RESERVE_TOKENS", "SOLOUA_CUT_AT", "SOLOUA_SHELL", "SOLOUA_VERBOSE",
+        "SOLOUA_STREAM",
     ]}
     unset["SOLOUA_CONFIG"] = cfg
     r = run(None, server=srv, workdir=d, env=unset)
@@ -519,6 +681,8 @@ no_color = true
     check(req.get("reasoning_effort") == "medium", "config sets reasoning_effort",
           str(req.get("reasoning_effort")))
     check(req.get("temperature") == 0.25, "config sets temperature", str(req.get("temperature")))
+    check(req.get("stream") is False, "config sets stream", str(req.get("stream")))
+    check("stream_options" not in req, "stream false omits stream_options", str(req))
     check(req["messages"][0].get("content") == "CFG_SYSTEM_PROMPT", "config sets system_prompt",
           str(req["messages"][0].get("content"))[:80])
     h = r["server"].post_headers[0]
@@ -550,7 +714,8 @@ def test_config_self_description():
     r = run(None, args=["-c", "schema"], server=srv, env={"SOLOUA_CONFIG": cfg})
     keys = ["endpoint", "api_key", "model", "reasoning_effort", "temperature", "timeout",
             "system_prompt", "tmpdir", "user_agent", "session_header", "shell", "no_color",
-            "context_window", "reserve_tokens", "cut_at"]
+            "reasoning_color", "tool_color", "context_window", "reserve_tokens", "cut_at",
+            "verbose", "stream"]
     check(r["rc"] == 0, "config schema exits 0", r)
     contains(r["out"], "Format: one key = value per line", "schema describes file format")
     contains(r["out"], "$SOLOUA_CONFIG", "schema shows SOLOUA_CONFIG lookup")
@@ -559,7 +724,8 @@ def test_config_self_description():
     contains(r["out"], "defaults < config file < environment", "schema shows precedence")
     for key in keys:
         check(("\n  %s " % key) in ("\n" + r["out"]), "schema lists %s" % key)
-    for env in ["SOLOUA_ENDPOINT", "SOLOUA_API_KEY", "SOLOUA_TEMP", "SOLOUA_CUT_AT", "NO_COLOR"]:
+    for env in ["SOLOUA_ENDPOINT", "SOLOUA_API_KEY", "SOLOUA_TEMP", "SOLOUA_CUT_AT", "NO_COLOR",
+                "SOLOUA_REASONING_COLOR", "SOLOUA_TOOL_COLOR", "SOLOUA_VERBOSE", "SOLOUA_STREAM"]:
         contains(r["out"], env, "schema lists environment %s" % env)
 
     # config init is the single source for the checked-in template.
@@ -959,7 +1125,7 @@ def test_tool_call_display():
         tool_call("bash", {"command": "echo display-marker"}, "call_secret_id"),
         {"role": "assistant", "content": "done"},
     ])
-    r = run(None, server=srv)
+    r = run(None, server=srv, env={"SOLOUA_VERBOSE": "1"})
     srv.close()
     contains(r["out"], "--- bash: echo display-marker", "bash call displays toolname: command")
     check("call_secret_id" not in r["out"], "bash call display omits call_id", r["out"])
@@ -968,10 +1134,187 @@ def test_tool_call_display():
         tool_call("read", {"path": "a.txt"}, "call_read_id"),
         {"role": "assistant", "content": "done"},
     ])
-    r2 = run(None, server=srv2, files={"a.txt": "hello"})
+    r2 = run(None, server=srv2, files={"a.txt": "hello"}, env={"SOLOUA_VERBOSE": "1"})
     srv2.close()
     contains(r2["out"], '--- read: {"path":"a.txt"}', "other tools display toolname: arguments")
     check("call_read_id" not in r2["out"], "other call display omits call_id", r2["out"])
+
+
+def test_verbose_and_minimal_modes():
+    # Compact mode merges consecutive tool calls and truncates whole-block reasoning.
+    srv = Server([
+        {"role": "assistant", "content": "verbose done",
+         "reasoning": "r" * 100 + "TAIL"},
+    ])
+    r = run(None, args=[], server=srv,
+            input_text="/verbose\n/verbose on\ngo\n/verbose off\n/verbose\n/quit\n")
+    srv.close()
+    check(r["rc"] == 0, "verbose REPL exits 0", r)
+    contains(r["out"], "verbose = false\n", "/verbose reports default compact mode")
+    check(r["out"].find("verbose = false") < r["out"].find("verbose = true"),
+          "default verbose is off before /verbose on", r["out"])
+    contains(r["out"], "verbose = true", "/verbose on switches to verbose mode")
+    contains(r["out"], "--- reasoning start ---", "verbose mode keeps reasoning markers")
+    contains(r["out"], "TAIL", "verbose mode prints full reasoning")
+    # A fresh run with no /verbose command uses the compact default.
+    first = multiple_tool_calls([
+        ("bash", {"command": "true"}),
+        ("bash", {"command": "true"}),
+        ("read", {"path": "a.txt"}),
+        ("read", {"path": "a.txt"}),
+        ("bash", {"command": "true"}),
+    ])
+    first["reasoning"] = "r" * 100 + "TAIL"
+    srv2 = Server([
+        first,
+        tool_call("bash", {"command": "true"}, "c-round"),
+        tool_call("read", {"path": "a.txt"}, "c-round2"),
+        {"role": "assistant", "content": "minimal done"},
+    ])
+    r2 = run(None, args=[], server=srv2, files={"a.txt": "hello"},
+             env={"COLUMNS": "240"}, input_text="go\n/quit\n")
+    srv2.close()
+    out2 = r2["out"]
+    check("--- reasoning start ---" not in out2, "minimal mode omits reasoning markers", out2)
+    contains(out2, "--- tool use(7): bash, bash, read, read, bash, bash, read\n"
+                   "--- Reasoning(104): " + "r" * 100 + "TAIL\n",
+             "minimal mode shows merged tool names and reasoning on two lines")
+    check('{"path"' not in out2 and "--- bash:" not in out2,
+          "minimal mode omits tool arguments", out2)
+    check("...requesting..." not in out2, "minimal mode omits request spinner", out2)
+    check(out2.count("tool use(7):") == 1, "tool status line prints once", out2)
+    # Config key also selects compact mode.
+    srv3 = Server([
+        tool_call("bash", {"command": "true"}),
+        {"role": "assistant", "content": "cfg minimal"},
+    ])
+    cfg = os.path.join(r2["dir"], "verbose.conf")
+    with open(cfg, "w") as f:
+        f.write("endpoint = http://127.0.0.1:%d/api\n"
+                "api_key = test\n"
+                "verbose = true\n" % srv3.port)
+    r3 = run(None, args=["-p", "go"], server=srv3, workdir=r2["dir"],
+             env={"SOLOUA_CONFIG": cfg, "SOLOUA_ENDPOINT": None, "SOLOUA_API_KEY": None})
+    srv3.close()
+    check(r3["rc"] == 0, "config verbose run exits 0", r3)
+    contains(r3["out"], "--- bash: true\n", "config verbose true selects detailed mode")
+    check("tool use(" not in r3["out"], "config verbose true disables compact status", r3["out"])
+    srv4 = Server([])
+    r4 = run(None, args=[], server=srv4,
+             input_text="/minimal\n/verbose\n/verbose off\n/verbose\n/quit\n")
+    srv4.close()
+    contains(r4["out"], "unknown command: /minimal", "/minimal command is removed")
+    contains(r4["out"], "verbose = false", "/verbose no-arg reports compact state")
+    check(r4["out"].count("unknown command: /minimal") == 1,
+          "/minimal is not a hidden alias", r4["out"])
+
+
+def test_compact_status_resets_and_truncates():
+    srv = Server([
+        {"role": "assistant", "reasoning": "first thought",
+         "tool_calls": [{"id": "s1", "type": "function",
+                         "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}}]},
+        {"role": "assistant", "content": "answer one",
+         "tool_calls": [{"id": "s2", "type": "function",
+                         "function": {"name": "read", "arguments": "{\"path\":\"a.txt\"}"}}]},
+        {"role": "assistant", "reasoning": "second thought", "content": "answer two"},
+    ])
+    r = run(None, args=[], server=srv, files={"a.txt": "hello"},
+            input_text="/verbose off\ngo\n/quit\n")
+    srv.close()
+    out = r["out"]
+    contains(out, "--- tool use(1): bash\n--- Reasoning(13): first thought\n",
+             "first status block lists tool use and reasoning")
+    contains(out, "answer one\n", "user-facing content follows the committed status block")
+    contains(out, "--- tool use(1): read\n--- Reasoning(14): second thought\n",
+             "status counters reset after user-facing content")
+    check(out.count("tool use(") == 2 and "tool use(2)" not in out,
+          "status lines do not merge across content", out)
+
+    # Status lines are clipped to the terminal width with an ellipsis.
+    first = multiple_tool_calls([("bash", {"command": "true"}), ("bash", {"command": "true"}),
+                                 ("read", {"path": "a.txt"}), ("write", {"path": "b.txt", "content": "x"}),
+                                 ("ls", {"path": "."})])
+    first["reasoning"] = "wide reasoning " * 10
+    srv2 = Server([first, {"role": "assistant", "content": "clipped"}])
+    r2 = run(None, args=[], server=srv2, files={"a.txt": "hello"},
+             env={"COLUMNS": "40"}, input_text="/verbose off\ngo\n/quit\n")
+    srv2.close()
+    tlines = [ln for ln in r2["out"].splitlines() if ln.startswith("--- tool use(5):")]
+    rlines = [ln for ln in r2["out"].splitlines() if ln.startswith("--- Reasoning(150):")]
+    check(len(tlines) == 1 and len(rlines) == 1, "truncated status lines appear once", r2["out"])
+    check(tlines[0].endswith("...") and len(tlines[0]) <= 39,
+          "tool status line is clipped to terminal width", repr(tlines))
+    check(rlines[0].endswith("...") and len(rlines[0]) <= 39,
+          "reasoning status line is clipped to terminal width", repr(rlines))
+
+    # Narrow terminals keep each status line on one physical line.
+    srv3 = Server([
+        {"role": "assistant", "reasoning": "tiny thought",
+         "tool_calls": [{"id": "n1", "type": "function",
+                         "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}}]},
+        {"role": "assistant", "content": "narrow"},
+    ])
+    r3 = run(None, args=[], server=srv3, env={"COLUMNS": "40"},
+             input_text="/verbose off\ngo\n/quit\n")
+    srv3.close()
+    narrow = [ln for ln in r3["out"].splitlines()
+              if ln.startswith("--- ") and "turn:" not in ln]
+    check(len(narrow) == 2 and all(len(ln) <= 39 for ln in narrow),
+          "narrow terminal status lines fit in 39 columns", repr(narrow))
+    contains(r3["out"], "--- tool use(1): bash\n", "narrow status keeps tool count")
+
+    # Extreme narrow widths still stay on one line of at most width-1 columns.
+    srv4 = Server([
+        {"role": "assistant", "reasoning": "tiny thought",
+         "tool_calls": [{"id": "n2", "type": "function",
+                         "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}}]},
+        {"role": "assistant", "content": "tiny"},
+    ])
+    r4 = run(None, args=[], server=srv4, env={"COLUMNS": "12"},
+             input_text="/verbose off\ngo\n/quit\n")
+    srv4.close()
+    tiny = [ln for ln in r4["out"].splitlines()
+            if ln.startswith("--- ") and "turn:" not in ln]
+    check(len(tiny) == 2 and all(len(ln) <= 11 for ln in tiny),
+          "extreme narrow terminal status lines are clipped to 11 columns", repr(tiny))
+
+
+def test_status_colors_and_config():
+    srv = Server([
+        {"role": "assistant", "reasoning": "why",
+         "tool_calls": [{"id": "col1", "type": "function",
+                         "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}}]},
+        {"role": "assistant", "content": "colored"},
+    ])
+    r = run_pty(b"go\n/quit\n", server=srv,
+                env={"NO_COLOR": None, "COLUMNS": "200"})
+    srv.close()
+    contains(r["out"], "\x1b[38;5;4m--- tool use(1): bash\x1b[0m",
+             "tool use status line uses blue ANSI index 4")
+    contains(r["out"], "\x1b[38;5;2m--- Reasoning(3): why\x1b[0m",
+             "reasoning status line uses green ANSI index 2")
+
+    srv2 = Server([
+        tool_call("bash", {"command": "true"}, "col2"),
+        {"role": "assistant", "content": "custom"},
+    ])
+    cfg = os.path.join(r["scratch"], "colors.conf")
+    with open(cfg, "w") as f:
+        f.write("reasoning_color = 9\ntool_color = 13\n")
+    r2 = run_pty(b"go\n/quit\n", server=srv2,
+                 env={"NO_COLOR": None, "COLUMNS": "200", "SOLOUA_CONFIG": cfg})
+    srv2.close()
+    contains(r2["out"], "\x1b[38;5;13m--- tool use(1): bash\x1b[0m",
+             "config tool_color overrides ANSI color index")
+    srv3 = Server([
+        {"role": "assistant", "reasoning": "why", "content": "done"},
+    ])
+    r3 = run_pty(b"go\n/quit\n", server=srv3,
+                 env={"NO_COLOR": None, "COLUMNS": "200", "SOLOUA_CONFIG": cfg})
+    srv3.close()
+    contains(r3["out"], "\x1b[38;5;9m--- Reasoning(3): why\x1b[0m",
+             "config reasoning_color overrides ANSI color index")
 
 
 def test_skills_discovery_and_invocation():
@@ -1021,7 +1364,7 @@ def test_mcp_stdio_tools():
         tool_call("codemode", {"code": 'local r = tools.mcp__mock__echo({text="lua"}); return r'}, "m3"),
         {"role": "assistant", "content": "mcp done"},
     ])
-    r = run(None, server=srv, workdir=d)
+    r = run(None, server=srv, workdir=d, env={"SOLOUA_VERBOSE": "1"})
     srv.close()
     check(r["rc"] == 0, "MCP turn exits 0", r)
     names = [t["function"]["name"] for t in r["requests"][0].get("tools", [])]
@@ -3139,7 +3482,8 @@ def test_malformed_tool_call_shapes():
 
     arrarg = {"role": "assistant", "content": None, "tool_calls": [
         {"id": "x4", "type": "function", "function": {"name": "bash", "arguments": "[]"}}]}
-    r = run([arrarg, tool_call("bash", {}), {"role": "assistant", "content": "ok"}])
+    r = run([arrarg, tool_call("bash", {}), {"role": "assistant", "content": "ok"}],
+            env={"SOLOUA_VERBOSE": "1"})
     msgs = tool_messages(r)
     contains(msgs[0], "not a valid JSON object", "array tool arguments report error")
     contains(msgs[1], '"command" is required', "bash without command reports error")
@@ -3153,6 +3497,8 @@ def test_config_and_runtime_error_edges():
         f.write(b"endpoint = http://127.0.0.1:1/api\n"
                 b"timeout = abc\n"
                 b"no_color = maybe\n"
+                b"reasoning_color = 256\n"
+                b"tool_color = abc\n"
                 b"context_window = 12x\n"
                 b"context_window = 0\n"
                 b"reserve_tokens = -5\n"
@@ -3168,7 +3514,9 @@ def test_config_and_runtime_error_edges():
     r = run(None, args=["-c", "show"], server=srv, env={"SOLOUA_CONFIG": cfg})
     srv.close()
     check(r["rc"] == 0, "invalid config values still allow startup", r)
-    for needle in ["invalid timeout", "invalid no_color", "invalid context_window \"12x\"",
+    for needle in ["invalid timeout", "invalid no_color",
+                   'invalid reasoning_color "256"', 'invalid tool_color "abc"',
+                   "invalid context_window \"12x\"",
                    "invalid context_window \"0\"", "invalid reserve_tokens",
                    'invalid cut_at "0"', 'invalid cut_at "1.5"',
                    "invalid user_agent", "invalid session_header",
@@ -3242,6 +3590,7 @@ def test_config_and_runtime_error_edges():
 def main():
     tests = [
         test_schemas_and_provider,
+        test_streaming_and_fallback,
         test_client_identity_headers,
         test_startup_does_not_auto_resume,
         test_empty_sessions_not_archived_or_listed,
@@ -3262,6 +3611,9 @@ def main():
         test_usage_and_session_management,
         test_tool_shell_scrubs_sensitive_env,
         test_tool_call_display,
+        test_verbose_and_minimal_modes,
+        test_compact_status_resets_and_truncates,
+        test_status_colors_and_config,
         test_skills_discovery_and_invocation,
         test_plugins_hooks_and_abi,
         test_plugin_discovery_override,

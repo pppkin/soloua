@@ -19,7 +19,7 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 
 - Single C99 binary linked against `libcurl`, `json-c`, `readline`, and `LuaJIT`; no framework, runtime dependency manager, or daemon.
 - readline REPL with slash commands and Tab completion; `-p/--prompt` runs one task and exits.
-- OpenAI-compatible chat-completions provider; one session per working directory.
+- OpenAI-compatible chat-completions provider with SSE streaming by default (plain JSON responses still accepted); one session per working directory.
 - Built-in tools: `read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`; `read` also attaches images (JPEG, non-animated PNG, GIF, WebP, BMP detected by content).
 - Agent Skills (`SKILL.md`), MCP servers (stdio and Streamable HTTP), and local C ABI hook plugins (`user_prompt`, `pre_tool`, `post_tool`, `turn_end`).
 - `define_tool` custom LuaJIT tools persisted in project or global `tools.json`.
@@ -101,6 +101,10 @@ Settings are read from a line-oriented `key = value` file at `$SOLOUA_CONFIG`, e
 | `cut_at` | `SOLOUA_CUT_AT` | `1.0` |
 | `shell` | `SOLOUA_SHELL` | automatic |
 | `no_color` | `NO_COLOR` | `false` |
+| `reasoning_color` | `SOLOUA_REASONING_COLOR` | `2` |
+| `tool_color` | `SOLOUA_TOOL_COLOR` | `4` |
+| `verbose` | `SOLOUA_VERBOSE` | `false` |
+| `stream` | `SOLOUA_STREAM` | `true` |
 
 Additional variables: `SOLOUA_CONFIG` (config file path), `SOLOUA_MCP_CONFIG` (extra MCP config loaded last), `TMPDIR` and `SHELL` (fallbacks). Full semantics, precedence, and session-file interaction are documented in [`docs/config.md`](docs/config.md); the parser and schema table live in [`main.c`](main.c).
 
@@ -114,6 +118,8 @@ The session ID (UUID) is stored in `.soloua_sess.json` and sent as the `session_
 | `/clear`, `/new [name]`, `/resume [id\|name]`, `/fork [name]` | Reset conversation or manage sessions |
 | `/export [path]`, `/name [name]`, `/usage` | Export (HTML/MD/JSON), name, and token usage |
 | `/model [id]`, `/reasoning [level]`, `/temperature [v]` | Inspect or change model parameters |
+| `/verbose [on\|off]` | Toggle detailed vs compact output |
+| `/stream [on\|off]` | Toggle SSE streaming vs one JSON response |
 | `/endpoint [url]`, `/api_key [key]` | Inspect or change provider endpoint and key (never echoed) |
 | `/compact`, `/context` | Deterministic compaction and context budget state |
 | `/skills`, `/mcp`, `/plugins` | List discovered skills, MCP servers, and hook plugins |
@@ -121,7 +127,7 @@ The session ID (UUID) is stored in `.soloua_sess.json` and sent as the `session_
 | `/models`, `/config [path\|schema\|show\|init]` | List endpoint models; config introspection |
 | `!command` | Local shell command, bypassing the model |
 
-A trailing backslash continues input on the next line. Tab completion covers commands, built-in command arguments, model IDs, and archived session IDs. A leading space bypasses readline history. Ctrl-C never terminates the agent: it kills a running command's process group, abandons a pending API request, or clears the current input line.
+Responses stream over SSE by default (`stream = true`, requesting `stream_options.include_usage`); content and reasoning print as tokens arrive, tool-call argument deltas are reassembled, and a provider that returns plain JSON is handled transparently. `/stream off`, `stream = false`, or `SOLOUA_STREAM=0` selects a single JSON response. Verbose mode (`/verbose on`, `verbose = true`, or `SOLOUA_VERBOSE=1`) prints full reasoning and detailed tool-call previews. Compact mode (the default; `/verbose off`, `verbose = false`, or `SOLOUA_VERBOSE=0`) replaces detailed previews with two live status lines that refresh in place during streaming: `--- tool use(3): bash, read, edit...` and `--- Reasoning(5k): ...tail...` (reasoning counts characters). Tool use is blue (ANSI 256-color index 4) and reasoning is green (index 2); `tool_color` and `reasoning_color` override the indices, and `no_color` disables all ANSI styling. Each line is clipped to the detected terminal width (or 120 columns when the width is unknown) so it never wraps; tool names keep the leading entries and reasoning keeps the latest text, both ending with `...` when clipped. Counters accumulate across consecutive reasoning and tool rounds, then commit above and reset when user-facing content or a tool error appears. A trailing backslash continues input on the next line. Tab completion covers commands, built-in command arguments, model IDs, and archived session IDs. A leading space bypasses readline history. Ctrl-C never terminates the agent: it kills a running command's process group, abandons a pending API request, or clears the current input line.
 
 ## Skills
 

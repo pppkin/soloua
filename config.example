@@ -59,6 +59,22 @@ shell =
 # Environment variable: NO_COLOR
 no_color = false
 
+# ANSI 256-color index (0..255) for reasoning text in compact status
+# Environment variable: SOLOUA_REASONING_COLOR
+reasoning_color = 2
+
+# ANSI 256-color index (0..255) for tool use text in compact status
+# Environment variable: SOLOUA_TOOL_COLOR
+tool_color = 4
+
+# Detailed progress output; false (default) selects compact reasoning and tool-call lines
+# Environment variable: SOLOUA_VERBOSE
+verbose = false
+
+# Request SSE streaming from chat/completions; false uses one JSON response
+# Environment variable: SOLOUA_STREAM
+stream = true
+
 # Model context window tokens, k/m suffixes, or auto (reads /models, fallback 128000)
 # Environment variable: SOLOUA_CONTEXT_WINDOW
 context_window = auto

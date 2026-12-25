@@ -1,6 +1,6 @@
 # Soloua configuration reference
 
-Soloua reads one line-oriented configuration file at startup. Environment variables override the file. Slash commands such as `/model`, `/reasoning`, `/temperature`, `/endpoint`, and `/api_key` then change the current process/session.
+Soloua reads one line-oriented configuration file at startup. Environment variables override the file. Slash commands such as `/model`, `/reasoning`, `/temperature`, `/endpoint`, `/api_key`, `/verbose`, and `/stream` then change the current process/session.
 
 ## Config file location
 
@@ -57,6 +57,10 @@ Malformed lines, invalid values, and unknown keys print a diagnostic to stderr a
 | `cut_at` | `SOLOUA_CUT_AT` | `1.0` | Compaction trigger ratio; must satisfy `0 < cut_at <= 1` |
 | `shell` | `SOLOUA_SHELL` | automatic | Executable path used by the `bash` tool; validated as executable. If unset: `/bin/bash`, then `$SHELL`, then `/bin/sh` |
 | `no_color` | `NO_COLOR` | `false` | Boolean (`true/false/yes/no/on/off/1/0`). Any non-empty `NO_COLOR` variable forces color off |
+| `reasoning_color` | `SOLOUA_REASONING_COLOR` | `2` | ANSI 256-color index (`0..255`) for the compact reasoning status line; `2` is green. Ignored when color is disabled |
+| `tool_color` | `SOLOUA_TOOL_COLOR` | `4` | ANSI 256-color index (`0..255`) for the compact tool use status line; `4` is blue. Ignored when color is disabled |
+| `verbose` | `SOLOUA_VERBOSE` | `false` | Boolean (`true/false/yes/no/on/off/1/0`). Verbose prints full reasoning and detailed tool-call previews; false (default) selects compact mode: two live status lines (`--- tool use(N): name, name...` and `--- Reasoning(chars): ...tail...`) refresh in place while streaming, color tool use blue and reasoning green (configurable via `tool_color`/`reasoning_color`), are each clipped to the terminal width (120 columns fallback) with `...`, accumulate across consecutive reasoning/tool rounds, and commit then reset on user-facing content or a tool error (spinner hidden) |
+| `stream` | `SOLOUA_STREAM` | `true` | Boolean (`true/false/yes/no/on/off/1/0`). Request SSE streaming from `/chat/completions` with `stream_options.include_usage`; false sends one JSON request without stream options. Responses that arrive as plain JSON are still accepted when streaming is enabled |
 
 `TMPDIR` is used as the base for the default `tmpdir`; `SHELL` is a fallback shell only when `shell` is unset and `/bin/bash` is unavailable.
 
@@ -67,7 +71,7 @@ Malformed lines, invalid values, and unknown keys print a diagnostic to stderr a
 3. Environment overrides (`SOLOUA_*`, plus `NO_COLOR` / `TMPDIR` / `SHELL` behavior above).
 4. Explicitly resumed session file settings (`model`, `reasoning_effort`, `temperature`), when using `/resume` or `-r`/`--resume`. Startup never auto-resumes.
 
-When resuming explicitly, an explicit non-empty `model`, `reasoning_effort`, or `temperature` from the config file or environment at startup overrides the session file and is written back to it. Other settings are read from the file/environment and are not session state. `/model`, `/reasoning`, `/temperature`, `/endpoint`, and `/api_key` change the running session; `/endpoint` and `/api_key` do not touch the provider config file.
+When resuming explicitly, an explicit non-empty `model`, `reasoning_effort`, or `temperature` from the config file or environment at startup overrides the session file and is written back to it. Other settings are read from the file/environment and are not session state. `/model`, `/reasoning`, `/temperature`, `/endpoint`, and `/api_key` change the running session; `/endpoint` and `/api_key` do not touch the provider config file. `/verbose [on|off]` and `/stream [on|off]` change display/transport mode at runtime; they do not change the config file.
 
 `api_key` is stored in the config file if you put it there; do not commit it, and `chmod 600` the file is recommended. `config.example` is a copyable template with all keys.
 

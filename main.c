@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
 #include <getopt.h>
 #include <curl/curl.h>
 #include <readline/readline.h>
@@ -21,6 +22,7 @@
 char *TMP = 0;
 int TO = 120;
 int CLR = 1;
+static int TTY = 0;
 volatile sig_atomic_t IN = 0;
 json_object *SSN = 0;
 char SH[256] = "/bin/sh";
@@ -35,6 +37,10 @@ static SKILL *SKILLS = 0;
 static int NSKILL = 0, CSKILL = 0;
 static int QUIT = 0;
 static double TEMP = 0.7;
+static int VERBOSE = 0;
+static int STREAM = 1;
+static int REASONING_COLOR = 2;
+static int TOOL_COLOR = 4;
 
 #define DEFAULT_USER_AGENT "soloua/" SOLOUA_VERSION
 #define DEFAULT_SESSION_HEADER "x-opencode-session"
@@ -67,6 +73,7 @@ static int ci_hook(void) {
 
 static long long jll(json_object *o, const char *k);
 static void record_usage(json_object *u);
+static void print_reasoning(const char *rs);
 static void setstr(char **slot, const char *v) { free(*slot); *slot = xstrdup(v); }
 static void rtrim(char *s) { size_t n = strlen(s); while(n && isspace((unsigned char)s[n - 1])) s[--n] = 0; }
 static void oneline(char *dst, size_t n, const char *s, size_t max) {
@@ -145,7 +152,8 @@ static int parse_double_value(const char *s, double *out) {
 typedef enum {
   CK_ENDPOINT, CK_API_KEY, CK_MODEL, CK_REASONING, CK_TEMPERATURE,
   CK_TIMEOUT, CK_SYSTEM_PROMPT, CK_TMPDIR, CK_USER_AGENT,
-  CK_SESSION_HEADER, CK_SHELL, CK_NO_COLOR, CK_CONTEXT_WINDOW,
+  CK_SESSION_HEADER, CK_SHELL, CK_NO_COLOR, CK_REASONING_COLOR, CK_TOOL_COLOR,
+  CK_VERBOSE, CK_STREAM, CK_CONTEXT_WINDOW,
   CK_RESERVE_TOKENS, CK_CUT_AT, CFG_COUNT
 } CFG_KEY;
 
@@ -201,6 +209,14 @@ static const CFG_DEF CFGS[] = {
     "Shell executable for bash (empty auto-detects /bin/bash, $SHELL, /bin/sh)", 0 },
   { CK_NO_COLOR, "no_color", "NO_COLOR", "bool", "false",
     "Disable ANSI colors; any NO_COLOR environment variable forces off", CFG_ENV_PRESENCE },
+  { CK_REASONING_COLOR, "reasoning_color", "SOLOUA_REASONING_COLOR", "color", "2",
+    "ANSI 256-color index (0..255) for reasoning text in compact status", 0 },
+  { CK_TOOL_COLOR, "tool_color", "SOLOUA_TOOL_COLOR", "color", "4",
+    "ANSI 256-color index (0..255) for tool use text in compact status", 0 },
+  { CK_VERBOSE, "verbose", "SOLOUA_VERBOSE", "bool", "false",
+    "Detailed progress output; false (default) selects compact reasoning and tool-call lines", 0 },
+  { CK_STREAM, "stream", "SOLOUA_STREAM", "bool", "true",
+    "Request SSE streaming from chat/completions; false uses one JSON response", 0 },
   { CK_CONTEXT_WINDOW, "context_window", "SOLOUA_CONTEXT_WINDOW", "size|auto", "auto",
     "Model context window tokens, k/m suffixes, or auto (reads /models, fallback 128000)", 0 },
   { CK_RESERVE_TOKENS, "reserve_tokens", "SOLOUA_RESERVE_TOKENS", "size",
@@ -332,6 +348,35 @@ static int apply_numeric_setting(const CFG_DEF *def, int source, const char *whe
       int b = 0;
       if(parse_bool_value(val, &b)) { CFG_NO_COLOR = b; changed = 1; }
       else fprintf(stderr, "soloua: %s: invalid no_color \"%s\"\n", where, val);
+      break;
+    }
+    case CK_REASONING_COLOR:
+    case CK_TOOL_COLOR: {
+      char *end = 0;
+      long v;
+      errno = 0;
+      v = strtol(val, &end, 10);
+      while(end && (*end == ' ' || *end == '\t')) end++;
+      if(end == val || errno || (end && *end) || v < 0 || v > 255) {
+        fprintf(stderr, "soloua: %s: invalid %s \"%s\" (use 0..255)\n",
+                where, def->key, val);
+        break;
+      }
+      if(def->id == CK_REASONING_COLOR) REASONING_COLOR = (int)v;
+      else TOOL_COLOR = (int)v;
+      changed = 1;
+      break;
+    }
+    case CK_VERBOSE: {
+      int b = 1;
+      if(parse_bool_value(val, &b)) { VERBOSE = b; changed = 1; }
+      else fprintf(stderr, "soloua: %s: invalid verbose \"%s\"\n", where, val);
+      break;
+    }
+    case CK_STREAM: {
+      int b = 1;
+      if(parse_bool_value(val, &b)) { STREAM = b; changed = 1; }
+      else fprintf(stderr, "soloua: %s: invalid stream \"%s\"\n", where, val);
       break;
     }
     case CK_CONTEXT_WINDOW:
@@ -582,6 +627,10 @@ static void config_show_info(void) {
       case CK_SESSION_HEADER: val = SESS_HDR && *SESS_HDR ? SESS_HDR : "<disabled>"; break;
       case CK_SHELL: val = SH[0] ? SH : "<auto>"; break;
       case CK_NO_COLOR: val = CFG_NO_COLOR ? "true" : "false"; break;
+      case CK_REASONING_COLOR: snprintf(buf, sizeof buf, "%d", REASONING_COLOR); break;
+      case CK_TOOL_COLOR: snprintf(buf, sizeof buf, "%d", TOOL_COLOR); break;
+      case CK_VERBOSE: val = VERBOSE ? "true" : "false"; break;
+      case CK_STREAM: val = STREAM ? "true" : "false"; break;
       case CK_CONTEXT_WINDOW:
         if(CFG_CONTEXT_WINDOW > 0) snprintf(buf, sizeof buf, "%ld", CFG_CONTEXT_WINDOW);
         else snprintf(buf, sizeof buf, "auto");
@@ -599,6 +648,28 @@ static void config_show_info(void) {
 
 static size_t wcb(void *c, size_t s, size_t n, void *u) { ba((BUF *)u, c, s * n); return s * n; }
 
+static struct curl_slist *provider_headers(const char *accept) {
+  struct curl_slist *h = 0;
+  char a[4096];
+  h = curl_slist_append(h, "Content-Type: application/json");
+  snprintf(a, sizeof a, "Accept: %s", accept ? accept : "application/json");
+  h = curl_slist_append(h, a);
+  snprintf(a, sizeof a, "User-Agent: %s", (UA && *UA) ? UA : DEFAULT_USER_AGENT);
+  h = curl_slist_append(h, a);
+  if(SESS_HDR && *SESS_HDR && SSN) {
+    const char *sid = GS(SSN, "session_id");
+    if(sid && *sid) {
+      snprintf(a, sizeof a, "%s: %s", SESS_HDR, sid);
+      h = curl_slist_append(h, a);
+    }
+  }
+  if(KEY && *KEY) {
+    snprintf(a, sizeof a, "Authorization: Bearer %s", KEY);
+    h = curl_slist_append(h, a);
+  }
+  return h;
+}
+
 static void hc(const char *m, const char *p, const char *body, int w) {
   CURL *c;
   struct curl_slist *h = 0;
@@ -611,26 +682,7 @@ static void hc(const char *m, const char *p, const char *body, int w) {
   curl_global_init(CURL_GLOBAL_DEFAULT);
   c = curl_easy_init();
   snprintf(url, sizeof url, "%s%s", EP, p);
-  h = curl_slist_append(h, "Content-Type: application/json");
-  h = curl_slist_append(h, "Accept: application/json");
-  {
-    char a[1088];
-    snprintf(a, sizeof a, "User-Agent: %s", (UA && *UA) ? UA : DEFAULT_USER_AGENT);
-    h = curl_slist_append(h, a);
-  }
-  if(SESS_HDR && *SESS_HDR && SSN) {
-    const char *sid = GS(SSN, "session_id");
-    if(sid && *sid) {
-      char a[1280];
-      snprintf(a, sizeof a, "%s: %s", SESS_HDR, sid);
-      h = curl_slist_append(h, a);
-    }
-  }
-  if(KEY && *KEY) {
-    char a[4096];
-    snprintf(a, sizeof a, "Authorization: Bearer %s", KEY);
-    h = curl_slist_append(h, a);
-  }
+  h = provider_headers("application/json");
   if(c) {
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, m);
@@ -656,6 +708,122 @@ static void hc(const char *m, const char *p, const char *body, int w) {
   if(j) write_all(w, j, strlen(j));
   free(b.p);
   json_object_put(r);
+  if(c) curl_easy_cleanup(c);
+  if(h) curl_slist_free_all(h);
+  curl_global_cleanup();
+  close(w);
+  COV_DUMP();
+  _exit(0);
+}
+
+typedef struct {
+  long status;
+  char ctype[160];
+  int sent;
+  int w;
+} HRESP;
+
+static void stream_meta(int w, long status, const char *ctype, const char *err) {
+  json_object *o = json_object_new_object();
+  const char *j;
+  A(o, "status", N((int)status));
+  A(o, "content_type", S(ctype ? ctype : ""));
+  if(err && *err) A(o, "error", S(err));
+  j = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN);
+  if(j) { write_all(w, j, strlen(j)); write_all(w, "\n", 1); }
+  json_object_put(o);
+}
+
+static void stream_error_event(int w, const char *msg) {
+  json_object *o = json_object_new_object(), *e = json_object_new_object();
+  const char *j;
+  BUF b; bg(&b);
+  A(e, "message", S(msg ? msg : "stream error"));
+  A(o, "error", e);
+  j = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN);
+  if(j) {
+    bs(&b, "\ndata: ");
+    bs(&b, j);
+    bs(&b, "\n\n");
+    write_all(w, b.p, b.n);
+  }
+  bfree(&b);
+  json_object_put(o);
+}
+
+static size_t shdr(void *c, size_t s, size_t n, void *u) {
+  HRESP *h = u;
+  size_t len = s * n;
+  char line[512];
+  size_t k = len < sizeof line - 1 ? len : sizeof line - 1;
+  memcpy(line, c, k);
+  line[k] = 0;
+  if(!strncmp(line, "HTTP/", 5)) {
+    const char *sp = strchr(line, ' ');
+    h->status = sp ? strtol(sp + 1, 0, 10) : 0;
+    h->ctype[0] = 0;
+    h->sent = 0;
+  } else if(k > 13 && !strncasecmp(line, "Content-Type:", 13)) {
+    const char *v = line + 13;
+    size_t j = 0;
+    while(*v == ' ' || *v == '\t') v++;
+    while(*v && *v != '\r' && *v != '\n' && j + 1 < sizeof h->ctype) h->ctype[j++] = *v++;
+    h->ctype[j] = 0;
+  } else if(k && (line[0] == '\r' || line[0] == '\n')) {
+    if(!h->sent && !((h->status >= 100 && h->status < 200) ||
+                     (h->status >= 300 && h->status < 400))) {
+      stream_meta(h->w, h->status, h->ctype, "");
+      h->sent = 1;
+    }
+  }
+  return len;
+}
+
+static size_t sbody(void *c, size_t s, size_t n, void *u) {
+  HRESP *h = u;
+  size_t len = s * n;
+  if(h->sent && len) write_all(h->w, c, len);
+  return len;
+}
+
+static void hcs(const char *m, const char *p, const char *body, int w) {
+  CURL *c;
+  struct curl_slist *h = 0;
+  HRESP hs;
+  CURLcode e = CURLE_FAILED_INIT;
+  long sc = 0;
+  char url[4096];
+  memset(&hs, 0, sizeof hs);
+  hs.w = w;
+  curl_global_init(CURL_GLOBAL_DEFAULT);
+  c = curl_easy_init();
+  snprintf(url, sizeof url, "%s%s", EP, p);
+  h = provider_headers("text/event-stream, application/json");
+  if(c) {
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, m);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, shdr);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hs);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, sbody);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &hs);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 600L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    if(body && *body) {
+      curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+      curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
+    }
+    e = curl_easy_perform(c);
+    if(e == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &sc);
+  }
+  if(!hs.sent) {
+    char err[256] = "";
+    if(e != CURLE_OK) snprintf(err, sizeof err, "%s", curl_easy_strerror(e));
+    stream_meta(w, e == CURLE_OK ? (hs.status ? hs.status : sc) : 0, hs.ctype, err);
+  } else if(e != CURLE_OK && strstr(hs.ctype, "event-stream")) {
+    stream_error_event(w, curl_easy_strerror(e));
+  }
   if(c) curl_easy_cleanup(c);
   if(h) curl_slist_free_all(h);
   curl_global_cleanup();
@@ -704,6 +872,581 @@ static json_object *hq_to(const char *m, const char *p, const char *body, int ti
     A(r, "content", S(""));
   }
   return r;
+}
+
+
+/* Compact-mode live status: one line for consecutive tool uses and one for
+   accumulated reasoning, redrawn in place on a terminal. */
+typedef struct {
+  int tools;
+  BUF names;
+  size_t reason_len;
+  BUF reason_tail;
+  int drawn;
+  double last_draw;
+} STATUS;
+
+static STATUS ST;
+
+static int term_width(void) {
+  struct winsize ws;
+  const char *c;
+  int v;
+  if(isatty(1) && ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
+  c = getenv("COLUMNS");
+  v = c ? atoi(c) : 0;
+  return v > 0 ? v : 120;
+}
+
+static void trunc_text(char *dst, size_t dn, const char *src, size_t max) {
+  size_t len, keep;
+  if(!dn) return;
+  if(!src) src = "";
+  len = strlen(src);
+  if(max > dn - 1) max = dn - 1;
+  if(len <= max) { memcpy(dst, src, len + 1); return; }
+  if(max < 4) {
+    if(max > len) max = len;
+    memcpy(dst, src, max);
+    dst[max] = 0;
+    return;
+  }
+  keep = max - 3;
+  while(keep > 0 && ((unsigned char)src[keep] & 0xC0) == 0x80) keep--;
+  memcpy(dst, src, keep);
+  memcpy(dst + keep, "...", 4);
+}
+
+static void suffix_ellipsis(char *dst, size_t dn, const char *src, size_t max) {
+  size_t len, keep, start;
+  if(!dn) return;
+  if(!src) src = "";
+  len = strlen(src);
+  if(max > dn - 1) max = dn - 1;
+  if(len <= max) { memcpy(dst, src, len + 1); return; }
+  if(max < 4) {
+    start = len - max;
+    while(start < len && ((unsigned char)src[start] & 0xC0) == 0x80) start++;
+    memcpy(dst, src + start, len - start);
+    dst[len - start] = 0;
+    return;
+  }
+  keep = max - 3;
+  start = len - keep;
+  while(start < len && ((unsigned char)src[start] & 0xC0) == 0x80) start++;
+  keep = len - start;
+  memcpy(dst, src + start, keep);
+  memcpy(dst + keep, "...", 4);
+}
+
+static void fmt_count(char *out, size_t n, size_t v) {
+  char *dot;
+  if(v < 1000) { snprintf(out, n, "%zu", v); return; }
+  snprintf(out, n, "%.1fk", (double)v / 1000.0);
+  dot = strchr(out, '.');
+  if(dot && !strcmp(dot, ".0k")) { dot[0] = 'k'; dot[1] = 0; }
+}
+
+static void buf_keep_tail(BUF *b, size_t max) {
+  size_t drop;
+  if(b->n <= max) return;
+  drop = b->n - max;
+  while(b->p[drop] && ((unsigned char)b->p[drop] & 0xC0) == 0x80) drop++;
+  memmove(b->p, b->p + drop, b->n - drop + 1);
+  b->n -= drop;
+}
+
+static void status_build_tool(char *line, size_t ln) {
+  int width = term_width();
+  size_t max = width > 1 ? (size_t)width - 1 : 0;
+  char full[8192];
+  if(!ln) return;
+  line[0] = 0;
+  if(!max || ST.tools <= 0) return;
+  snprintf(full, sizeof full, "--- tool use(%d): %s", ST.tools, ST.names.n ? ST.names.p : "");
+  trunc_text(line, ln, full, max);
+}
+
+static void status_build_reason(char *line, size_t ln) {
+  int width = term_width();
+  size_t max = width > 1 ? (size_t)width - 1 : 0;
+  char cnt[32], prefix[96], content[2048], rs[2048], full[4096];
+  size_t plen;
+  if(!ln) return;
+  line[0] = 0;
+  if(!max || ST.reason_len <= 0) return;
+  fmt_count(cnt, sizeof cnt, ST.reason_len);
+  snprintf(prefix, sizeof prefix, "--- Reasoning(%s): ", cnt);
+  oneline(content, sizeof content, ST.reason_tail.n ? ST.reason_tail.p : "", sizeof content - 1);
+  plen = strlen(prefix);
+  if(plen >= max) {
+    trunc_text(line, ln, prefix, max);
+    return;
+  }
+  suffix_ellipsis(rs, sizeof rs, content, max - plen);
+  snprintf(full, sizeof full, "%s%s", prefix, rs);
+  trunc_text(line, ln, full, max);
+}
+
+static void status_emit_line(const char *line, int color) {
+  if(!line || !*line) return;
+  if(!CLR) { fputs(line, stdout); return; }
+  printf("\e[38;5;%dm", color);
+  fputs(line, stdout);
+  fputs(OF, stdout);
+}
+
+static void status_reset_state(void) {
+  ST.tools = 0;
+  if(ST.names.p) ST.names.p[0] = 0;
+  ST.names.n = 0;
+  ST.reason_len = 0;
+  if(ST.reason_tail.p) ST.reason_tail.p[0] = 0;
+  ST.reason_tail.n = 0;
+  ST.last_draw = 0;
+}
+
+static void status_erase(void) {
+  int i;
+  if(!TTY || !ST.drawn) return;
+  for(i = 0; i < ST.drawn; i++) {
+    printf("\r\e[K");
+    if(i + 1 < ST.drawn) printf("\e[1A");
+  }
+  fflush(stdout);
+  ST.drawn = 0;
+}
+
+static void status_draw(int force) {
+  char tl[4096], rl[4096];
+  int n = 0;
+  double now;
+  if(!TTY) return;
+  now = now_mono();
+  if(!force && ST.last_draw > 0 && now - ST.last_draw < 0.05) return;
+  status_build_tool(tl, sizeof tl);
+  status_build_reason(rl, sizeof rl);
+  status_erase();
+  if(!tl[0] && !rl[0]) return;
+  if(tl[0]) { status_emit_line(tl, TOOL_COLOR); n++; }
+  if(tl[0] && rl[0]) putchar('\n');
+  if(rl[0]) { status_emit_line(rl, REASONING_COLOR); n++; }
+  fflush(stdout);
+  ST.drawn = n;
+  ST.last_draw = now;
+}
+
+static void status_add_tool(const char *name) {
+  char clean[128];
+  if(!name || !*name) return;
+  oneline(clean, sizeof clean, name, sizeof clean - 1);
+  if(!*clean) return;
+  ST.tools++;
+  if(ST.names.n) bs(&ST.names, ", ");
+  bs(&ST.names, clean);
+  status_draw(1);
+}
+
+static void status_add_reasoning(const char *txt) {
+  if(!txt || !*txt) return;
+  ST.reason_len += strlen(txt);
+  bs(&ST.reason_tail, txt);
+  buf_keep_tail(&ST.reason_tail, 1024);
+  status_draw(0);
+}
+
+static void status_commit(void) {
+  char tl[4096], rl[4096];
+  if(TTY) {
+    status_draw(1);
+    if(ST.drawn) {
+      putchar('\n');
+      fflush(stdout);
+      ST.drawn = 0;
+    }
+  } else {
+    status_build_tool(tl, sizeof tl);
+    status_build_reason(rl, sizeof rl);
+    if(tl[0]) {
+      status_emit_line(tl, TOOL_COLOR);
+      putchar('\n');
+    }
+    if(rl[0]) {
+      status_emit_line(rl, REASONING_COLOR);
+      putchar('\n');
+    }
+    fflush(stdout);
+  }
+  status_reset_state();
+}
+
+static void status_free(void) {
+  bfree(&ST.names);
+  bfree(&ST.reason_tail);
+  memset(&ST, 0, sizeof ST);
+}
+
+typedef struct {
+  BUF in_line;
+  BUF event;
+  BUF content;
+  BUF reasoning;
+  BUF reasoning_content;
+  BUF model;
+  json_object *tool_calls;
+  json_object *usage;
+  int reasoning_started;
+  int reasoning_open;
+  int reasoning_done;
+  int saw_event;
+  int done;
+  char error[300];
+} SREAD;
+
+static void jappend_str(json_object *o, const char *k, const char *s) {
+  const char *old;
+  BUF b;
+  if(!o || !s || !*s) return;
+  old = GS(o, k);
+  if(!old || !*old) { A(o, k, S(s)); return; }
+  bg(&b);
+  bs(&b, old);
+  bs(&b, s);
+  A(o, k, S(b.p));
+  bfree(&b);
+}
+
+static void sread_reasoning(SREAD *s, const char *txt) {
+  if(!txt || !*txt || s->reasoning_done) return;
+  if(!s->reasoning_started) {
+    s->reasoning_started = 1;
+    if(VERBOSE) {
+      printf("\n%s--- reasoning start ---%s\n%s", CLR ? GRY : "", CLR ? OF : "", CLR ? GRY : "");
+      fflush(stdout);
+      s->reasoning_open = 1;
+    }
+  }
+  if(VERBOSE) {
+    printf("%s", txt);
+    fflush(stdout);
+  } else status_add_reasoning(txt);
+}
+
+static void sread_reasoning_end(SREAD *s) {
+  if(s->reasoning_done || !s->reasoning_started) return;
+  s->reasoning_done = 1;
+  if(VERBOSE) {
+    if(s->reasoning_open) {
+      printf("%s\n%s--- reasoning end ---%s\n\n", CLR ? OF : "", CLR ? GRY : "", CLR ? OF : "");
+      fflush(stdout);
+      s->reasoning_open = 0;
+    }
+  } else status_draw(1);
+}
+
+static void sread_content(SREAD *s, const char *txt) {
+  if(!txt || !*txt) return;
+  sread_reasoning_end(s);
+  if(!VERBOSE) status_commit();
+  printf("%s", txt);
+  fflush(stdout);
+  bs(&s->content, txt);
+}
+
+static void sread_tool_calls(SREAD *s, json_object *tcs) {
+  if(!tcs || json_object_get_type(tcs) != json_type_array) return;
+  sread_reasoning_end(s);
+  if(!s->tool_calls) s->tool_calls = json_object_new_array();
+  for(size_t i = 0; i < json_object_array_length(tcs); i++) {
+    json_object *item = json_object_array_get_idx(tcs, (int)i);
+    int idx;
+    json_object *t, *f, *tf;
+    const char *id, *ty;
+    if(!item || json_object_get_type(item) != json_type_object) continue;
+    idx = GN(item, "index", (int)i);
+    if(idx < 0) idx = (int)i;
+    while((int)json_object_array_length(s->tool_calls) <= idx) {
+      json_object *ph = json_object_new_object();
+      A(ph, "id", S(""));
+      A(ph, "type", S("function"));
+      A(ph, "function", json_object_new_object());
+      json_object_array_add(s->tool_calls, ph);
+    }
+    t = json_object_array_get_idx(s->tool_calls, idx);
+    id = GS(item, "id");
+    if(id && *id) A(t, "id", S(id));
+    ty = GS(item, "type");
+    if(ty && *ty) A(t, "type", S(ty));
+    f = G(item, "function");
+    if(f && json_object_get_type(f) == json_type_object) {
+      tf = G(t, "function");
+      jappend_str(tf, "name", GS(f, "name"));
+      jappend_str(tf, "arguments", GS(f, "arguments"));
+    }
+  }
+}
+
+static void sread_dispatch(SREAD *s) {
+  char *data = s->event.p;
+  size_t n = s->event.n;
+  json_object *o, *err, *choices, *ch, *delta;
+  const char *md;
+  if(!n) return;
+  while(n && (data[n - 1] == '\r' || data[n - 1] == '\n' ||
+              data[n - 1] == ' ' || data[n - 1] == '\t')) data[--n] = 0;
+  s->event.n = 0;
+  if(!data[0]) return;
+  if(!strcmp(data, "[DONE]")) { s->done = 1; return; }
+  o = json_tokener_parse(data);
+  data[0] = 0;
+  if(!o || json_object_get_type(o) != json_type_object) {
+    if(o) json_object_put(o);
+    if(!s->saw_event && !s->error[0]) snprintf(s->error, sizeof s->error, "invalid streaming event");
+    return;
+  }
+  s->saw_event = 1;
+  err = G(o, "error");
+  if(err && json_object_get_type(err) != json_type_null) {
+    const char *msg = GS(err, "message");
+    if(!msg && json_object_get_type(err) == json_type_string) msg = json_object_get_string(err);
+    if(!s->error[0]) snprintf(s->error, sizeof s->error, "%s", msg ? msg : "stream error");
+  }
+  md = GS(o, "model");
+  if(md && *md) { s->model.n = 0; if(s->model.p) s->model.p[0] = 0; bs(&s->model, md); }
+  err = G(o, "usage");
+  if(err && json_object_get_type(err) == json_type_object) {
+    if(s->usage) json_object_put(s->usage);
+    s->usage = json_object_get(err);
+  }
+  choices = G(o, "choices");
+  if(choices && json_object_get_type(choices) == json_type_array && json_object_array_length(choices)) {
+    ch = json_object_array_get_idx(choices, 0);
+    delta = ch && json_object_get_type(ch) == json_type_object ? G(ch, "delta") : 0;
+    if(delta && json_object_get_type(delta) == json_type_object) {
+      const char *rc = GS(delta, "reasoning_content");
+      const char *rr = GS(delta, "reasoning");
+      const char *co = GS(delta, "content");
+      json_object *tcs = G(delta, "tool_calls");
+      if(rc && *rc) { bs(&s->reasoning_content, rc); sread_reasoning(s, rc); }
+      if(rr && *rr) {
+        bs(&s->reasoning, rr);
+        if(!(rc && *rc)) sread_reasoning(s, rr);
+      }
+      if(co && *co) sread_content(s, co);
+      if(tcs && json_object_get_type(tcs) == json_type_array) sread_tool_calls(s, tcs);
+    }
+  }
+  json_object_put(o);
+}
+
+static void sread_line(SREAD *s) {
+  char *line = s->in_line.p;
+  if(s->in_line.n && line[s->in_line.n - 1] == '\r') {
+    s->in_line.n--;
+    line[s->in_line.n] = 0;
+  }
+  if(!s->in_line.n) {
+    sread_dispatch(s);
+    return;
+  }
+  if(!strncmp(line, "data:", 5)) {
+    const char *v = line + 5;
+    if(*v == ' ') v++;
+    if(s->event.n) bs(&s->event, "\n");
+    bs(&s->event, v);
+  }
+  s->in_line.n = 0;
+  if(line) line[0] = 0;
+}
+
+static void sread_feed(SREAD *s, const char *buf, size_t n) {
+  size_t i = 0;
+  while(i < n) {
+    const char *nl = memchr(buf + i, '\n', n - i);
+    if(!nl) { ba(&s->in_line, buf + i, n - i); break; }
+    ba(&s->in_line, buf + i, (size_t)(nl - (buf + i)));
+    sread_line(s);
+    i = (size_t)(nl - buf) + 1;
+  }
+}
+
+static void sread_finish_output(SREAD *s) {
+  sread_reasoning_end(s);
+  if(s->content.n && s->content.p[s->content.n - 1] != '\n') {
+    putchar('\n');
+    fflush(stdout);
+  }
+}
+
+static json_object *sread_response(SREAD *s) {
+  json_object *m = json_object_new_object();
+  json_object *choices = json_object_new_array();
+  json_object *ch = json_object_new_object();
+  json_object *p = json_object_new_object();
+  A(m, "role", S("assistant"));
+  if(s->reasoning.n) A(m, "reasoning", S(s->reasoning.p));
+  if(s->reasoning_content.n) A(m, "reasoning_content", S(s->reasoning_content.p));
+  if(s->content.n) A(m, "content", S(s->content.p));
+  if(s->tool_calls) {
+    json_object *clean = json_object_new_array();
+    for(size_t i = 0; i < json_object_array_length(s->tool_calls); i++) {
+      json_object *t = json_object_array_get_idx(s->tool_calls, (int)i);
+      json_object *f;
+      const char *id, *name, *args;
+      if(!t || json_object_get_type(t) != json_type_object) continue;
+      f = G(t, "function");
+      id = GS(t, "id");
+      name = f ? GS(f, "name") : 0;
+      args = f ? GS(f, "arguments") : 0;
+      if((!id || !*id) && (!name || !*name) && (!args || !*args)) continue;
+      json_object_array_add(clean, json_object_get(t));
+    }
+    if(json_object_array_length(clean)) A(m, "tool_calls", clean);
+    else json_object_put(clean);
+  }
+  A(ch, "index", N(0));
+  A(ch, "message", m);
+  A(ch, "finish_reason", S("stop"));
+  json_object_array_add(choices, ch);
+  A(p, "choices", choices);
+  if(s->model.n) A(p, "model", S(s->model.p));
+  else if(MOD && *MOD) A(p, "model", S(MOD));
+  if(s->usage) A(p, "usage", json_object_get(s->usage));
+  return p;
+}
+
+static void sread_free(SREAD *s) {
+  bfree(&s->in_line);
+  bfree(&s->event);
+  bfree(&s->content);
+  bfree(&s->reasoning);
+  bfree(&s->reasoning_content);
+  bfree(&s->model);
+  if(s->tool_calls) json_object_put(s->tool_calls);
+  if(s->usage) json_object_put(s->usage);
+}
+
+static json_object *hq_chat(const char *body, int *live) {
+  int f[2], st = 0, eof = 0, have_hdr = 0, is_sse = 0, status = 0, success = 0;
+  pid_t k;
+  BUF pend, rawbody;
+  SREAD sr;
+  json_object *hdr = 0, *d = 0;
+  const char *ctype = "", *herr;
+  *live = 0;
+  bg(&pend);
+  bg(&rawbody);
+  memset(&sr, 0, sizeof sr);
+  if(pipe(f)) return 0;
+  if((k = fork()) < 0) { close(f[0]); close(f[1]); return 0; }
+  if(!k) {
+    dup2(f[1], 1);
+    close_extra_fds(f[0], f[1]);
+    close(f[0]);
+    close(f[1]);
+    hcs("POST", "/chat/completions", body, 1);
+    _exit(1);
+  }
+  close(f[1]);
+  while(!eof && !IN) {
+    fd_set fs;
+    struct timeval tv = { 0, 100000 };
+    int r;
+    FD_ZERO(&fs);
+    FD_SET(f[0], &fs);
+    r = select(f[0] + 1, &fs, 0, 0, &tv);
+    if(r > 0 && FD_ISSET(f[0], &fs)) {
+      char tmp[65536];
+      ssize_t n = read(f[0], tmp, sizeof tmp);
+      if(n > 0) ba(&pend, tmp, (size_t)n);
+      else eof = 1;
+    } else if(r < 0 && errno != EINTR) eof = 1;
+    if(!have_hdr) {
+      char *nl = pend.n ? memchr(pend.p, '\n', pend.n) : 0;
+      if(nl) {
+        size_t linelen = (size_t)(nl - pend.p);
+        size_t consumed = linelen + 1;
+        char *line = xstrndup(pend.p, linelen);
+        hdr = json_tokener_parse(line);
+        free(line);
+        memmove(pend.p, pend.p + consumed, pend.n - consumed);
+        pend.n -= consumed;
+        pend.p[pend.n] = 0;
+        if(hdr && json_object_get_type(hdr) == json_type_object) {
+          have_hdr = 1;
+          status = GN(hdr, "status", 0);
+          ctype = GS(hdr, "content_type");
+          if(!ctype) ctype = "";
+          success = status >= 200 && status < 300;
+          is_sse = success && strstr(ctype, "event-stream") != 0;
+          if(is_sse) {
+            *live = 1;
+            if(VERBOSE) {
+              printf("%s", ER);
+              fflush(stdout);
+            }
+          }
+        } else if(hdr) {
+          json_object_put(hdr);
+          hdr = 0;
+        }
+      }
+    }
+    if(have_hdr && pend.n) {
+      if(is_sse) { sread_feed(&sr, pend.p, pend.n); pend.n = 0; pend.p[0] = 0; }
+      else { ba(&rawbody, pend.p, pend.n); pend.n = 0; pend.p[0] = 0; }
+    }
+  }
+  if(IN) st = 1;
+  close(f[0]);
+  if(st == 1 || IN) kill(k, SIGKILL);
+  waitpid(k, 0, 0);
+  bfree(&pend);
+  if(have_hdr && is_sse) {
+    if(!st && eof) {
+      if(sr.in_line.n) sread_line(&sr);
+      if(sr.event.n) sread_dispatch(&sr);
+    }
+    sread_finish_output(&sr);
+  }
+  d = json_object_new_object();
+  if(st == 1 || IN) {
+    A(d, "status", N(599));
+    A(d, "success", B(0));
+    A(d, "error", S("request interrupted"));
+    A(d, "content", S(""));
+  } else if(!hdr || json_object_get_type(hdr) != json_type_object) {
+    A(d, "status", N(599));
+    A(d, "success", B(0));
+    A(d, "error", S("no response"));
+    A(d, "content", S(""));
+  } else {
+    herr = GS(hdr, "error");
+    if(!status && herr && *herr) status = 599;
+    A(d, "status", N(status));
+    if(is_sse) {
+      if(sr.error[0]) {
+        A(d, "success", B(0));
+        A(d, "error", S(sr.error));
+        A(d, "content", S(""));
+      } else if(sr.saw_event) {
+        A(d, "success", B(1));
+        A(d, "content", S(""));
+        A(d, "parsed", sread_response(&sr));
+      } else {
+        A(d, "success", B(1));
+        A(d, "content", S(""));
+      }
+    } else {
+      A(d, "success", B(success));
+      A(d, "content", S(rawbody.p ? rawbody.p : ""));
+      if(herr && *herr && !success) A(d, "error", S(herr));
+    }
+  }
+  sread_free(&sr);
+  bfree(&rawbody);
+  if(hdr) json_object_put(hdr);
+  return d;
 }
 
 json_object *provider_get(const char *path) { return hq_to("GET", path, 0, 10); }
@@ -820,6 +1563,12 @@ static char *request_body(void) {
   json_object *outmsgs = request_messages_with_images(msgs);
   if(outmsgs) A(req, "messages", outmsgs);
   if(pm) json_object_put(pm);
+  A(req, "stream", B(STREAM));
+  if(STREAM) {
+    json_object *so = json_object_new_object();
+    A(so, "include_usage", B(1));
+    A(req, "stream_options", so);
+  }
   const char *s = json_object_to_json_string_ext(req, JSON_C_TO_STRING_PLAIN);
   char *body = xstrdup(s ? s : "{}");
   json_object_put(req);
@@ -1058,7 +1807,7 @@ static void create_session(void) {
   A(SSN, "model", S(MOD));
   A(SSN, "reasoning_effort", S(RSN));
   A(SSN, "temperature", D(TEMP));
-  A(SSN, "stream", B(0));
+  A(SSN, "stream", B(STREAM));
   A(SSN, "tool_choice", S("auto"));
   A(SSN, "tools", tool_build_schema());
   A(SSN, "codemode_store", json_object_new_object());
@@ -1115,9 +1864,24 @@ static void sync_globals_from_session(void) {
 /* ------------------------------------------------------------------------- */
 /* Tool calls in the agent loop                                              */
 
+static void print_reasoning(const char *rs) {
+  if(!rs || !*rs) return;
+  if(VERBOSE) {
+    printf("\n%s--- reasoning start ---%s\n%s%s%s\n%s--- reasoning end ---%s\n\n",
+           CLR ? GRY : "", CLR ? OF : "", CLR ? GRY : "", rs, CLR ? OF : "", CLR ? GRY : "", CLR ? OF : "");
+    fflush(stdout);
+    return;
+  }
+  status_add_reasoning(rs);
+}
+
 static void print_tool_preview(const char *name, json_object *args) {
   char prev[300];
   if(!name) return;
+  if(!VERBOSE) {
+    status_add_tool(name);
+    return;
+  }
   if(!strcmp(name, "bash")) {
     const char *cmd = GS(args, "command");
     if(cmd) {
@@ -1188,6 +1952,7 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
       out_text = xstrdup(res.text ? res.text : "");
       if(res.is_error) {
         char prev[300];
+        if(!VERBOSE) status_commit();
         oneline(prev, sizeof prev, out_text, 260);
         printf("%s--- %s error: %s%s\n", CLR ? GRY : "", name ? name : "tool", prev, CLR ? OF : "");
         fflush(stdout);
@@ -1207,7 +1972,13 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
     }
     toolres_free(&res);
     free(out_text);
-    if(IN) { IN = 0; puts("interrupted"); *ran_out = ran; return 130; }
+    if(IN) {
+      IN = 0;
+      if(!VERBOSE) status_commit();
+      puts("interrupted");
+      *ran_out = ran;
+      return 130;
+    }
   }
   *ran_out = ran;
   return 0;
@@ -1243,26 +2014,37 @@ static int ask(const char *in) {
   session_save();
   for(;;) {
     IN = 0;
-    printf("%s%s...requesting...%s", CLR ? BLD : "", CLR ? GRY : "", CLR ? OF : "");
-    fflush(stdout);
+    if(VERBOSE) {
+      printf("%s%s...requesting...%s", CLR ? BLD : "", CLR ? GRY : "", CLR ? OF : "");
+      fflush(stdout);
+    }
     tuck_maybe_compact();
+    int live = 0;
     char *body = request_body();
-    json_object *d = hq_to("POST", "/chat/completions", body, 0);
+    json_object *d = hq_chat(body, &live);
     free(body);
     const char *raw = d ? GS(d, "content") : 0;
-    json_object *p = raw ? json_tokener_parse(raw) : 0;
+    json_object *p = d ? G(d, "parsed") : 0;
+    if(p) json_object_get(p);
+    else if(raw) p = json_tokener_parse(raw);
     json_object *m = 0;
     json_object *ch = p ? G(p, "choices") : 0;
     if(ch && json_object_get_type(ch) == json_type_array && json_object_array_length(ch))
       m = G(json_object_array_get_idx(ch, 0), "message");
-    printf("%s", ER);
-    fflush(stdout);
+    if(VERBOSE && !live) {
+      printf("%s", ER);
+      fflush(stdout);
+    }
     if(IN) {
+      if(!VERBOSE) status_commit();
       puts("interrupted");
       rc = 130;
-    } else if(!provider_check(d, "POST", "/chat/completions")) {
+    } else if(!d || !GB(d, "success", 0)) {
+      if(!VERBOSE) status_commit();
+      provider_check(d, "POST", "/chat/completions");
       rc = 1;
     } else if(!p || json_object_get_type(p) != json_type_object || !m || json_object_get_type(m) != json_type_object) {
+      if(!VERBOSE) status_commit();
       provider_error_msg("POST", "/chat/completions", "invalid response", raw);
       rc = 1;
     }
@@ -1279,14 +2061,17 @@ static int ask(const char *in) {
     }
     const char *rs = GS(m, "reasoning");
     if(!rs) rs = GS(m, "reasoning_content");
-    if(rs && *rs)
-      printf("\n%s--- reasoning start ---%s\n%s%s%s\n%s--- reasoning end ---%s\n\n",
-             CLR ? GRY : "", CLR ? OF : "", CLR ? GRY : "", rs, CLR ? OF : "", CLR ? GRY : "", CLR ? OF : "");
     const char *co = GS(m, "content");
-    if(co && *co) {
-      setstr(&last_reply, co);
-      printf("%s", co);
-      if(co[strlen(co) - 1] != '\n') puts("");
+    if(live) {
+      if(co && *co) setstr(&last_reply, co);
+    } else {
+      print_reasoning(rs);
+      if(co && *co) {
+        if(!VERBOSE) status_commit();
+        setstr(&last_reply, co);
+        printf("%s", co);
+        if(co[strlen(co) - 1] != '\n') puts("");
+      }
     }
     json_object *tc = G(m, "tool_calls");
     json_object *am = json_object_new_object();
@@ -1306,6 +2091,7 @@ static int ask(const char *in) {
       if(rc) break;
       if(ran > 0) dead_rounds = 0;
       else if(++dead_rounds >= 3) {
+        if(!VERBOSE) status_commit();
         puts("no valid tool call in three consecutive rounds, stopping the turn");
         rc = 1;
         break;
@@ -1318,6 +2104,7 @@ static int ask(const char *in) {
     json_object_put(d);
     break;
   }
+  if(!VERBOSE) status_commit();
   turn_end(t0, treq, tpt, tct, ttt, model);
   plugin_turn_end_hook(rc == 0 ? "ok" : (rc == 130 ? "interrupted" : "error"),
                        last_reply ? last_reply : "",
@@ -1362,6 +2149,8 @@ static int cmd_config(char *l);
 static int cmd_models(char *l);
 static int cmd_model(char *l);
 static int cmd_reasoning(char *l);
+static int cmd_verbose(char *l);
+static int cmd_stream(char *l);
 static int cmd_temperature(char *l);
 static int cmd_name(char *l);
 static int cmd_api_key(char *l);
@@ -1387,6 +2176,8 @@ static const CMD CMDS[] = {
   { "model", "[id]", "show or switch the model for the rest of this session", 0, cmd_model },
   { "reasoning", "[level]", "show or set reasoning_effort (e.g. minimal, low, medium, high)", 0, cmd_reasoning },
   { "reasoning_effort", "[level]", "alias for /reasoning", CMD_HIDDEN, cmd_reasoning },
+  { "verbose", "[on|off]", "toggle detailed reasoning and tool-call output", 0, cmd_verbose },
+  { "stream", "[on|off]", "toggle SSE streaming responses", 0, cmd_stream },
   { "temperature", "[value]", "show or set the sampling temperature", 0, cmd_temperature },
   { "name", "[name]", "show or set the session display name", 0, cmd_name },
   { "api_key", "[key|null]", "show or set the key (null clears it)", 0, cmd_api_key },
@@ -1828,7 +2619,7 @@ static void sync_session_defaults(void) {
     A(SSN, "codemode_store", json_object_new_object());
   tool_custom_load_layers();
   A(SSN, "tools", tool_build_schema());
-  A(SSN, "stream", B(0));
+  A(SSN, "stream", B(STREAM));
   A(SSN, "tool_choice", S("auto"));
   refresh_system_message();
   session_save();
@@ -2177,6 +2968,7 @@ static const char *const WORDS_REFRESH[] = { "all", "tools", "mcp", "skills", 0 
 static const char *const WORDS_CONFIG[] = { "show", "path", "schema", "init", 0 };
 static const char *const WORDS_REASONING[] = { "minimal", "low", "medium", "high", 0 };
 static const char *const WORDS_API_KEY[] = { "null", "none", "off", "-", 0 };
+static const char *const WORDS_ON_OFF[] = { "on", "off", "true", "false", 0 };
 static const char *const *WORD_LIST = 0;
 
 static char *word_generator(const char *text, int state) {
@@ -2234,6 +3026,7 @@ static const char *const *arg_words(const char *cmd) {
   if(!strcmp(cmd, "config")) return WORDS_CONFIG;
   if(!strcmp(cmd, "reasoning") || !strcmp(cmd, "reasoning_effort")) return WORDS_REASONING;
   if(!strcmp(cmd, "api_key")) return WORDS_API_KEY;
+  if(!strcmp(cmd, "verbose") || !strcmp(cmd, "stream")) return WORDS_ON_OFF;
   return 0;
 }
 
@@ -2482,6 +3275,38 @@ static int cmd_reasoning(char *l) {
     session_save();
     printf("reasoning_effort = %s\n", RSN);
   } else puts(RSN && *RSN ? RSN : "unset");
+  return 0;
+}
+
+static int cmd_verbose(char *l) {
+  char *v = arg_of(l, 8);
+  if(*v) {
+    int b = 1;
+    if(!parse_bool_value(v, &b)) {
+      fprintf(stderr, "soloua: /verbose: invalid value \"%s\" (use on or off)\n", v);
+      return 0;
+    }
+    VERBOSE = b;
+    CFG_SRC[CK_VERBOSE] = CFG_SRC_RUNTIME;
+  }
+  printf("verbose = %s\n", VERBOSE ? "true" : "false");
+  return 0;
+}
+
+static int cmd_stream(char *l) {
+  char *v = arg_of(l, 7);
+  if(*v) {
+    int b = 1;
+    if(!parse_bool_value(v, &b)) {
+      fprintf(stderr, "soloua: /stream: invalid value \"%s\" (use on or off)\n", v);
+      return 0;
+    }
+    STREAM = b;
+    CFG_SRC[CK_STREAM] = CFG_SRC_RUNTIME;
+    A(SSN, "stream", B(STREAM));
+    session_save();
+  }
+  printf("stream = %s\n", STREAM ? "true" : "false");
   return 0;
 }
 
@@ -2788,6 +3613,7 @@ static void shutdown_runtime(void) {
   free_skills();
   free_models();
   free_session_ids();
+  status_free();
   free(EP); free(KEY); free(MOD); free(RSN); free(SF); free(SDIR); free(TMP); free(UA); free(SESS_HDR); free(SYS);
   if(SSN) json_object_put(SSN);
 }
@@ -2823,7 +3649,8 @@ int main(int argc, char **argv) {
   rl_attempted_completion_function = command_completion;
   if(start_session(cli.resume_flag) != 0) return 1;
   char *task = xstrdup(cli.prompt ? cli.prompt : "");
-  if(!isatty(1) || CFG_NO_COLOR) CLR = 0;
+  TTY = isatty(1);
+  if(!TTY || CFG_NO_COLOR) CLR = 0;
   FILE *BN = cli.one ? stderr : stdout;
   fprintf(BN, "%sAgent Soloua ready%s%s [%s | %s | %s]%s\n", CLR ? BLD : "", CLR ? OF : "", CLR ? GRY : "", EP, MOD, RSN, CLR ? OF : "");
   if(cli.resume_flag) {
@@ -2838,7 +3665,7 @@ int main(int argc, char **argv) {
     fprintf(BN, "%sAnything else is sent to the agent as a task.%s\n", CLR ? GRY : "", CLR ? OF : "");
     fflush(BN);
   }
-  if(cli.one) { IN = 0; rc = dispatch(task); free(task); return rc; }
+  if(cli.one) { IN = 0; rc = dispatch(task); free(task); status_free(); return rc; }
   free(task);
   repl_loop();
   shutdown_runtime();
