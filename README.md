@@ -136,7 +136,7 @@ Each session stores a stable `session_id` (UUID) in `.soloua_sess.json` and send
 
 A trailing backslash joins the next input line with a newline.
 
-- `/model [id]` shows or switches the model for the current session; the next request uses it immediately, the auto context_window cache is probed again, and conversation history is kept.
+- `/model [id]` shows or switches the model for the current session; the next request uses it immediately, the auto context_window cache is probed again, and conversation history is kept. In the REPL, `/model <Tab>` completes model IDs from the `/models` list cached at startup (and refetched by `/endpoint`).
 - `/reasoning [level]` shows or sets `reasoning_effort` (server-supported values such as `minimal`, `low`, `medium`, `high`); it is an alias for `/reasoning_effort`.
 - `/temperature [value]` shows or sets the sampling temperature sent with requests; non-numeric or non-finite values are rejected with a diagnostic.
 - `/name [name]` shows or sets the session display name, saved in `.soloua_sess.json` (`name`) and never sent to the endpoint; `/new` and `/clear` clear the old name.

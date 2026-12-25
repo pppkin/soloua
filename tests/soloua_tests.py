@@ -220,7 +220,7 @@ def cm(code, **kw):
     return r
 
 
-def run_pty(input_bytes, timeout=10):
+def run_pty(input_bytes, timeout=10, server=None):
     d = make_workdir()
     scratch = tempfile.mkdtemp(prefix="soloua-test-tmp-")
     TMP_ROOTS.append(scratch)
@@ -228,7 +228,8 @@ def run_pty(input_bytes, timeout=10):
     e["NO_COLOR"] = "1"
     e["SOLOUA_TMPDIR"] = scratch
     e["SOLOUA_CONFIG"] = os.path.join(scratch, "no-such-config")
-    e["SOLOUA_ENDPOINT"] = "http://127.0.0.1:1/api"
+    e["SOLOUA_ENDPOINT"] = (f"http://127.0.0.1:{server.port}/api" if server
+                             else "http://127.0.0.1:1/api")
     e["SOLOUA_API_KEY"] = "test"
     e["TERM"] = "xterm"
     master, slave = pty.openpty()
@@ -774,6 +775,20 @@ def test_repl_command_completion():
     contains(r["out"], "Commands:", "completed command executes /help", r["out"][:500])
     check("unknown command: /he" not in r["out"],
           "incomplete /he was not executed as an unknown command", r["out"][:300])
+
+
+def test_model_arg_completion():
+    srv = Server([], models=[{"id": "mock/alpha"}, {"id": "mock/beta"}])
+    r = run_pty(b"/model mock/b\t\n/quit\n", server=srv)
+    srv.close()
+    check(r["rc"] == 0, "model completion REPL exits 0", str(r["rc"]))
+    contains(r["out"], "model = mock/beta", "Tab completes /model argument to a model id",
+             r["out"][:500])
+    srv2 = Server([], models=[{"id": "mock/alpha"}, {"id": "mock/beta"}])
+    r2 = run_pty(b"/model mock/\t\t\n/quit\n", server=srv2)
+    srv2.close()
+    contains(r2["out"], "mock/alpha", "Tab lists model candidates", r2["out"][:700])
+    contains(r2["out"], "mock/beta", "Tab lists all model candidates", r2["out"][:700])
 
 
 def test_context_agents_and_custom_commands():
@@ -2725,6 +2740,7 @@ def main():
         test_temperature_validation,
         test_model_and_reasoning_commands,
         test_repl_command_completion,
+        test_model_arg_completion,
         test_session_name_and_no_generic_params,
         test_context_agents_and_custom_commands,
         test_usage_and_session_management,

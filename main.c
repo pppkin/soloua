@@ -2113,11 +2113,62 @@ static int export_session(const char *path) {
   return rc == 0 ? 0 : -1;
 }
 
+/* Cached /models IDs, fetched once at REPL startup for /model <Tab>. */
+static char **MODELS = 0;
+static int NMODELS = 0;
+
+static void free_models(void) {
+  for(int i = 0; i < NMODELS; i++) free(MODELS[i]);
+  free(MODELS);
+  MODELS = 0;
+  NMODELS = 0;
+}
+
+static void refresh_models(void) {
+  json_object *r = provider_get("/models");
+  if(!r) return;
+  const char *s = GS(r, "content");
+  json_object *d = s && *s ? json_tokener_parse(s) : 0;
+  json_object *arr = d ? G(d, "data") : 0;
+  if(arr && json_object_get_type(arr) == json_type_array) {
+    size_t n = json_object_array_length(arr);
+    free_models();
+    MODELS = calloc(n ? n : 1, sizeof *MODELS);
+    for(size_t i = 0; MODELS && i < n; i++) {
+      const char *id = GS(json_object_array_get_idx(arr, (int)i), "id");
+      if(id && *id) MODELS[NMODELS++] = xstrdup(id);
+    }
+  }
+  if(d) json_object_put(d);
+  json_object_put(r);
+}
+
+static char *model_generator(const char *text, int state) {
+  static int idx;
+  size_t n = strlen(text);
+  if(!state) idx = 0;
+  while(idx < NMODELS) {
+    const char *m = MODELS[idx++];
+    if(!strncmp(m, text, n)) return xstrdup(m);
+  }
+  return 0;
+}
+
 static char **command_completion(const char *text, int start, int end) {
   (void)end;
-  if(start != 0 || text[0] != '/') return 0;
-  rl_attempted_completion_over = 1;
-  return rl_completion_matches(text, command_generator);
+  if(start == 0 && text[0] == '/') {
+    rl_attempted_completion_over = 1;
+    return rl_completion_matches(text, command_generator);
+  }
+  if(start >= 7 && !strncmp(rl_line_buffer, "/model ", 7)) {
+    int first_arg = 1;
+    for(int i = 7; i < start; i++) if(rl_line_buffer[i] != ' ') first_arg = 0;
+    if(first_arg) {
+      rl_attempted_completion_over = 1;
+      return rl_completion_matches(text, model_generator);
+    }
+  }
+  return 0;
 }
 
 static int is_cmd(const char *l, const char *name) {
@@ -2370,6 +2421,7 @@ static int cmd_endpoint(char *l) {
     strip_trailing_slashes(EP);
     CFG_SRC[CK_ENDPOINT] = CFG_SRC_RUNTIME;
     tuck_reset_cache();
+    refresh_models();
   }
   printf("endpoint = %s\n", EP);
   return 0;
@@ -2605,6 +2657,7 @@ int main(int argc, char **argv) {
   }
   if(one) { IN = 0; rc = dispatch(task); free(task); return rc; }
   free(task);
+  refresh_models();
   while(!QUIT) {
     snprintf(pb, sizeof pb, "\001%s\002> \001%s\002", CLR ? BLD : "", CLR ? OF : "");
     IN = 0;
@@ -2636,6 +2689,7 @@ int main(int argc, char **argv) {
   plugin_shutdown();
   free_user_commands();
   free_skills();
+  free_models();
   free(EP); free(KEY); free(MOD); free(RSN); free(SF); free(SDIR); free(TMP); free(UA); free(SESS_HDR); free(SYS);
   if(SSN) json_object_put(SSN);
   return 0;
