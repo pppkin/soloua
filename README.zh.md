@@ -137,6 +137,7 @@ soloua -p '!make test'   # 直接执行 shell，退出码就是命令退出码
 行尾反斜杠会把下一行用换行符连接起来。
 
 - `/model [id]` 查看或切换当前会话使用的模型；切换后下一次请求立即生效，自动 context_window 会重新按新模型探测，对话历史保留。REPL 中 `/model <Tab>` 会从启动时缓存的 `/models` 列表补全模型 ID（`/endpoint` 切换后会重新拉取）。
+- Tab 补全也覆盖命令参数：`/resume <Tab>` 补全已归档的 session ID，`/refresh`、`/config`、`/reasoning`、`/api_key` 补全各自的固定取值，`/export <Tab>` 保持 readline 的文件名补全；其他内置命令的参数不再退回列出当前目录文件。
 - `/reasoning [level]` 查看或设置 `reasoning_effort`（服务端支持的值，如 `minimal`、`low`、`medium`、`high`）；它是 `/reasoning_effort` 的别名。
 - `/temperature [value]` 查看或设置采样温度，随请求发送给 endpoint；非数字或非有限值会被拒绝并给出提示。
 - `/name [name]` 查看或设置 session 的显示名称，保存在 `.soloua_sess.json` 的 `name` 字段中，不会发送给 endpoint；`/new` 和 `/clear` 会清除旧名称。

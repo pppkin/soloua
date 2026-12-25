@@ -2154,21 +2154,106 @@ static char *model_generator(const char *text, int state) {
   return 0;
 }
 
+/* Word lists and session IDs for argument completion. */
+static const char *const WORDS_REFRESH[] = { "all", "tools", "mcp", "skills", 0 };
+static const char *const WORDS_CONFIG[] = { "show", "path", "schema", "init", 0 };
+static const char *const WORDS_REASONING[] = { "minimal", "low", "medium", "high", 0 };
+static const char *const WORDS_API_KEY[] = { "null", "none", "off", "-", 0 };
+static const char *const *WORD_LIST = 0;
+
+static char *word_generator(const char *text, int state) {
+  static int idx;
+  size_t n = strlen(text);
+  if(!state) idx = 0;
+  while(WORD_LIST && WORD_LIST[idx]) {
+    const char *w = WORD_LIST[idx++];
+    if(!strncmp(w, text, n)) return xstrdup(w);
+  }
+  return 0;
+}
+
+static char **SESSION_IDS = 0;
+static int NSESSION_IDS = 0;
+
+static void free_session_ids(void) {
+  for(int i = 0; i < NSESSION_IDS; i++) free(SESSION_IDS[i]);
+  free(SESSION_IDS);
+  SESSION_IDS = 0;
+  NSESSION_IDS = 0;
+}
+
+static void load_session_ids(void) {
+  free_session_ids();
+  DIR *d = SDIR && *SDIR ? opendir(SDIR) : 0;
+  if(!d) return;
+  struct dirent *e;
+  int cap = 0;
+  while((e = readdir(d))) {
+    size_t stem = 0;
+    if(!session_json_name(e->d_name, &stem)) continue;
+    if(NSESSION_IDS == cap) {
+      cap = cap ? cap * 2 : 16;
+      SESSION_IDS = realloc(SESSION_IDS, (size_t)cap * sizeof *SESSION_IDS);
+    }
+    SESSION_IDS[NSESSION_IDS++] = xstrndup(e->d_name, stem);
+  }
+  closedir(d);
+}
+
+static char *session_generator(const char *text, int state) {
+  static int idx;
+  size_t n = strlen(text);
+  if(!state) idx = 0;
+  while(idx < NSESSION_IDS) {
+    const char *s = SESSION_IDS[idx++];
+    if(!strncmp(s, text, n)) return xstrdup(s);
+  }
+  return 0;
+}
+
+static const char *const *arg_words(const char *cmd) {
+  if(!strcmp(cmd, "refresh")) return WORDS_REFRESH;
+  if(!strcmp(cmd, "config")) return WORDS_CONFIG;
+  if(!strcmp(cmd, "reasoning") || !strcmp(cmd, "reasoning_effort")) return WORDS_REASONING;
+  if(!strcmp(cmd, "api_key")) return WORDS_API_KEY;
+  return 0;
+}
+
+static int builtin_command(const char *cmd) {
+  for(int i = 0; CMDS[i].name; i++) if(!strcmp(CMDS[i].name, cmd)) return 1;
+  return 0;
+}
+
 static char **command_completion(const char *text, int start, int end) {
   (void)end;
+  rl_attempted_completion_over = 0;
   if(start == 0 && text[0] == '/') {
     rl_attempted_completion_over = 1;
     return rl_completion_matches(text, command_generator);
   }
-  if(start >= 7 && !strncmp(rl_line_buffer, "/model ", 7)) {
-    int first_arg = 1;
-    for(int i = 7; i < start; i++) if(rl_line_buffer[i] != ' ') first_arg = 0;
-    if(first_arg) {
-      rl_attempted_completion_over = 1;
-      return rl_completion_matches(text, model_generator);
-    }
+  if(start <= 0 || rl_line_buffer[0] != '/') return 0;
+  size_t ce = 1;
+  while(rl_line_buffer[ce] && rl_line_buffer[ce] != ' ') ce++;
+  if((size_t)start <= ce) return 0;
+  char cmd[64];
+  if(ce - 1 >= sizeof cmd) return 0;
+  memcpy(cmd, rl_line_buffer + 1, ce - 1);
+  cmd[ce - 1] = 0;
+  int known = builtin_command(cmd);
+  int first_arg = 1;
+  for(size_t i = ce; i < (size_t)start; i++) if(rl_line_buffer[i] != ' ') first_arg = 0;
+  if(!strcmp(cmd, "export")) return 0; /* keep readline filename completion */
+  if(known) rl_attempted_completion_over = 1;
+  if(!known || !first_arg) return 0;
+  if(!strcmp(cmd, "model")) return rl_completion_matches(text, model_generator);
+  if(!strcmp(cmd, "resume")) {
+    load_session_ids();
+    return rl_completion_matches(text, session_generator);
   }
-  return 0;
+  const char *const *words = arg_words(cmd);
+  if(!words) return 0;
+  WORD_LIST = words;
+  return rl_completion_matches(text, word_generator);
 }
 
 static int is_cmd(const char *l, const char *name) {
@@ -2690,6 +2775,7 @@ int main(int argc, char **argv) {
   free_user_commands();
   free_skills();
   free_models();
+  free_session_ids();
   free(EP); free(KEY); free(MOD); free(RSN); free(SF); free(SDIR); free(TMP); free(UA); free(SESS_HDR); free(SYS);
   if(SSN) json_object_put(SSN);
   return 0;

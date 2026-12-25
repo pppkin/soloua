@@ -220,8 +220,8 @@ def cm(code, **kw):
     return r
 
 
-def run_pty(input_bytes, timeout=10, server=None):
-    d = make_workdir()
+def run_pty(input_bytes, timeout=10, server=None, workdir=None, files=None):
+    d = workdir or make_workdir(files)
     scratch = tempfile.mkdtemp(prefix="soloua-test-tmp-")
     TMP_ROOTS.append(scratch)
     e = os.environ.copy()
@@ -789,6 +789,33 @@ def test_model_arg_completion():
     srv2.close()
     contains(r2["out"], "mock/alpha", "Tab lists model candidates", r2["out"][:700])
     contains(r2["out"], "mock/beta", "Tab lists all model candidates", r2["out"][:700])
+
+
+def test_command_arg_completion():
+    r = run_pty(b"/refresh to\t\n/quit\n")
+    contains(r["out"], "refreshed tools:", "/refresh Tab completes tools", r["out"][:400])
+    r = run_pty(b"/config pa\t\n/quit\n")
+    contains(r["out"], "Config file lookup", "/config Tab completes path", r["out"][:400])
+    r = run_pty(b"/reasoning lo\t\n/quit\n")
+    contains(r["out"], "reasoning_effort = low", "/reasoning Tab completes low", r["out"][:400])
+    r = run_pty(b"/api_key nu\t\n/quit\n")
+    contains(r["out"], "api_key = unset", "/api_key Tab completes null", r["out"][:400])
+    # Free-form arguments no longer fall back to listing cwd files.
+    r = run_pty(b"/name my\t\n/quit\n", files={"myfile.txt": "x"})
+    contains(r["out"], "name = my", "/name Tab does not complete cwd files", r["out"][:400])
+    check("name = myfile.txt" not in r["out"], "/name arg not replaced by filename")
+    # /export keeps readline filename completion.
+    r = run_pty(b"/export myf\t\n/quit\n", files={"myfile.txt": "x"})
+    contains(r["out"], "exported to myfile.txt", "/export keeps filename completion", r["out"][:400])
+    # /resume completes session ids from the archive directory.
+    d = make_workdir()
+    srv = Server([{"role": "assistant", "content": "hi"}])
+    r = run(None, args=["-p", "hello"], workdir=d, server=srv)
+    srv.close()
+    sid = session(r).get("session_id")
+    check(bool(sid), "session id exists for /resume completion", str(sid))
+    rp = run_pty(("/resume %s\t\n/quit\n" % sid[:6]).encode(), workdir=d)
+    contains(rp["out"], "Session resumed.", "/resume Tab completes session id prefix", rp["out"][:500])
 
 
 def test_context_agents_and_custom_commands():
@@ -2741,6 +2768,7 @@ def main():
         test_model_and_reasoning_commands,
         test_repl_command_completion,
         test_model_arg_completion,
+        test_command_arg_completion,
         test_session_name_and_no_generic_params,
         test_context_agents_and_custom_commands,
         test_usage_and_session_management,
