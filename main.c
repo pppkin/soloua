@@ -1337,6 +1337,7 @@ static int cmd_usage(char *l);
 static int cmd_skills(char *l);
 static int cmd_mcp(char *l);
 static int cmd_plugins(char *l);
+static int cmd_refresh(char *l);
 static int cmd_compact(char *l);
 static int cmd_context(char *l);
 static int cmd_config(char *l);
@@ -1360,6 +1361,7 @@ static const CMD CMDS[] = {
   { "skills", "", "list available Agent Skills", 0, cmd_skills },
   { "mcp", "", "list configured MCP servers and tools", 0, cmd_mcp },
   { "plugins", "", "list loaded plugins, hooks, and errors", 0, cmd_plugins },
+  { "refresh", "[tools|mcp|skills]", "reload runtime registries (default: all)", 0, cmd_refresh },
   { "compact", "", "compact older conversation history now (deterministic, no model call)", 0, cmd_compact },
   { "context", "", "show context window, budget, estimate and compaction state", 0, cmd_context },
   { "config", "[show|path|schema|init]", "show effective config or inspect schema/path/template", 0, cmd_config },
@@ -2206,6 +2208,44 @@ static int cmd_mcp(char *l) {
 static int cmd_plugins(char *l) {
   (void)l;
   plugin_list_info();
+  return 0;
+}
+
+static int cmd_refresh(char *l) {
+  char *v = arg_of(l, 8);
+  int all = !*v || !strcmp(v, "all");
+  int tools = all || !strcmp(v, "tools");
+  int mcp = all || !strcmp(v, "mcp");
+  int skills = all || !strcmp(v, "skills");
+  if(!tools && !mcp && !skills) {
+    puts("usage: /refresh [all|tools|mcp|skills]");
+    return 0;
+  }
+  if(mcp) {
+    mcp_shutdown();
+    mcp_init();
+    tools = 1; /* MCP tool names affect custom tool conflict checks. */
+  }
+  if(tools) {
+    tool_custom_load_layers();
+    session_tools_changed();
+  }
+  if(skills) {
+    free_skills();
+    load_skills();
+    refresh_system_message();
+    if(!tools) session_save();
+  }
+  if(tools) {
+    int n = tool_custom_count();
+    printf("refreshed tools: %d custom tool%s\n", n, n == 1 ? "" : "s");
+  }
+  if(mcp) {
+    int n = mcp_tool_count();
+    printf("refreshed mcp: %d tool%s\n", n, n == 1 ? "" : "s");
+  }
+  if(skills)
+    printf("refreshed skills: %d skill%s\n", NSKILL, NSKILL == 1 ? "" : "s");
   return 0;
 }
 

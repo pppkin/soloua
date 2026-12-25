@@ -119,6 +119,7 @@ Each session stores a stable `session_id` (UUID) in `.soloua_sess.json` and send
 > /skills                # list discovered Agent Skills
 > /mcp                   # list MCP servers and tools
 > /plugins               # list hook plugins and load errors
+> /refresh [tools|mcp|skills]  # reload runtime registries (default: all)
 > /compact               # compact old conversation deterministically now (no model call)
 > /context               # show context_window, budget, current estimate, and compaction state
 > /models                # list models offered by the endpoint
@@ -141,6 +142,7 @@ A trailing backslash joins the next input line with a newline.
 - `/name [name]` shows or sets the session display name, saved in `.soloua_sess.json` (`name`) and never sent to the endpoint; `/new` and `/clear` clear the old name.
 - `/new [name]`, `/resume [id|name]`, `/fork [name]`, and `/export [path]` manage sessions. Besides the active `.soloua_sess.json`, each session is mirrored to `.soloua_sessions/<session_id>.json`. `/resume` without arguments lists sessions newest first with date/time, session id, display name, message count, and a one-line summary of the first user prompt (fresh sessions without any user/assistant messages are neither archived nor listed); after a successful resume it shows the session id/name plus the last few lines of the last user message and assistant reply. `/fork` creates a new session_id with the current messages, tools, and settings. `/export` writes `.json` or `.md` by extension, otherwise a standalone HTML page.
 - `/usage` shows accumulated `requests`, `prompt_tokens`, `completion_tokens`, `total_tokens`, and `cached_tokens` in the session's `usage` field (never sent to the endpoint; reset by `/new` and `/clear`).
+- `/refresh [tools|mcp|skills]` reloads runtime registries without restarting: `tools` re-reads the custom `tools.json` layers, `mcp` shuts down and reconnects all configured MCP servers (then reloads custom tools so name conflicts are recomputed), and `skills` rescans the skill directories. No argument (or `all`) refreshes all three. Refreshed tools and skills update the tool schema and system prompt for the next model request.
 - Arbitrary `/parameter` settings are not supported; unknown slash commands print `unknown command: ...`.
 - At startup, the built-in system prompt gets an environment block: `cwd`, `OS`, current shell, date, and git root. It also auto-loads the config dir's `AGENTS.md` (default `~/.config/soloua/AGENTS.md`) and `AGENTS.md` from each directory between git root and cwd (falling back to `CLAUDE.md` where absent). Each file is capped at 32KB and the total at 64KB. Setting `system_prompt` / `SOLOUA_SYSPROMPT` to fully replace the built-in prompt skips this injection. See [`docs/instructions.md`](docs/instructions.md).
 - Custom slash commands: put a Markdown file in the config dir's `commands/NAME.md` (default `~/.config/soloua/commands/`) or project `.soloua/commands/NAME.md` (git root and cwd) to add `/NAME`. Front matter between `---` lines may set `description:`; `$ARGUMENTS` in the body is replaced with the command arguments (without `$ARGUMENTS`, arguments are appended after the body). Custom commands appear in `/help` and Tab completion and cannot override built-ins. See [`docs/instructions.md`](docs/instructions.md).
@@ -154,7 +156,7 @@ A trailing backslash joins the next input line with a newline.
 
 ### Skills
 
-Soloua supports the Agent Skills `SKILL.md` format. At startup it scans:
+Soloua supports the Agent Skills `SKILL.md` format. At startup and on `/refresh skills` it scans:
 
 - Config dir `skills/<name>/SKILL.md` (default `~/.config/soloua/skills/`)
 - `.agents/skills/<name>/SKILL.md` and `.soloua/skills/<name>/SKILL.md` at git root and cwd
@@ -185,7 +187,7 @@ Soloua includes a minimal MCP client supporting stdio and Streamable HTTP server
 }
 ```
 
-At startup it connects to all configured servers (spawning stdio children or POSTing JSON-RPC to HTTP URLs), performs the `initialize` / `notifications/initialized` handshake, and calls `tools/list`. Each server tool's inputSchema goes into the model tool schema, with names normalized to `mcp__<server>__<tool>`. The model can call these tools directly, and codemode scripts can call `tools.mcp__<server>__<tool>(args)`; `/mcp` lists servers and tools. Server stderr is inherited by the terminal; startup or protocol failures print diagnostics without blocking soloua from starting. MCP resources/prompts and internal sampling/roots are not implemented yet. See [`docs/mcp.md`](docs/mcp.md) for per-project config, HTTP session handling, naming, results, and limitations.
+At startup and on `/refresh mcp` it connects to all configured servers (spawning stdio children or POSTing JSON-RPC to HTTP URLs), performs the `initialize` / `notifications/initialized` handshake, and calls `tools/list`; refreshing stops existing servers first. Each server tool's inputSchema goes into the model tool schema, with names normalized to `mcp__<server>__<tool>`. The model can call these tools directly, and codemode scripts can call `tools.mcp__<server>__<tool>(args)`; `/mcp` lists servers and tools. Server stderr is inherited by the terminal; startup or protocol failures print diagnostics without blocking soloua from starting. MCP resources/prompts and internal sampling/roots are not implemented yet. See [`docs/mcp.md`](docs/mcp.md) for per-project config, HTTP session handling, naming, results, and limitations.
 
 ## Tools
 

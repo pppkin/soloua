@@ -44,6 +44,7 @@ typedef struct {
 static MSRV *SRVS = 0;
 static int NSRV = 0, CSRV = 0;
 static int MCP_STARTED = 0;
+static int MCP_ATEXIT = 0;
 static int RPC_ID = 0;
 
 static void msvr_clear(MSRV *s) {
@@ -683,7 +684,10 @@ static int start_server(MSRV *s) {
 void mcp_init(void) {
   if(MCP_STARTED) return;
   MCP_STARTED = 1;
-  atexit(mcp_shutdown);
+  if(!MCP_ATEXIT) {
+    atexit(mcp_shutdown);
+    MCP_ATEXIT = 1;
+  }
   load_all_configs();
   for(int i = 0; i < NSRV; i++) start_server(&SRVS[i]);
 }

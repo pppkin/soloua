@@ -119,6 +119,7 @@ soloua -p '!make test'   # 直接执行 shell，退出码就是命令退出码
 > /skills                # 列出已发现的 Agent Skills
 > /mcp                   # 列出 MCP servers 和工具
 > /plugins               # 列出 hook 插件与加载错误
+> /refresh [tools|mcp|skills]  # 重新加载运行时注册表（默认全部）
 > /compact               # 立即确定性压缩旧对话（不调用模型）
 > /context               # 显示 context_window、预算、当前估算和压缩状态
 > /models                # 列出 endpoint 的模型
@@ -141,6 +142,7 @@ soloua -p '!make test'   # 直接执行 shell，退出码就是命令退出码
 - `/name [name]` 查看或设置 session 的显示名称，保存在 `.soloua_sess.json` 的 `name` 字段中，不会发送给 endpoint；`/new` 和 `/clear` 会清除旧名称。
 - `/new [name]`、`/resume [id|name]`、`/fork [name]` 和 `/export [path]` 管理 session；每个 session 除当前 `.soloua_sess.json` 外还会镜像保存在 `.soloua_sessions/<session_id>.json`。`/resume` 不带参数时按最近修改时间列出所有 session，包含日期时间、session id、显示名称、消息数和首条用户消息的一行摘要（尚未产生 user/assistant 消息的空 session 不会归档也不会列出）；恢复成功后会显示 session id/名称以及最后一轮用户消息和 assistant 回复的最后几行；`/fork` 生成新的 session_id 并沿用当前消息、工具和设置；`/export` 按扩展名写出 `.json`、`.md`，否则写出独立 HTML。
 - `/usage` 显示当前 session 累计的 `requests`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`（保存在会话的 `usage` 字段，不发送给 endpoint；`/new` 和 `/clear` 会重置）。
+- `/refresh [tools|mcp|skills]` 无需重启即可重新加载运行时注册表：`tools` 重新读取自定义 `tools.json` 分层，`mcp` 关闭并重连所有已配置的 MCP server（随后重新加载自定义工具以重新计算名称冲突），`skills` 重新扫描 skill 目录。不带参数（或 `all`）三者全部刷新。刷新后的工具和 skill 会更新下一次模型请求的工具 schema 与 system prompt。
 - 不支持任意 `/参数` 设置；未知斜杠命令会输出 `unknown command: ...`。
 - 启动时会把环境块注入内置 system prompt：`cwd`、`OS`、当前 shell、日期和 git root；并自动读取配置目录的 `AGENTS.md`（默认 `~/.config/soloua/AGENTS.md`）以及 git root 到当前目录各层的 `AGENTS.md`（没有时回退 `CLAUDE.md`）。单文件最多 32KB、总预算 64KB。设置 `system_prompt` / `SOLOUA_SYSPROMPT` 完全替换内置 prompt 时不会注入这些内容。详见 [`docs/instructions.md`](docs/instructions.md)。
 - 自定义斜杠命令：在配置目录的 `commands/NAME.md`（默认 `~/.config/soloua/commands/`）和项目 `.soloua/commands/NAME.md`（git root 与当前目录）放入 Markdown 文件即可新增 `/NAME` 命令；文件开头可用 `---` front matter 写 `description: ...`，正文中的 `$ARGUMENTS` 会替换为命令后的参数（没有 `$ARGUMENTS` 时参数追加在正文后）。自定义命令会出现在 `/help` 和 Tab 补全中，不能覆盖内置命令。详见 [`docs/instructions.md`](docs/instructions.md)。
@@ -154,7 +156,7 @@ soloua -p '!make test'   # 直接执行 shell，退出码就是命令退出码
 
 ### Skills
 
-Soloua 支持 Agent Skills 的 `SKILL.md` 格式。启动时扫描：
+Soloua 支持 Agent Skills 的 `SKILL.md` 格式。启动时以及 `/refresh skills` 时扫描：
 
 - 配置目录的 `skills/<name>/SKILL.md`（默认 `~/.config/soloua/skills/`）
 - git root 和当前目录的 `.agents/skills/<name>/SKILL.md` 与 `.soloua/skills/<name>/SKILL.md`
@@ -185,7 +187,7 @@ Soloua 内置 minimal MCP client，支持 stdio 和 Streamable HTTP server。配
 }
 ```
 
-启动时会连接所有配置的 server（spawn stdio 子进程，或向 HTTP URL POST JSON-RPC），完成 `initialize` / `notifications/initialized` 握手并调用 `tools/list`；每个 server 工具的 inputSchema 原样进入模型工具 schema，名称规范化为 `mcp__<server>__<tool>`。模型可以直接调用这些工具，codemode 脚本也可以通过 `tools.mcp__<server>__<tool>(args)` 调用；`/mcp` 列出 server 和工具。server 的 stderr 继承到终端，启动或协议失败会打印诊断但不会阻止 soloua 启动。尚未实现 MCP resources/prompts 和 MCP 内部的 sampling/roots。项目级配置、HTTP session 处理、命名、结果格式和限制见 [`docs/mcp.md`](docs/mcp.md)。
+启动时以及 `/refresh mcp` 时会连接所有配置的 server（spawn stdio 子进程，或向 HTTP URL POST JSON-RPC），完成 `initialize` / `notifications/initialized` 握手并调用 `tools/list`；刷新会先停止已有 server；每个 server 工具的 inputSchema 原样进入模型工具 schema，名称规范化为 `mcp__<server>__<tool>`。模型可以直接调用这些工具，codemode 脚本也可以通过 `tools.mcp__<server>__<tool>(args)` 调用；`/mcp` 列出 server 和工具。server 的 stderr 继承到终端，启动或协议失败会打印诊断但不会阻止 soloua 启动。尚未实现 MCP resources/prompts 和 MCP 内部的 sampling/roots。项目级配置、HTTP session 处理、命名、结果格式和限制见 [`docs/mcp.md`](docs/mcp.md)。
 
 ## 工具
 

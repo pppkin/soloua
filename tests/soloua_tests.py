@@ -982,6 +982,50 @@ def test_mcp_stdio_tools():
     contains(r2["out"], "mcp__mock__echo -> echo", "/mcp lists MCP tools")
 
 
+def test_refresh_registries():
+    script = 'import json\nimport sys\n\ntools = [{"name": "echo", "description": "Echo text.", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]\n\nfor line in sys.stdin:\n    line = line.strip()\n    if not line:\n        continue\n    try:\n        msg = json.loads(line)\n    except Exception:\n        continue\n    if "id" not in msg:\n        continue\n    method = msg.get("method")\n    if method == "initialize":\n        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock", "version": "0.1"}}\n    elif method == "tools/list":\n        result = {"tools": tools}\n    elif method == "tools/call":\n        args = (msg.get("params") or {}).get("arguments") or {}\n        result = {"content": [{"type": "text", "text": "echo:" + str(args.get("text", ""))}], "isError": False}\n    else:\n        result = {}\n    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)\n'
+    d = make_workdir({
+        ".soloua/skills/old/SKILL.md": "---\nname: old\ndescription: Old skill.\n---\n# Old\n",
+        "mock_mcp.py": script,
+    })
+    commands = [
+        "!rm -rf .soloua/skills && mkdir -p .soloua/skills/fresh && printf '%s\\n' '---' 'name: fresh' 'description: Fresh skill.' '---' '# Fresh' > .soloua/skills/fresh/SKILL.md",
+        "!printf '%s' '[{\"name\":\"fresh_tool\",\"description\":\"Fresh tool.\",\"parameters\":{\"type\":\"object\",\"properties\":{}},\"code\":\"return 7\"}]' > .soloua/tools.json",
+        "!printf '%s' '{\"mcpServers\":{\"mock\":{\"command\":\"python3\",\"args\":[\"mock_mcp.py\"]}}}' > .soloua/mcp.json",
+        "/refresh skills",
+        "/refresh tools",
+        "/refresh mcp",
+        "/refresh",
+        "/refresh bogus",
+        "work after refresh",
+        "/quit",
+    ]
+    srv = Server([
+        tool_call("fresh_tool", {}, "rf1"),
+        tool_call("mcp__mock__echo", {"text": "hi"}, "rf2"),
+        {"role": "assistant", "content": "refreshed done"},
+    ])
+    r = run(None, args=[], server=srv, workdir=d, input_text="\n".join(commands) + "\n")
+    srv.close()
+    check(r["rc"] == 0, "refresh REPL exits 0", r)
+    contains(r["out"], "refreshed skills: 1 skill", "/refresh skills loads updated skills")
+    contains(r["out"], "refreshed tools: 1 custom tool", "/refresh tools loads updated tools")
+    contains(r["out"], "refreshed mcp: 1 tool", "/refresh mcp connects new server")
+    contains(r["out"], "usage: /refresh [all|tools|mcp|skills]", "invalid refresh target prints usage")
+    req = r["requests"][0]
+    names = [t["function"]["name"] for t in req.get("tools", [])]
+    check("fresh_tool" in names and "mcp__mock__echo" in names,
+          "refreshed tools and MCP tools reach the next request", str(names))
+    sysmsg = req["messages"][0]["content"]
+    contains(sysmsg, "Fresh skill.", "refreshed system prompt lists new skill")
+    contains(sysmsg, os.path.join(d, ".soloua/skills/fresh/SKILL.md"),
+             "refreshed system prompt uses new skill path")
+    check("Old skill." not in sysmsg, "refreshed system prompt drops removed skill", sysmsg)
+    msgs = tool_messages(r)
+    contains(msgs[0], "7", "refreshed custom tool is callable")
+    contains(msgs[1], "echo:hi", "refreshed MCP tool is callable")
+
+
 def test_mcp_http_tools():
     tools = [
         {"name": "echo", "description": "Echo text back.", "inputSchema": {
@@ -2692,6 +2736,7 @@ def main():
         test_plugin_failures_and_timeout,
         test_bark_notify_example,
         test_mcp_stdio_tools,
+        test_refresh_registries,
         test_mcp_http_tools,
         test_command_table_consistency,
         test_provider_errors_reported,

@@ -1,6 +1,6 @@
 # Agent Skills
 
-Soloua supports the Agent Skills `SKILL.md` format. Skills are discovered at startup and their names, descriptions, and paths are injected into the built-in system prompt. Skill bodies are not preloaded; the model reads a `SKILL.md` with the `read` tool when a task matches.
+Soloua supports the Agent Skills `SKILL.md` format. Skills are discovered at startup and on `/refresh skills`, and their names, descriptions, and paths are injected into the built-in system prompt. Skill bodies are not preloaded; the model reads a `SKILL.md` with the `read` tool when a task matches.
 
 ## Discovery
 
@@ -51,6 +51,6 @@ Built-in slash commands win over skills with the same name, and a same-named cus
 
 ## Notes
 
-- Skills are loaded once at startup; restart Soloua after adding or editing skills.
+- Skills load at startup; use `/refresh skills` after adding, editing, or removing skills instead of restarting.
 - Put project skills in `.soloua/skills/<name>/SKILL.md` (or `.agents/skills/...`) and commit them with the project if they should be shared.
 - Skills do not have their own execution environment; their instructions tell the model how to use Soloua's normal tools.

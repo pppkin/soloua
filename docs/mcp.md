@@ -1,9 +1,9 @@
 # MCP in Soloua
 
 Soloua includes a minimal MCP client with two transports: **stdio** and
-**Streamable HTTP**. Configured servers are connected at startup, their tools
-are added to the model tool list, and each tool is also callable from codemode
-as `tools.mcp__<server>__<tool>`.
+**Streamable HTTP**. Configured servers are connected at startup and on
+`/refresh mcp`, their tools are added to the model tool list, and each tool is
+also callable from codemode as `tools.mcp__<server>__<tool>`.
 
 ## Configuration
 
@@ -68,7 +68,7 @@ At startup Soloua loads, in this order:
 
 Same-named servers are merged by replacing the earlier definition with the later one. That makes this naturally per-project: put `.soloua/mcp.json` (or `.mcp.json`) in a project's root and those servers exist only when you start `soloua` from inside that project or its subdirectories. Project definitions can also override a same-named global server. The git-root lookup finds the project from a subdirectory; the cwd lookup finds it from the exact directory you start in.
 
-Configs are loaded once at startup; restart `soloua` after changing them.
+Configs are loaded at startup and again on `/refresh mcp`, which stops and restarts the configured servers; no restart of Soloua is required.
 
 ## Startup and lifecycle
 
@@ -86,8 +86,8 @@ disabled with `<= 0`).
 - Non-2xx HTTP statuses, transport errors, timeouts, and malformed or
   mismatched responses are reported as server failures.
 - Failure prints `soloua: mcp server "<name>": <reason>` and marks that server failed; other servers and Soloua still start.
-- A failed server is not restarted during the same process. At shutdown, stdio servers are sent `SIGTERM`, then `SIGKILL` if needed; HTTP servers have no persistent process.
-- Tool discovery happens once at startup; dynamic tool-list changes are not reloaded.
+- A failed server is not retried automatically; `/refresh mcp` reloads all configs and retries every server. At shutdown, stdio servers are sent `SIGTERM`, then `SIGKILL` if needed; HTTP servers have no persistent process.
+- Tool discovery happens at startup and on `/refresh mcp`; dynamic tool-list changes within a running server require `/refresh mcp`.
 
 ## Exposed tools
 
