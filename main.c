@@ -939,12 +939,30 @@ static void suffix_ellipsis(char *dst, size_t dn, const char *src, size_t max) {
   memcpy(dst + keep, "...", 4);
 }
 
-static void fmt_count(char *out, size_t n, size_t v) {
-  char *dot;
-  if(v < 1000) { snprintf(out, n, "%zu", v); return; }
-  snprintf(out, n, "%.1fk", (double)v / 1000.0);
-  dot = strchr(out, '.');
-  if(dot && !strcmp(dot, ".0k")) { dot[0] = 'k'; dot[1] = 0; }
+static void fmt_compact(char *out, size_t n, long long v) {
+  const char *unit = "";
+  char num[32];
+  double d;
+  size_t len;
+  if(v < 0) { snprintf(out, n, "%lld", v); return; }
+  if(v >= 1000000000LL) { d = (double)v / 1000000000.0; unit = "b"; }
+  else if(v >= 1000000LL) { d = (double)v / 1000000.0; unit = "m"; }
+  else if(v >= 1000LL) { d = (double)v / 1000.0; unit = "k"; }
+  else { snprintf(out, n, "%lld", v); return; }
+  snprintf(num, sizeof num, "%.1f", d);
+  len = strlen(num);
+  if(len >= 2 && num[len - 1] == '0' && num[len - 2] == '.') num[len - 2] = 0;
+  snprintf(out, n, "%s%s", num, unit);
+}
+
+static void fmt_duration(char *out, size_t n, double secs) {
+  long long s;
+  if(secs < 0) secs = 0;
+  if(secs < 60.0) { snprintf(out, n, "%.2fs", secs); return; }
+  s = (long long)secs;
+  if(s < 3600) snprintf(out, n, "%lldm%llds", s / 60, s % 60);
+  else if(s < 86400) snprintf(out, n, "%lldh%lldm", s / 3600, (s % 3600) / 60);
+  else snprintf(out, n, "%lldd%lldh", s / 86400, (s % 86400) / 3600);
 }
 
 static void buf_keep_tail(BUF *b, size_t max) {
@@ -975,7 +993,7 @@ static void status_build_reason(char *line, size_t ln) {
   if(!ln) return;
   line[0] = 0;
   if(!max || ST.reason_len <= 0) return;
-  fmt_count(cnt, sizeof cnt, ST.reason_len);
+  fmt_compact(cnt, sizeof cnt, (long long)ST.reason_len);
   snprintf(prefix, sizeof prefix, "--- Reasoning(%s): ", cnt);
   oneline(content, sizeof content, ST.reason_tail.n ? ST.reason_tail.p : "", sizeof content - 1);
   plen = strlen(prefix);
@@ -1988,12 +2006,16 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
 /* Agent loop                                                                */
 
 static void turn_end(double t0, int reqs, long long pt, long long ct, long long tt, const char *model) {
-  char tag[160] = "";
+  char tag[160] = "", dur[32] = "", toks[32] = "", ptoks[32] = "", ctoks[32] = "";
+  fmt_duration(dur, sizeof dur, now_mono() - t0);
   if(model && *model) snprintf(tag, sizeof tag, "[%s] ", model);
-  if(reqs)
-    printf("%s--- %sturn: %.2fs, %d reqs, tokens: %lld (prompt %lld, completion %lld)%s\n",
-           CLR ? GRY : "", tag, now_mono() - t0, reqs, tt, pt, ct, CLR ? OF : "");
-  else printf("%s--- %sturn: %.2fs%s\n", CLR ? GRY : "", tag, now_mono() - t0, CLR ? OF : "");
+  if(reqs) {
+    fmt_compact(toks, sizeof toks, tt);
+    fmt_compact(ptoks, sizeof ptoks, pt);
+    fmt_compact(ctoks, sizeof ctoks, ct);
+    printf("%s--- %sturn: %s, %d reqs, tokens: %s (prompt %s, completion %s)%s\n",
+           CLR ? GRY : "", tag, dur, reqs, toks, ptoks, ctoks, CLR ? OF : "");
+  } else printf("%s--- %sturn: %s%s\n", CLR ? GRY : "", tag, dur, CLR ? OF : "");
   fflush(stdout);
 }
 

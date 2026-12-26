@@ -146,7 +146,7 @@ class Handler(BaseHTTPRequestHandler):
             msg = self.server.responses[i]
         else:
             msg = {"role": "assistant", "content": "done"}
-        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        usage = self.server.usage or {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
         if obj.get("stream") is True and not self.server.force_json:
             self._sse(msg, usage)
             return
@@ -160,8 +160,9 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server:
     def __init__(self, responses=None, models=None, models_status=200, models_error="models unavailable",
-                 post_status=200, post_error="chat unavailable", force_json=False):
+                 post_status=200, post_error="chat unavailable", force_json=False, usage=None):
         self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.usage = usage
         self.httpd.responses = responses or []
         self.httpd.models = models if models is not None else [{"id": "mock/model"}, {"id": "mock/other"}]
         self.httpd.models_status = models_status
@@ -1041,6 +1042,22 @@ def test_usage_and_session_management():
     contains(r["out"], "completion_tokens = 5", "/usage reports completion tokens")
     contains(r["out"], "--- [mock/model] turn: ", "turn summary includes model")
     check(r["out"].count("tokens:") == 1, "turn summary prints tokens once", r["out"])
+    check("tokens: 15 (prompt 10, completion 5)" in r["out"],
+          "small token counts stay exact in turn summary", r["out"])
+    srv_big = Server([{"role": "assistant", "content": "big"}],
+                     usage={"prompt_tokens": 7500, "completion_tokens": 1200000,
+                            "total_tokens": 1207500})
+    rb = run(None, server=srv_big)
+    srv_big.close()
+    check("tokens: 1.2m (prompt 7.5k, completion 1.2m)" in rb["out"],
+          "turn summary formats k/m tokens compactly", rb["out"])
+    srv_b = Server([{"role": "assistant", "content": "billion"}],
+                   usage={"prompt_tokens": 1000000000, "completion_tokens": 2000000,
+                          "total_tokens": 1002000000})
+    rbig = run(None, server=srv_b)
+    srv_b.close()
+    check("tokens: 1b (prompt 1b, completion 2m)" in rbig["out"],
+          "turn summary formats billions compactly", rbig["out"])
     s = session(r)
     check(s.get("usage", {}).get("total_tokens") == 15, "usage persisted in session",
           str(s.get("usage")))
