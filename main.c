@@ -50,7 +50,7 @@ static int TOOL_COLOR = 4;
 #define DEFAULT_TIMEOUT 120
 #define DEFAULT_TEMP 0.7
 #define DEFAULT_RESERVE_TOKENS 16384
-#define DEFAULT_CUT_AT 1.0
+#define DEFAULT_CUT_AT 0.9
 
 long CFG_CONTEXT_WINDOW = 0; /* 0 = auto (fetch from /models, fallback 128000) */
 long CFG_RESERVE_TOKENS = DEFAULT_RESERVE_TOKENS;
