@@ -122,8 +122,8 @@ The session ID (UUID) is stored in `.soloua_sess.json` and sent as the `session_
 | `/stream [on\|off]` | Toggle SSE streaming vs one JSON response |
 | `/endpoint [url]`, `/api_key [key]` | Inspect or change provider endpoint and key (never echoed) |
 | `/compact`, `/context` | Deterministic compaction and context budget state |
-| `/skills`, `/mcp`, `/plugins` | List discovered skills, MCP servers, and hook plugins |
-| `/refresh [tools\|mcp\|skills]` | Reload runtime registries without restarting |
+| `/skills`, `/mcp`, `/plugins [disable\|enable <name>]` | List discovered skills, MCP servers, and hook plugins; toggle a plugin at runtime |
+| `/refresh [tools\|mcp\|skills\|plugins]` | Reload runtime registries without restarting |
 | `/models`, `/config [path\|schema\|show\|init]` | List endpoint models; config introspection |
 | `!command` | Local shell command, bypassing the model |
 
@@ -157,7 +157,7 @@ Servers are connected at startup and on `/refresh mcp`; each tool is exposed as 
 
 ## Plugins
 
-Hook plugins are local shared libraries loaded from config dir `plugins/`, git root `.soloua/plugins/`, and cwd `.soloua/plugins/`; later directories override same-named plugins. The fixed C ABI in [`soloua_plugin.h`](soloua_plugin.h) defines four hooks: `user_prompt`, `pre_tool`, `post_tool`, and `turn_end`. Each hook runs in an isolated worker process with a hard timeout; plugins may call Soloua tools synchronously through the `soloua_api` vtable without re-triggering hooks. Failures are reported and ignored by default, or deny `pre_tool` when the plugin advertises `SOLOUA_PLUGIN_FAIL_CLOSED`. `/plugins` lists loaded plugins, hooks, paths, and load errors.
+Hook plugins are local shared libraries loaded from config dir `plugins/`, git root `.soloua/plugins/`, and cwd `.soloua/plugins/`; later directories override same-named plugins. The fixed C ABI in [`soloua_plugin.h`](soloua_plugin.h) defines four hooks: `user_prompt`, `pre_tool`, `post_tool`, and `turn_end`. Each hook runs in an isolated worker process with a hard timeout; plugins may call Soloua tools synchronously through the `soloua_api` vtable without re-triggering hooks. Failures are reported and ignored by default, or deny `pre_tool` when the plugin advertises `SOLOUA_PLUGIN_FAIL_CLOSED`. `/plugins` lists loaded plugins, hooks, paths, and load errors; `/plugins disable <name>` and `/plugins enable <name>` toggle a plugin at runtime, and `/refresh plugins` rescans and re-probes plugin files (a replaced `.so` takes effect on the next hook call).
 
 ```sh
 # build and install the turn-end notification example

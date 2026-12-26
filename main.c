@@ -2189,8 +2189,8 @@ static const CMD CMDS[] = {
   { "usage", "", "show accumulated token usage for this session", 0, cmd_usage },
   { "skills", "", "list available Agent Skills", 0, cmd_skills },
   { "mcp", "", "list configured MCP servers and tools", 0, cmd_mcp },
-  { "plugins", "", "list loaded plugins, hooks, and errors", 0, cmd_plugins },
-  { "refresh", "[tools|mcp|skills]", "reload runtime registries (default: all)", 0, cmd_refresh },
+  { "plugins", "[disable|enable <name>]", "list plugins, or disable/enable one at runtime", 0, cmd_plugins },
+  { "refresh", "[tools|mcp|skills|plugins]", "reload runtime registries (default: all)", 0, cmd_refresh },
   { "compact", "", "compact older conversation history now (deterministic, no model call)", 0, cmd_compact },
   { "context", "", "show context window, budget, estimate and compaction state", 0, cmd_context },
   { "config", "[show|path|schema|init]", "show effective config or inspect schema/path/template", 0, cmd_config },
@@ -2986,7 +2986,8 @@ static char *model_generator(const char *text, int state) {
 }
 
 /* Word lists and session IDs for argument completion. */
-static const char *const WORDS_REFRESH[] = { "all", "tools", "mcp", "skills", 0 };
+static const char *const WORDS_REFRESH[] = { "all", "tools", "mcp", "skills", "plugins", 0 };
+static const char *const WORDS_PLUGINS[] = { "disable", "enable", 0 };
 static const char *const WORDS_CONFIG[] = { "show", "path", "schema", "init", 0 };
 static const char *const WORDS_REASONING[] = { "minimal", "low", "medium", "high", 0 };
 static const char *const WORDS_API_KEY[] = { "null", "none", "off", "-", 0 };
@@ -3045,6 +3046,7 @@ static char *session_generator(const char *text, int state) {
 
 static const char *const *arg_words(const char *cmd) {
   if(!strcmp(cmd, "refresh")) return WORDS_REFRESH;
+  if(!strcmp(cmd, "plugins")) return WORDS_PLUGINS;
   if(!strcmp(cmd, "config")) return WORDS_CONFIG;
   if(!strcmp(cmd, "reasoning") || !strcmp(cmd, "reasoning_effort")) return WORDS_REASONING;
   if(!strcmp(cmd, "api_key")) return WORDS_API_KEY;
@@ -3175,8 +3177,31 @@ static int cmd_mcp(char *l) {
 }
 
 static int cmd_plugins(char *l) {
-  (void)l;
-  plugin_list_info();
+  char *v = arg_of(l, 8);
+  if(!*v) {
+    plugin_list_info();
+    return 0;
+  }
+  int enabled;
+  size_t n;
+  if(is_cmd(v, "disable")) { enabled = 0; n = 7; }
+  else if(is_cmd(v, "enable")) { enabled = 1; n = 6; }
+  else {
+    puts("usage: /plugins [disable|enable <name>]");
+    return 0;
+  }
+  char *name = arg_of(v, n);
+  if(!*name) {
+    puts("usage: /plugins [disable|enable <name>]");
+    return 0;
+  }
+  char *err = 0;
+  if(plugin_set_enabled(name, enabled, &err) != 0) {
+    printf("%s\n", err ? err : "plugin update failed");
+    free(err);
+    return 1;
+  }
+  printf("%s plugin \"%s\"\n", enabled ? "enabled" : "disabled", name);
   return 0;
 }
 
@@ -3186,8 +3211,9 @@ static int cmd_refresh(char *l) {
   int tools = all || !strcmp(v, "tools");
   int mcp = all || !strcmp(v, "mcp");
   int skills = all || !strcmp(v, "skills");
-  if(!tools && !mcp && !skills) {
-    puts("usage: /refresh [all|tools|mcp|skills]");
+  int plugins = all || !strcmp(v, "plugins");
+  if(!tools && !mcp && !skills && !plugins) {
+    puts("usage: /refresh [all|tools|mcp|skills|plugins]");
     return 0;
   }
   if(mcp) {
@@ -3215,6 +3241,10 @@ static int cmd_refresh(char *l) {
   }
   if(skills)
     printf("refreshed skills: %d skill%s\n", NSKILL, NSKILL == 1 ? "" : "s");
+  if(plugins) {
+    int n = plugin_reload();
+    printf("refreshed plugins: %d plugin%s\n", n, n == 1 ? "" : "s");
+  }
   return 0;
 }
 
@@ -3385,7 +3415,7 @@ static int cmd_bang(char *l) {
   int rc = 0, timed_out = 0, interrupted = 0;
   double wall = 0;
   tool_run_shell(v, TO > 0 ? (double)TO : 0, &out, &rc, &timed_out, &wall, &interrupted);
-  if(out && *out) printf("%s%s%s\n", CLR ? GRY DIM : "", out, CLR ? OF : "");
+  if(out && *out) printf("%s\n", out);
   char mk[96];
   marker_str(mk, sizeof mk, rc, timed_out, interrupted);
   printf("%s%s%s\n", CLR ? GRY : "", mk, CLR ? OF : "");

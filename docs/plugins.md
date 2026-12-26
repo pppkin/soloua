@@ -22,13 +22,23 @@ Soloua scans for plugin shared libraries at startup, in this order:
 On macOS `.dylib` is also accepted. The plugin name is the file name without
 the extension; it must contain only letters, digits, `_`, `-`, and `.`.
 Same-named plugins from a later directory replace earlier ones, so project
-plugins override user plugins. Plugins are loaded once at startup; restart
-Soloua after changing a plugin file.
+plugins override user plugins. Plugins are discovered at startup and on
+`/refresh plugins`, which rescans the directories and re-probes every plugin.
+Because every hook runs in a fresh worker that `dlopen`s the current file
+down the recorded path, replacing a `.so` and running `/refresh plugins`
+picks up the new code and metadata without restarting Soloua.
 
 Each plugin is probed in a short-lived worker process before hooks are enabled.
 Probe failures print `soloua: plugin "<name>": <reason>` to stderr and skip
 that plugin; other plugins and Soloua still start. `/plugins` lists loaded
 plugins, their hooks, description, source path, flags, and load errors.
+
+`/plugins disable <name>` and `/plugins enable <name>` toggle a plugin at
+runtime (matched by file name or descriptor display name); `/plugins` marks
+disabled plugins with `disabled`. Disabled plugins keep their metadata but
+none of their hooks run, so a disabled fail-closed plugin cannot deny tool
+calls. The disabled set lives in memory: it survives `/refresh plugins`
+(matched by plugin name) and `/clear`, and is reset on restart.
 
 ## Example
 
@@ -288,4 +298,5 @@ assistant content in the turn, capped at 4096 bytes followed by
 - No plugin-defined tools, commands, or system prompt snippets in ABI v1.
 - No hooks for `ask`/interactive approvals, argument rewriting, session
   compaction, or provider requests.
-- No hot reload, persistent worker, plugin store, or dependency management.
+- No persistent worker, plugin store, or dependency management; runtime
+  enable/disable is in-memory only, with no config file toggle.

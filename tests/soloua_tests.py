@@ -884,6 +884,13 @@ def test_models_and_repl_commands():
     contains(r["out"], "[exit 0]", "!cmd reports exit marker")
 
 
+def test_bang_output_plain_color():
+    r = run_pty(b"!echo plain-9\n/quit\n", env={"NO_COLOR": None})
+    check("plain-9" in r["out"], "!cmd prints output in tty", r["out"][:500])
+    check("\x1b[38;5;8mplain-9" not in r["out"] and "\x1b[2mplain-9" not in r["out"],
+          "!cmd output is not gray", repr(r["out"][:500]))
+
+
 def test_model_and_reasoning_commands():
     srv = Server([], models=[{"id": "mock/one", "context_length": 32000},
                              {"id": "mock/two", "context_length": 64000}])
@@ -976,6 +983,10 @@ def test_model_arg_completion():
 def test_command_arg_completion():
     r = run_pty(b"/refresh to\t\n/quit\n")
     contains(r["out"], "refreshed tools:", "/refresh Tab completes tools", r["out"][:400])
+    r = run_pty(b"/refresh pl\t\n/quit\n")
+    contains(r["out"], "refreshed plugins:", "/refresh Tab completes plugins", r["out"][:400])
+    r = run_pty(b"/plugins dis\t\n/quit\n")
+    contains(r["out"], "usage: /plugins", "/plugins Tab completes disable", r["out"][:400])
     r = run_pty(b"/config pa\t\n/quit\n")
     contains(r["out"], "Config file lookup", "/config Tab completes path", r["out"][:400])
     r = run_pty(b"/reasoning lo\t\n/quit\n")
@@ -1428,7 +1439,9 @@ def test_refresh_registries():
     contains(r["out"], "refreshed skills: 1 skill", "/refresh skills loads updated skills")
     contains(r["out"], "refreshed tools: 1 custom tool", "/refresh tools loads updated tools")
     contains(r["out"], "refreshed mcp: 1 tool", "/refresh mcp connects new server")
-    contains(r["out"], "usage: /refresh [all|tools|mcp|skills]", "invalid refresh target prints usage")
+    contains(r["out"], "usage: /refresh [all|tools|mcp|skills|plugins]",
+             "/refresh rejects unknown targets with usage")
+    contains(r["out"], "refreshed plugins: 0 plugins", "/refresh all reloads plugins")
     req = r["requests"][0]
     names = [t["function"]["name"] for t in req.get("tools", [])]
     check("fresh_tool" in names and "mcp__mock__echo" in names,
@@ -2916,6 +2929,50 @@ int soloua_hook_pre_tool(const soloua_api *api, const char *ctx) {
 }
 '''
 
+PLUGIN_RELOAD_V2_SRC = r'''
+#include "soloua_plugin.h"
+#include <string.h>
+
+const soloua_plugin_desc soloua_plugin = {
+  SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc),
+  "demo", "demo hooks plugin v2", 0, 0
+};
+
+int soloua_hook_user_prompt(const soloua_api *api, const char *ctx) {
+  if(strstr(ctx, "\"event\":\"user_prompt\""))
+    api->set_result(api->ctx, "{\"prompt\":\"go [v2]\"}");
+  return 0;
+}
+
+int soloua_hook_pre_tool(const soloua_api *api, const char *ctx) {
+  if(strstr(ctx, "\"tool\":\"bash\"") && strstr(ctx, "DANGER"))
+    api->set_result(api->ctx, "{\"deny\":\"v2 dangerous command blocked\"}");
+  return 0;
+}
+'''
+
+PLUGIN_EXTRA_SRC = r'''
+#include "soloua_plugin.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+const soloua_plugin_desc soloua_plugin = {
+  SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc),
+  "extra", "extra reload plugin", 0, 0
+};
+
+int soloua_hook_turn_end(const soloua_api *api, const char *ctx) {
+  (void)api; (void)ctx;
+  const char *p = getenv("SOLOUA_TEST_EXTRA");
+  if(!p) return 0;
+  FILE *f = fopen(p, "a");
+  if(!f) return 0;
+  fputs("extra\n", f);
+  fclose(f);
+  return 0;
+}
+'''
+
 
 def test_plugins_hooks_and_abi():
     d = make_workdir({"note.txt": "note-content"})
@@ -3042,6 +3099,82 @@ def test_plugin_failures_and_timeout():
     contains(r["err"], 'soloua: plugin "slow" (pre_tool): hook timed out',
              "timed out hook reports diagnostic")
     check(elapsed < 5, "hook timeout is enforced promptly", str(elapsed))
+
+
+def test_plugin_reload_and_toggle():
+    d = make_workdir()
+    pdir = os.path.join(d, ".soloua", "plugins")
+    build_test_plugin(os.path.join(pdir, "demo.so"), PLUGIN_DEMO_SRC)
+    build_test_plugin(os.path.join(d, "demo_v2.so"), PLUGIN_RELOAD_V2_SRC)
+    build_test_plugin(os.path.join(d, "extra.so"), PLUGIN_EXTRA_SRC)
+    extra_log = os.path.join(d, "extra.log")
+    commands = [
+        "first",
+        "!cp demo_v2.so .soloua/plugins/demo.so",
+        "/refresh plugins",
+        "second",
+        "/plugins disable demo",
+        "/refresh plugins",
+        "/plugins",
+        "third",
+        "/plugins enable demo",
+        "fourth",
+        "!cp extra.so .soloua/plugins/extra.so",
+        "/refresh plugins",
+        "/plugins",
+        "fifth",
+        "!rm .soloua/plugins/extra.so",
+        "/refresh plugins",
+        "sixth",
+        "/plugins disable nope",
+        "/quit",
+    ]
+    srv = Server([
+        {"role": "assistant", "content": "one"},
+        {"role": "assistant", "content": "two"},
+        tool_call("bash", {"command": "echo DISABLED_OK"}, "t3"),
+        {"role": "assistant", "content": "three done"},
+        tool_call("bash", {"command": "echo DANGER"}, "t4"),
+        {"role": "assistant", "content": "four done"},
+        {"role": "assistant", "content": "five done"},
+        {"role": "assistant", "content": "six done"},
+    ])
+    r = run(None, args=[], server=srv, workdir=d,
+            input_text="\n".join(commands) + "\n",
+            env={"SOLOUA_TEST_EXTRA": extra_log})
+    srv.close()
+    check(r["rc"] == 0, "plugin reload REPL exits 0", r)
+    contains(r["out"], "refreshed plugins: 1 plugin", "/refresh plugins reloads one plugin")
+    contains(r["out"], "refreshed plugins: 2 plugins", "/refresh plugins discovers added plugin")
+    contains(r["out"], 'disabled plugin "demo"', "/plugins disable reports plugin name")
+    contains(r["out"], "\tdisabled", "/plugins marks disabled plugin")
+    contains(r["out"], "extra reload plugin", "/plugins lists newly added plugin")
+    contains(r["out"], 'no plugin "nope"', "/plugins disable rejects unknown plugin")
+    reqs = r["requests"]
+    check(len(reqs) == 8, "eight requests for reload turns", str(len(reqs)))
+    def user_of(req):
+        us = [m.get("content") for m in req["messages"] if m.get("role") == "user"]
+        return us[-1] if us else None
+    def tools_of(req):
+        return [m.get("content", "") for m in req["messages"] if m.get("role") == "tool"]
+    if len(reqs) == 8:
+        check(user_of(reqs[0]) == "go [hooked]", "startup plugin hooks first prompt",
+              str(user_of(reqs[0])))
+        check(user_of(reqs[1]) == "go [v2]", "replaced .so hooks prompt after refresh",
+              str(user_of(reqs[1])))
+        check(user_of(reqs[2]) == "third", "disabled plugin skips user_prompt hook",
+              str(user_of(reqs[2])))
+        check(user_of(reqs[4]) == "go [v2]", "re-enabled plugin hooks again",
+              str(user_of(reqs[4])))
+        t3 = tools_of(reqs[3])
+        check(t3 and "DISABLED_OK" in t3[-1] and "denied by plugin" not in t3[-1],
+              "disabled fail_closed plugin does not deny pre_tool", str(t3))
+        t4 = tools_of(reqs[5])
+        contains(t4[-1] if t4 else "", 'denied by plugin "demo": v2 dangerous command blocked',
+                 "refreshed plugin pre_tool denies tool")
+    extra_lines = open(extra_log).read().splitlines() if os.path.exists(extra_log) else []
+    check(len(extra_lines) == 1, "added plugin runs turn_end once, removed plugin stops",
+          str(extra_lines))
 
 
 
@@ -3617,6 +3750,7 @@ def main():
         test_config_self_description,
         test_cli_flags_and_errors,
         test_models_and_repl_commands,
+        test_bang_output_plain_color,
         test_repl_multiline_continuation,
         test_temperature_validation,
         test_model_and_reasoning_commands,
@@ -3635,6 +3769,7 @@ def main():
         test_plugins_hooks_and_abi,
         test_plugin_discovery_override,
         test_plugin_failures_and_timeout,
+        test_plugin_reload_and_toggle,
         test_bark_notify_example,
         test_mcp_stdio_tools,
         test_refresh_registries,

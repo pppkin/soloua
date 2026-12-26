@@ -122,8 +122,8 @@ soloua -r -p "continue"  # 先恢复当前 .soloua_sess.json
 | `/stream [on\|off]` | 切换 SSE 流式响应或单次 JSON 响应 |
 | `/endpoint [url]`、`/api_key [key]` | 查看或修改 provider endpoint 与 key（不回显） |
 | `/compact`、`/context` | 确定性压缩与上下文预算状态 |
-| `/skills`、`/mcp`、`/plugins` | 列出已发现的技能、MCP servers 与 hook 插件 |
-| `/refresh [tools\|mcp\|skills]` | 无需重启即可重新加载运行时注册表 |
+| `/skills`、`/mcp`、`/plugins [disable\|enable <name>]` | 列出已发现的技能、MCP servers 与 hook 插件；在运行时启用/禁用插件 |
+| `/refresh [tools\|mcp\|skills\|plugins]` | 无需重启即可重新加载运行时注册表 |
 | `/models`、`/config [path\|schema\|show\|init]` | 列出 endpoint 模型；配置自省 |
 | `!command` | 绕过模型执行本地 shell 命令 |
 
@@ -157,7 +157,7 @@ Servers 在启动时及 `/refresh mcp` 时连接；每个工具以 `mcp__<server
 
 ## Plugins
 
-Hook 插件为本地共享库，从 config dir 的 `plugins/`、git root 的 `.soloua/plugins/` 与 cwd 的 `.soloua/plugins/` 加载；后加载的目录覆盖同名插件。[`soloua_plugin.h`](soloua_plugin.h) 中的固定 C ABI 定义四个 hook：`user_prompt`、`pre_tool`、`post_tool`、`turn_end`。每个 hook 在隔离的 worker 进程中运行并有硬超时；插件可通过 `soloua_api` vtable 同步调用 Soloua 工具，且不会再次触发 hook。失败默认被报告并忽略；当插件声明 `SOLOUA_PLUGIN_FAIL_CLOSED` 时，`pre_tool` 失败会拒绝该次调用。`/plugins` 列出已加载插件、hook、路径与加载错误。
+Hook 插件为本地共享库，从 config dir 的 `plugins/`、git root 的 `.soloua/plugins/` 与 cwd 的 `.soloua/plugins/` 加载；后加载的目录覆盖同名插件。[`soloua_plugin.h`](soloua_plugin.h) 中的固定 C ABI 定义四个 hook：`user_prompt`、`pre_tool`、`post_tool`、`turn_end`。每个 hook 在隔离的 worker 进程中运行并有硬超时；插件可通过 `soloua_api` vtable 同步调用 Soloua 工具，且不会再次触发 hook。失败默认被报告并忽略；当插件声明 `SOLOUA_PLUGIN_FAIL_CLOSED` 时，`pre_tool` 失败会拒绝该次调用。`/plugins` 列出已加载插件、hook、路径与加载错误；`/plugins disable <name>` 与 `/plugins enable <name>` 在运行时启用/禁用插件，`/refresh plugins` 重新扫描并探测插件文件（替换 `.so` 后下一次 hook 调用即生效）。
 
 ```sh
 # 构建并安装 turn-end 通知示例

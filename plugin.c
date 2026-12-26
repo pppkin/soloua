@@ -69,10 +69,13 @@ typedef struct {
   unsigned hooks;  /* bitmask */
   char *error;     /* non-NULL when probing/loading failed */
   int probed;
+  int disabled;    /* runtime-disabled via /plugins disable */
 } PLUGIN;
 
 static PLUGIN *PLUGINS = 0;
 static int NPLUGIN = 0, CPLUGIN = 0;
+static char **DISABLED = 0; /* disabled plugin names, kept across reloads */
+static int NDISABLED = 0, CDISABLED = 0;
 static int HOOK_BYPASS = 0;
 static char *SELF_EXE = 0;
 static int PLUGIN_INIT_DONE = 0;
@@ -876,9 +879,38 @@ static void plugin_scan_dir(const char *dir) {
   closedir(d);
 }
 
-void plugin_init(void) {
-  if(PLUGIN_INIT_DONE) return;
-  PLUGIN_INIT_DONE = 1;
+static void plugin_free_all(void) {
+  for(int i = 0; i < NPLUGIN; i++) plugin_clear_fields(&PLUGINS[i]);
+  free(PLUGINS);
+  PLUGINS = 0;
+  NPLUGIN = CPLUGIN = 0;
+}
+
+static int disabled_find(const char *name) {
+  for(int i = 0; i < NDISABLED; i++)
+    if(!strcmp(DISABLED[i], name)) return 1;
+  return 0;
+}
+
+static void disabled_set(const char *name, int on) {
+  int idx = -1;
+  for(int i = 0; i < NDISABLED; i++)
+    if(!strcmp(DISABLED[i], name)) { idx = i; break; }
+  if(on) {
+    if(idx >= 0) return;
+    if(NDISABLED == CDISABLED) {
+      CDISABLED = CDISABLED ? CDISABLED * 2 : 4;
+      DISABLED = xrealloc(DISABLED, (size_t)CDISABLED * sizeof *DISABLED);
+    }
+    DISABLED[NDISABLED++] = xstrdup(name);
+  } else if(idx >= 0) {
+    free(DISABLED[idx]);
+    DISABLED[idx] = DISABLED[--NDISABLED];
+  }
+}
+
+int plugin_reload(void) {
+  plugin_free_all();
   char *cdir = config_dir();
   if(cdir) {
     char *d = path_join(cdir, "plugins");
@@ -900,8 +932,10 @@ void plugin_init(void) {
     free(d);
   }
   if(NPLUGIN > 1) qsort(PLUGINS, (size_t)NPLUGIN, sizeof *PLUGINS, plugin_cmp);
+  int loaded = 0;
   for(int i = 0; i < NPLUGIN; i++) {
     PLUGIN *p = &PLUGINS[i];
+    p->disabled = disabled_find(p->name);
     PROBE pr;
     char *err = 0;
     if(plugin_probe_path(p->path, &pr, &err) == 0) {
@@ -911,6 +945,7 @@ void plugin_init(void) {
       p->timeout_ms = pr.timeout_ms;
       p->hooks = pr.hooks;
       p->probed = 1;
+      loaded++;
       pr.name = 0;
       pr.desc = 0;
     } else {
@@ -919,16 +954,48 @@ void plugin_init(void) {
       fprintf(stderr, "soloua: plugin \"%s\": %s\n", p->name, p->error);
     }
   }
+  return loaded;
+}
+
+void plugin_init(void) {
+  if(PLUGIN_INIT_DONE) return;
+  PLUGIN_INIT_DONE = 1;
+  plugin_reload();
 }
 
 void plugin_shutdown(void) {
-  for(int i = 0; i < NPLUGIN; i++) plugin_clear_fields(&PLUGINS[i]);
-  free(PLUGINS);
-  PLUGINS = 0;
-  NPLUGIN = CPLUGIN = 0;
+  plugin_free_all();
+  for(int i = 0; i < NDISABLED; i++) free(DISABLED[i]);
+  free(DISABLED);
+  DISABLED = 0;
+  NDISABLED = CDISABLED = 0;
   free(SELF_EXE);
   SELF_EXE = 0;
   PLUGIN_INIT_DONE = 0;
+}
+
+static PLUGIN *plugin_lookup(const char *name) {
+  int idx = find_plugin_index(name);
+  if(idx >= 0) return &PLUGINS[idx];
+  for(int i = 0; i < NPLUGIN; i++)
+    if(PLUGINS[i].label && !strcmp(PLUGINS[i].label, name)) return &PLUGINS[i];
+  return 0;
+}
+
+int plugin_set_enabled(const char *name, int enabled, char **err_out) {
+  if(err_out) *err_out = 0;
+  PLUGIN *p = plugin_lookup(name);
+  if(!p) {
+    if(err_out) {
+      BUF b; bg(&b);
+      bf(&b, "no plugin \"%s\"", name);
+      *err_out = b.p;
+    }
+    return -1;
+  }
+  disabled_set(p->name, !enabled);
+  p->disabled = !enabled;
+  return 0;
 }
 
 static void hook_error_report(const PLUGIN *p, const char *event, unsigned bit,
@@ -944,9 +1011,13 @@ static void hook_error_report(const PLUGIN *p, const char *event, unsigned bit,
   free(err);
 }
 
+static int plugin_runs(const PLUGIN *p, unsigned bit) {
+  return p->probed && !p->error && !p->disabled && (p->hooks & bit);
+}
+
 static int any_plugin_for(unsigned bit) {
   for(int i = 0; i < NPLUGIN; i++)
-    if(PLUGINS[i].probed && !PLUGINS[i].error && (PLUGINS[i].hooks & bit)) return 1;
+    if(plugin_runs(&PLUGINS[i], bit)) return 1;
   return 0;
 }
 
@@ -981,7 +1052,7 @@ char *plugin_user_prompt_hook(const char *prompt) {
   if(HOOK_BYPASS > 0 || !any_plugin_for(HOOK_USER_PROMPT)) return cur;
   for(int i = 0; i < NPLUGIN; i++) {
     PLUGIN *p = &PLUGINS[i];
-    if(!p->probed || p->error || !(p->hooks & HOOK_USER_PROMPT)) continue;
+    if(!plugin_runs(p, HOOK_USER_PROMPT)) continue;
     json_object *ctx = json_object_new_object();
     ctx_common(ctx, "user_prompt");
     A(ctx, "prompt", S(cur));
@@ -1033,7 +1104,7 @@ int plugin_pre_tool_hook(const char *tool, json_object *args, int nested,
   int denied = 0;
   for(int i = 0; i < NPLUGIN; i++) {
     PLUGIN *p = &PLUGINS[i];
-    if(!p->probed || p->error || !(p->hooks & HOOK_PRE_TOOL)) continue;
+    if(!plugin_runs(p, HOOK_PRE_TOOL)) continue;
     json_object *dec = 0;
     char *err = 0;
     int rc = run_plugin_hook(p, "pre_tool", ctxs, deadline, &dec, &err);
@@ -1118,7 +1189,7 @@ void plugin_post_tool_hook(const char *tool, json_object *args, int nested,
   if(HOOK_BYPASS > 0 || !res || !any_plugin_for(HOOK_POST_TOOL)) return;
   for(int i = 0; i < NPLUGIN; i++) {
     PLUGIN *p = &PLUGINS[i];
-    if(!p->probed || p->error || !(p->hooks & HOOK_POST_TOOL)) continue;
+    if(!plugin_runs(p, HOOK_POST_TOOL)) continue;
     json_object *ctx = json_object_new_object();
     ctx_common(ctx, "post_tool");
     A(ctx, "tool", S(tool ? tool : ""));
@@ -1180,7 +1251,7 @@ void plugin_turn_end_hook(const char *status, const char *reply, long long durat
   free(r);
   for(int i = 0; i < NPLUGIN; i++) {
     PLUGIN *p = &PLUGINS[i];
-    if(!p->probed || p->error || !(p->hooks & HOOK_TURN_END)) continue;
+    if(!plugin_runs(p, HOOK_TURN_END)) continue;
     json_object *dec = 0;
     char *err = 0;
     int rc = run_plugin_hook(p, "turn_end", ctxs, 0, &dec, &err);
@@ -1208,8 +1279,9 @@ void plugin_list_info(void) {
       bs(&h, HOOKS[k].event);
     }
     const char *label = p->label && *p->label ? p->label : p->name;
-    printf("%s\t%s\t%s\t%s%s\n", label, h.p ? h.p : "", p->desc ? p->desc : "", p->path,
-           (p->flags & SOLOUA_PLUGIN_FAIL_CLOSED) ? "\tfail_closed" : "");
+    printf("%s\t%s\t%s\t%s%s%s\n", label, h.p ? h.p : "", p->desc ? p->desc : "", p->path,
+           (p->flags & SOLOUA_PLUGIN_FAIL_CLOSED) ? "\tfail_closed" : "",
+           p->disabled ? "\tdisabled" : "");
     bfree(&h);
   }
 }

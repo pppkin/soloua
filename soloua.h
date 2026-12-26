@@ -163,6 +163,8 @@ void mcp_list_info(void);
 /* Plugins (plugin.c, ABI in soloua_plugin.h) */
 void plugin_init(void);
 void plugin_shutdown(void);
+int plugin_reload(void);
+int plugin_set_enabled(const char *name, int enabled, char **err_out);
 void plugin_list_info(void);
 int plugin_worker_main(int argc, char **argv);
 char *plugin_user_prompt_hook(const char *prompt);
