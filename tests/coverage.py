@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Soloua authors
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
 """Summarize gcov line and branch coverage for the `make coverage` build.
 
 The coverage build defines SOLOUA_COVERAGE, so fork children that end with
@@ -15,7 +18,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRCS = ["main.c", "util.c", "tools.c", "codemode.c", "tuck.c", "mcp.c", "plugin.c"]
+SRCS = ["main.c", "engine.c", "util.c", "tools.c", "codemode.c", "tuck.c", "mcp.c", "plugin.c"]
 
 # Aggregate floors, in percent. Update deliberately when coverage changes.
 MIN_LINE = 90.0

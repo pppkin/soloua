@@ -1,3 +1,8 @@
+/*
+  Copyright (C) 2026 Soloua authors
+  SPDX-License-Identifier: LGPL-3.0-or-later
+*/
+
 #include "soloua.h"
 #include <errno.h>
 #include <unistd.h>
@@ -8,87 +13,12 @@
 #include <ctype.h>
 #include <math.h>
 
-json_object *G(json_object *o, const char *k) {
-  json_object *v = 0;
-  if(o && k && json_object_object_get_ex(o, k, &v)) return v;
-  return 0;
-}
-const char *GS(json_object *o, const char *k) {
-  json_object *v = G(o, k);
-  return v && json_object_get_type(v) == json_type_string ? json_object_get_string(v) : 0;
-}
-int GN(json_object *o, const char *k, int d) {
-  json_object *v = G(o, k);
-  if(!v) return d;
-  if(json_object_get_type(v) == json_type_int) return json_object_get_int(v);
-  if(json_object_get_type(v) == json_type_double) return (int)json_object_get_double(v);
-  return d;
-}
-double GD(json_object *o, const char *k, double d) {
-  json_object *v = G(o, k);
-  if(!v) return d;
-  if(json_object_get_type(v) == json_type_double) return json_object_get_double(v);
-  if(json_object_get_type(v) == json_type_int) return (double)json_object_get_int(v);
-  return d;
-}
-int GB(json_object *o, const char *k, int d) {
-  json_object *v = G(o, k);
-  if(!v) return d;
-  if(json_object_get_type(v) == json_type_boolean) return json_object_get_boolean(v) ? 1 : 0;
-  if(json_object_get_type(v) == json_type_int) return json_object_get_int(v) != 0;
-  return d;
-}
 int is_json_number(json_object *v) {
   if(!v) return 0;
   enum json_type t = json_object_get_type(v);
   return t == json_type_int || t == json_type_double;
 }
 
-void bg(BUF *b) { b->p = 0; b->n = b->c = 0; }
-void ba(BUF *b, const char *s, size_t l) {
-  size_t need = l + 1;
-  if(!need || b->n > (size_t)-1 - need) { fputs("soloua: buffer too large\n", stderr); exit(1); }
-  need += b->n;
-  if(!b->p || need > b->c) {
-    size_t m = b->c ? b->c * 2 : 4096;
-    while(m < need) {
-      if(m > (size_t)-1 / 2) { m = need; break; }
-      m *= 2;
-    }
-    b->p = xrealloc(b->p, m);
-    b->c = m;
-  }
-  if(l) memcpy(b->p + b->n, s, l);
-  b->n += l;
-  b->p[b->n] = 0;
-}
-void bs(BUF *b, const char *s) { if(s) ba(b, s, strlen(s)); }
-void bf(BUF *b, const char *fmt, ...) {
-  char tmp[1024];
-  va_list ap; va_start(ap, fmt);
-  int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
-  va_end(ap);
-  if(n < 0) { ba(b, "", 0); return; }
-  if((size_t)n < sizeof tmp) { ba(b, tmp, (size_t)n); return; }
-  char *big = malloc((size_t)n + 1);
-  if(!big) { fputs("soloua: out of memory\n", stderr); exit(1); }
-  va_start(ap, fmt); vsnprintf(big, (size_t)n + 1, fmt, ap); va_end(ap);
-  ba(b, big, (size_t)n);
-  free(big);
-}
-void bfree(BUF *b) { free(b->p); b->p = 0; b->n = b->c = 0; }
-
-double now_mono(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
-char *xstrdup(const char *s) {
-  if(!s) return 0;
-  char *p = strdup(s);
-  if(!p) { fputs("soloua: out of memory\n", stderr); exit(1); }
-  return p;
-}
 char *xstrndup(const char *s, size_t n) {
   if(!s) return 0;
   char *p = malloc(n + 1);
@@ -97,12 +27,6 @@ char *xstrndup(const char *s, size_t n) {
   p[n] = 0;
   return p;
 }
-void *xrealloc(void *p, size_t n) {
-  void *q = realloc(p, n);
-  if(!q && n) { fputs("soloua: out of memory\n", stderr); exit(1); }
-  return q;
-}
-
 void close_extra_fds(int keep1, int keep2) {
   DIR *d = opendir("/proc/self/fd");
   if(d) {
@@ -161,8 +85,15 @@ void read_fd_until(int fd, BUF *b, double deadline, int *status) {
   }
 }
 
+static char *CFG_EXPLICIT_ARG = 0;
+
+void config_dir_set_explicit(const char *path) {
+  free(CFG_EXPLICIT_ARG);
+  CFG_EXPLICIT_ARG = path && *path ? xstrdup(path) : 0;
+}
+
 char *config_dir(void) {
-  if(CFG_FILE_ARG && *CFG_FILE_ARG) return path_dirname(CFG_FILE_ARG);
+  if(CFG_EXPLICIT_ARG && *CFG_EXPLICIT_ARG) return path_dirname(CFG_EXPLICIT_ARG);
   const char *cfg = getenv("SOLOUA_CONFIG");
   if(cfg && *cfg) return path_dirname(cfg);
   const char *xdg = getenv("XDG_CONFIG_HOME");

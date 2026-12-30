@@ -1,4 +1,7 @@
 /*
+  Copyright (C) 2026 Soloua authors
+  SPDX-License-Identifier: LGPL-3.0-or-later
+
   bark-notify for Soloua.
 
   Sends a Bark push notification when a turn ends, so you know the agent is

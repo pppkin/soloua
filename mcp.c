@@ -1,4 +1,7 @@
 /*
+  Copyright (C) 2026 Soloua authors
+  SPDX-License-Identifier: LGPL-3.0-or-later
+
   Minimal MCP (Model Context Protocol) client for Soloua.
   Servers are configured in mcp.json (standard mcpServers object) and their
   tools are exposed to the model as mcp__<server>__<tool>. Transports: stdio
@@ -840,17 +843,26 @@ void mcp_call_tool(const char *name, json_object *args, TOOLRES *res) {
   res->is_error = iserr;
 }
 
-void mcp_list_info(void) {
-  if(NSRV == 0) {
-    puts("(no MCP servers configured)");
-    return;
-  }
+json_object *mcp_list_info(void) {
+  json_object *arr = json_object_new_array();
   for(int i = 0; i < NSRV; i++) {
     MSRV *s = &SRVS[i];
-    printf("%s\t%s\t%d tools%s\n", s->name,
-           s->url ? s->url : (s->command ? s->command : ""), s->ntools,
-           s->failed ? " (failed)" : "");
-    for(int j = 0; j < s->ntools; j++)
-      printf("  %s -> %s\n", s->tools[j].name, s->tools[j].orig);
+    json_object *o = json_object_new_object();
+    json_object *tools = json_object_new_array();
+    A(o, "name", S(s->name));
+    A(o, "target", S(s->url ? s->url : (s->command ? s->command : "")));
+    A(o, "tools", N(s->ntools));
+    A(o, "failed", B(s->failed ? 1 : 0));
+    for(int j = 0; j < s->ntools; j++) {
+      json_object *t = json_object_new_object();
+      A(t, "name", S(s->tools[j].name));
+      A(t, "orig", S(s->tools[j].orig));
+      json_object_array_add(tools, t);
+    }
+    A(o, "tool_list", tools);
+    json_object_array_add(arr, o);
   }
+  json_object *out = json_object_new_object();
+  A(out, "servers", arr);
+  return out;
 }

@@ -1,4 +1,7 @@
 /*
+  Copyright (C) 2026 Soloua authors
+  SPDX-License-Identifier: LGPL-3.0-or-later
+
   Soloua plugin hooks.
 
   Plugins are shared libraries exporting fixed hook symbols (see
@@ -1261,15 +1264,16 @@ void plugin_turn_end_hook(const char *status, const char *reply, long long durat
   free(ctxs);
 }
 
-void plugin_list_info(void) {
-  if(!NPLUGIN) {
-    puts("(no plugins)");
-    return;
-  }
+json_object *plugin_list_info(void) {
+  json_object *arr = json_object_new_array();
   for(int i = 0; i < NPLUGIN; i++) {
     PLUGIN *p = &PLUGINS[i];
+    json_object *o = json_object_new_object();
+    A(o, "name", S(p->name));
+    A(o, "path", S(p->path ? p->path : ""));
     if(p->error) {
-      printf("%s\tERROR: %s\t%s\n", p->name, p->error, p->path);
+      A(o, "error", S(p->error));
+      json_object_array_add(arr, o);
       continue;
     }
     BUF h; bg(&h);
@@ -1279,9 +1283,15 @@ void plugin_list_info(void) {
       bs(&h, HOOKS[k].event);
     }
     const char *label = p->label && *p->label ? p->label : p->name;
-    printf("%s\t%s\t%s\t%s%s%s\n", label, h.p ? h.p : "", p->desc ? p->desc : "", p->path,
-           (p->flags & SOLOUA_PLUGIN_FAIL_CLOSED) ? "\tfail_closed" : "",
-           p->disabled ? "\tdisabled" : "");
+    A(o, "label", S(label));
+    A(o, "hooks", S(h.p ? h.p : ""));
+    A(o, "desc", S(p->desc ? p->desc : ""));
+    A(o, "fail_closed", B((p->flags & SOLOUA_PLUGIN_FAIL_CLOSED) ? 1 : 0));
+    A(o, "disabled", B(p->disabled ? 1 : 0));
     bfree(&h);
+    json_object_array_add(arr, o);
   }
+  json_object *out = json_object_new_object();
+  A(out, "plugins", arr);
+  return out;
 }

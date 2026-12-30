@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Soloua authors
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
 """Run a fast memory-checked subset of the end-to-end tests under Valgrind.
 
 Usage: python3 tests/valgrind.py [--full] [path-to-soloua-debug] [test-filter ...]

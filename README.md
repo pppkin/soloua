@@ -14,10 +14,12 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 | [`docs/mcp.md`](docs/mcp.md) | MCP stdio / Streamable HTTP servers and per-project configuration |
 | [`docs/plugins.md`](docs/plugins.md) | Shared-library hook plugins and the C ABI |
 | [`docs/codemode.md`](docs/codemode.md) | LuaJIT codemode, custom tools, limits, and sandbox contract |
+| [`docs/library.md`](docs/library.md) | `libsoloua` shared/static engine library: API, events, operations, linking |
 
 ## Features
 
 - Single C99 binary linked against `libcurl`, `json-c`, `readline`, and `LuaJIT`; no framework, runtime dependency manager, or daemon.
+- The engine is also a library (`libsoloua.so`, plus `libsoloua.a`, public header `libsoloua.h`); the REPL is a thin front end dynamically linked against it that uses only the public interface (see [`docs/library.md`](docs/library.md)).
 - readline REPL with slash commands and Tab completion; `-p/--prompt` runs one task and exits.
 - OpenAI-compatible chat-completions provider with SSE streaming by default (plain JSON responses still accepted); one session per working directory.
 - Built-in tools: `read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`; `read` also attaches images (JPEG, non-animated PNG, GIF, WebP, BMP detected by content).
@@ -35,7 +37,7 @@ sudo apt install build-essential pkg-config libcurl4-openssl-dev libjson-c-dev l
 # Alpine:  sudo apk add build-base pkgconf curl-dev json-c-dev readline-dev luajit-dev
 # Void:    sudo xbps-install -S gcc make pkg-config curl-devel json-c-devel readline-devel luajit-devel
 
-make                # build ./soloua
+make                # build libsoloua.so, libsoloua.a, and ./soloua
 make test           # offline end-to-end tests; no network or API key required
 make sanitize       # ASan + UBSan build and full test run
 make coverage       # gcov line/branch report with regression floors
@@ -106,7 +108,7 @@ Settings are read from a line-oriented `key = value` file selected by `-c/--conf
 | `verbose` | `SOLOUA_VERBOSE` | `false` |
 | `stream` | `SOLOUA_STREAM` | `true` |
 
-Additional variables: `SOLOUA_CONFIG` (config file path), `SOLOUA_MCP_CONFIG` (extra MCP config loaded last), `TMPDIR` and `SHELL` (fallbacks). Full semantics, precedence, and session-file interaction are documented in [`docs/config.md`](docs/config.md); the parser and schema table live in [`main.c`](main.c).
+Additional variables: `SOLOUA_CONFIG` (config file path), `SOLOUA_MCP_CONFIG` (extra MCP config loaded last), `TMPDIR` and `SHELL` (fallbacks). Full semantics, precedence, and session-file interaction are documented in [`docs/config.md`](docs/config.md); the parser and schema table live in [`engine.c`](engine.c).
 
 The session ID (UUID) is stored in `.soloua_sess.json` and sent as the `session_header` header on provider requests; it is never placed in the request body. Config-file changes apply on restart; REPL commands such as `/model` apply immediately.
 
@@ -131,7 +133,7 @@ Responses stream over SSE by default (`stream = true`, requesting `stream_option
 
 ## Skills
 
-Agent Skills in the `SKILL.md` format are discovered at startup and on `/refresh skills` from config dir `skills/<name>/SKILL.md`, git root and cwd `.agents/skills/` and `.soloua/skills/`. Only name, description, and path are injected into the system prompt; the body is read by the model when relevant. `/skills` lists skills and `/<skill-name> [arguments]` invokes one. Implementation: [`main.c`](main.c) (skill discovery and prompt injection); details: [`docs/skills.md`](docs/skills.md).
+Agent Skills in the `SKILL.md` format are discovered at startup and on `/refresh skills` from config dir `skills/<name>/SKILL.md`, git root and cwd `.agents/skills/` and `.soloua/skills/`. Only name, description, and path are injected into the system prompt; the body is read by the model when relevant. `/skills` lists skills and `/<skill-name> [arguments]` invokes one. Implementation: [`engine.c`](engine.c) (skill discovery and prompt injection); details: [`docs/skills.md`](docs/skills.md).
 
 ## MCP
 
@@ -213,4 +215,4 @@ return {count = #lines, lines = lines}
 
 ## License
 
-Soloua is licensed under the GNU General Public License v3.0 (GPLv3). See [`LICENSE`](LICENSE).
+Soloua is licensed under the GNU Lesser General Public License v3.0 or later (LGPL-3.0-or-later). See [`LICENSE`](LICENSE) for the LGPLv3 terms and [`COPYING`](COPYING) for the GNU GPLv3 terms they supplement. Programs can link `libsoloua` under the LGPL without adopting the LGPL themselves; modifications to the library stay under the LGPL.

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Soloua authors
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
 """Offline end-to-end tests for Soloua. No network, no API key.
 
 Usage: python3 tests/soloua_tests.py [path-to-soloua]
@@ -3763,6 +3766,110 @@ def test_config_and_runtime_error_edges():
         httpd.server_close()
 
 
+
+LIB_CONSUMER_SRC = r"""
+#include "libsoloua.h"
+#include <stdio.h>
+#include <string.h>
+
+static char last_event[65536];
+static int events = 0;
+
+static void sink(void *ud, const char *ev) {
+  (void)ud;
+  events++;
+  snprintf(last_event, sizeof last_event, "%s", ev ? ev : "");
+}
+
+int main(void) {
+  soloua_options o;
+  memset(&o, 0, sizeof o);
+  o.size = sizeof o;
+  o.on_event = sink;
+  char *err = 0;
+  soloua_ctx *ctx = soloua_open(&o, &err);
+  if(!ctx) return 2;
+  char *st = soloua_op(ctx, "status", 0);
+  if(!st || !strstr(st, "\"endpoint\"")) return 3;
+  soloua_free(st);
+  if(soloua_start(ctx, 0) != 0) return 4;
+  char *res = soloua_op(ctx, "model", "{\"set\":\"lib-model\"}");
+  if(!res || !strstr(res, "lib-model")) return 5;
+  soloua_free(res);
+  if(soloua_send(ctx, "hello") != 0) return 6;
+  if(events < 2) return 7;
+  if(!strstr(last_event, "\"type\":\"turn_end\"") || !strstr(last_event, "\"status\":\"ok\"")) return 8;
+  soloua_close(ctx);
+  return 0;
+}
+"""
+
+
+def test_library_public_boundary():
+    # The CLI front end must include only the public header, never engine internals.
+    with open(os.path.join(REPO, "main.c")) as f:
+        main_src = f.read()
+    check('#include "libsoloua.h"' in main_src, "CLI includes the public engine header")
+    check('#include "soloua.h"' not in main_src, "CLI does not include the internal header")
+    lib = os.path.join(REPO, "libsoloua.so")
+    check(os.path.isfile(lib), "libsoloua.so is built")
+    if not os.path.isfile(os.path.join(REPO, "libsoloua.a")):
+        check(False, "libsoloua.a is built")
+    if not os.path.isfile(lib):
+        return
+    d = make_workdir()
+    src = os.path.join(d, "consumer.c")
+    exe = os.path.join(d, "consumer")
+    with open(src, "w") as f:
+        f.write(LIB_CONSUMER_SRC)
+    pc = subprocess.run(["pkg-config", "--libs", "libcurl", "json-c", "luajit"],
+                        capture_output=True, text=True)
+    libs = pc.stdout.split() + ["-lm", "-ldl"] if pc.returncode == 0 else ["-lcurl", "-ljson-c", "-lluajit-5.1", "-lm", "-ldl"]
+    # --coverage keeps the consumer linkable against a coverage-built library.
+    build = subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "--coverage", "-I", REPO,
+                            "-o", exe, src, "-L", REPO, "-lsoloua",
+                            "-Wl,-rpath," + REPO] + libs, capture_output=True, text=True)
+    check(build.returncode == 0, "external consumer links libsoloua.so with only libsoloua.h",
+          build.stdout + build.stderr)
+    if build.returncode != 0:
+        return
+    srv = Server([{"role": "assistant", "content": "hi from lib"}])
+    scratch = tempfile.mkdtemp(prefix="soloua-test-tmp-")
+    TMP_ROOTS.append(scratch)
+    e = os.environ.copy()
+    e.update({"SOLOUA_ENDPOINT": f"http://127.0.0.1:{srv.port}/api", "SOLOUA_API_KEY": "test",
+              "NO_COLOR": "1", "SOLOUA_TMPDIR": scratch,
+              "SOLOUA_CONFIG": os.path.join(scratch, "no-such-config")})
+    p = subprocess.run([exe], cwd=d, env=e, capture_output=True, text=True, timeout=20)
+    srv.close()
+    check(p.returncode == 0, "library consumer drives open/start/op/send/close",
+          f"rc={p.returncode} out={p.stdout[:200]} err={p.stderr[:200]}")
+    check(len(srv.requests) == 1 and srv.requests[0].get("model") == "lib-model",
+          "library consumer sends the model set through an op", str(srv.requests[:1]))
+    # The consumer is dynamically linked, and the shared library exports only the public API.
+    if shutil.which("readelf"):
+        rd = subprocess.run(["readelf", "-d", exe], capture_output=True, text=True)
+        check("NEEDED" in rd.stdout and "libsoloua.so.0" in rd.stdout,
+              "consumer requests libsoloua.so.0 at load time", rd.stdout)
+        so = os.path.join(REPO, "libsoloua.so.0")
+        rd2 = subprocess.run(["readelf", "-d", so], capture_output=True, text=True)
+        check("SONAME" in rd2.stdout and "libsoloua.so.0" in rd2.stdout,
+              "shared library carries SONAME libsoloua.so.0", rd2.stdout)
+    if shutil.which("nm"):
+        nm = subprocess.run(["nm", "-D", "--defined-only", os.path.join(REPO, "libsoloua.so.0")],
+                            capture_output=True, text=True)
+        exported = {line.split()[-1] for line in nm.stdout.splitlines()
+                    if line.split() and len(line.split()) >= 3}
+        public = {"soloua_open", "soloua_start", "soloua_close", "soloua_send", "soloua_cancel",
+                  "soloua_op", "soloua_free", "soloua_plugin_worker"}
+        check(all(name in exported for name in public),
+              "shared library exports the public API", str(sorted(exported)))
+        # mangle_path is a gcov runtime symbol present only in --coverage builds.
+        leaked = sorted(n for n in exported
+                        if not n.startswith("_") and n not in public and n != "mangle_path")
+        check(not leaked, "shared library hides internal symbols", str(leaked))
+
+
 def main():
     tests = [
         test_schemas_and_provider,
@@ -3839,6 +3946,7 @@ def main():
         test_malformed_tool_call_shapes,
         test_config_and_runtime_error_edges,
         test_interrupts,
+        test_library_public_boundary,
     ]
     filters = [a for a in sys.argv[2:] if a and not a.startswith("--skip=")]
     skips = [a[len("--skip="):] for a in sys.argv[2:] if a.startswith("--skip=")]

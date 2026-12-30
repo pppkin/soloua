@@ -14,10 +14,12 @@
 | [`docs/mcp.md`](docs/mcp.md) | MCP stdio / Streamable HTTP servers 与项目级配置 |
 | [`docs/plugins.md`](docs/plugins.md) | 共享库 hook 插件与 C ABI |
 | [`docs/codemode.md`](docs/codemode.md) | LuaJIT codemode、自定义工具、限制与沙盒约定 |
+| [`docs/library.md`](docs/library.md) | `libsoloua` 共享/静态引擎库：API、事件、操作与链接方式 |
 
 ## 特性
 
 - 单个 C99 二进制，链接 `libcurl`、`json-c`、`readline`、`LuaJIT`；无框架、无运行时依赖管理、无守护进程。
+- 引擎同时构建为库（`libsoloua.so` 与 `libsoloua.a`，公开头文件 `libsoloua.h`）；REPL 是动态链接它、仅使用公开接口的薄前端（见 [`docs/library.md`](docs/library.md)）。
 - readline REPL，支持斜杠命令与 Tab 补全；`-p/--prompt` 执行单个任务后退出。
 - OpenAI-compatible chat-completions provider，默认使用 SSE 流式响应（也接受普通 JSON 响应）；每个工作目录对应一个会话。
 - 内置工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`；`read` 同时支持图片（按内容识别 JPEG、非动图 PNG、GIF、WebP、BMP）。
@@ -35,7 +37,7 @@ sudo apt install build-essential pkg-config libcurl4-openssl-dev libjson-c-dev l
 # Alpine:  sudo apk add build-base pkgconf curl-dev json-c-dev readline-dev luajit-dev
 # Void:    sudo xbps-install -S gcc make pkg-config curl-devel json-c-devel readline-devel luajit-devel
 
-make                # 生成 ./soloua
+make                # 生成 libsoloua.so、libsoloua.a 与 ./soloua
 make test           # 离线端到端测试，不需要网络或 API key
 make sanitize       # ASan + UBSan 构建并运行全量测试
 make coverage       # gcov 行/分支覆盖率报告与回归阈值
@@ -106,7 +108,7 @@ soloua -r -p "continue"  # 先恢复当前 .soloua_sess.json
 | `verbose` | `SOLOUA_VERBOSE` | `false` |
 | `stream` | `SOLOUA_STREAM` | `true` |
 
-其他变量：`SOLOUA_CONFIG`（配置文件路径）、`SOLOUA_MCP_CONFIG`（最后加载的额外 MCP 配置）、`TMPDIR` 与 `SHELL`（回退）。完整语义、优先级及与会话文件的交互见 [`docs/config.md`](docs/config.md)；解析逻辑与 schema 表位于 [`main.c`](main.c)。
+其他变量：`SOLOUA_CONFIG`（配置文件路径）、`SOLOUA_MCP_CONFIG`（最后加载的额外 MCP 配置）、`TMPDIR` 与 `SHELL`（回退）。完整语义、优先级及与会话文件的交互见 [`docs/config.md`](docs/config.md)；解析逻辑与 schema 表位于 [`engine.c`](engine.c)。
 
 会话 ID（UUID）保存在 `.soloua_sess.json` 中，并作为 `session_header` 请求头发送；它不会出现在请求体中。配置文件修改在重启后生效；`/model` 等 REPL 命令立即生效。
 
@@ -131,7 +133,7 @@ soloua -r -p "continue"  # 先恢复当前 .soloua_sess.json
 
 ## Skills
 
-`SKILL.md` 格式的 Agent Skills 在启动时及 `/refresh skills` 时被发现，查找位置为 config dir 的 `skills/<name>/SKILL.md`、git root 与 cwd 的 `.agents/skills/` 和 `.soloua/skills/`。仅名称、描述与路径被注入 system prompt；正文由模型在需要时读取。`/skills` 列出技能，`/<skill-name> [arguments]` 调用技能。实现位于 [`main.c`](main.c)（技能发现与 prompt 注入）；细节见 [`docs/skills.md`](docs/skills.md)。
+`SKILL.md` 格式的 Agent Skills 在启动时及 `/refresh skills` 时被发现，查找位置为 config dir 的 `skills/<name>/SKILL.md`、git root 与 cwd 的 `.agents/skills/` 和 `.soloua/skills/`。仅名称、描述与路径被注入 system prompt；正文由模型在需要时读取。`/skills` 列出技能，`/<skill-name> [arguments]` 调用技能。实现位于 [`engine.c`](engine.c)（技能发现与 prompt 注入）；细节见 [`docs/skills.md`](docs/skills.md)。
 
 ## MCP
 
@@ -213,4 +215,4 @@ return {count = #lines, lines = lines}
 
 ## 许可证
 
-Soloua 以 GNU General Public License v3.0（GPLv3）授权。见 [`LICENSE`](LICENSE)。
+Soloua 以 GNU Lesser General Public License v3.0 或更高版本（LGPL-3.0-or-later）授权。LGPLv3 条款见 [`LICENSE`](LICENSE)，其补充的 GNU GPLv3 条款见 [`COPYING`](COPYING)。前端程序可以按 LGPL 链接 `libsoloua` 而无需自身采用 LGPL；对库本身的修改仍需保持 LGPL。

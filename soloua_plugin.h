@@ -1,4 +1,7 @@
 /*
+  Copyright (C) 2026 Soloua authors
+  SPDX-License-Identifier: LGPL-3.0-or-later
+
   Soloua plugin ABI (version 1).
 
   A plugin is a shared library (.so on Linux, .so or .dylib on macOS) that

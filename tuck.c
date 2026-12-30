@@ -1,3 +1,8 @@
+/*
+  Copyright (C) 2026 Soloua authors
+  SPDX-License-Identifier: LGPL-3.0-or-later
+*/
+
 #include "soloua.h"
 #include <ctype.h>
 #include <errno.h>
@@ -20,7 +25,7 @@
 #define OVERSIZED_TAIL_FACTOR 2.5
 #define STABLE_CONSOLIDATE_AT 0.5
 
-/* CFG_CONTEXT_WINDOW / CFG_RESERVE_TOKENS / CFG_CUT_AT are defined in main.c. */
+/* CFG_CONTEXT_WINDOW / CFG_RESERVE_TOKENS / CFG_CUT_AT come from the engine context. */
 static long RESOLVED_WINDOW = 0;
 static int RESOLVED_SOURCE = 0; /* 1 config/env, 2 api, 3 default */
 static char *RESOLVED_KEY = 0;
@@ -994,8 +999,7 @@ int tuck_compact(int force) {
   free(summary);
   free(stable);
   session_tools_changed();
-  printf("--- context compacted: %ld -> %ld tokens, kept from #%zu ---\n", before, after, boundary);
-  fflush(stdout);
+  eng_event_compacted(before, after, boundary);
   return 1;
 }
 
@@ -1011,24 +1015,29 @@ int tuck_maybe_compact(void) {
   return tuck_compact(0);
 }
 
-void tuck_context_info(void) {
+json_object *tuck_context_info(void) {
   int src = 0;
   long window = resolve_context_window(&src);
   long room = compute_room(window, CFG_RESERVE_TOKENS);
   long band = compute_band(room, CFG_CUT_AT);
   long est = estimate_current_request();
   const char *src_name = src == 1 ? "config/env" : src == 2 ? "api" : "default";
-  printf("context_window = %ld (%s)\n", window, src_name);
-  printf("reserve_tokens = %ld\n", CFG_RESERVE_TOKENS);
-  printf("cut_at = %g\n", CFG_CUT_AT);
-  printf("estimated tokens = %ld / band %ld (room %ld)\n", est, band, room);
+  json_object *o = json_object_new_object();
+  A(o, "window", json_object_new_int64(window));
+  A(o, "source", S(src_name));
+  A(o, "reserve_tokens", json_object_new_int64(CFG_RESERVE_TOKENS));
+  A(o, "cut_at", D(CFG_CUT_AT));
+  A(o, "estimated", json_object_new_int64(est));
+  A(o, "band", json_object_new_int64(band));
+  A(o, "room", json_object_new_int64(room));
   json_object *co = valid_compaction();
   if(co) {
-    printf("compaction = summary kept from #%d, tokens_before %d\n",
-           GN(co, "first_kept_index", 0), GN(co, "tokens_before", 0));
-  } else {
-    puts("compaction = none");
-  }
+    json_object *c = json_object_new_object();
+    A(c, "first_kept_index", N(GN(co, "first_kept_index", 0)));
+    A(c, "tokens_before", N(GN(co, "tokens_before", 0)));
+    A(o, "compaction", c);
+  } else A(o, "compaction", json_object_new_null());
+  return o;
 }
 
 /* ------------------------------------------------------------------------- */
