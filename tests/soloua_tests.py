@@ -406,7 +406,7 @@ def test_schemas_and_provider():
     check("Agent Soloua ready" in r["err"], "non-interactive banner goes to stderr")
     contains(r["out"], "hello", "assistant content printed")
     sysmsg = req["messages"][0]["content"]
-    contains(sysmsg, "soloua -c schema", "system prompt advertises config schema")
+    contains(sysmsg, "soloua -C schema", "system prompt advertises config schema")
     contains(sysmsg, "/config", "system prompt advertises /config")
     contains(sysmsg, "config-file edits apply on restart", "system prompt explains config reload behavior")
 
@@ -712,13 +712,14 @@ def test_config_self_description():
                 "timeout = 7\n"
                 "context_window = 32k\n")
     srv = Server([])
-    r = run(None, args=["-c", "schema"], server=srv, env={"SOLOUA_CONFIG": cfg})
+    r = run(None, args=["-C", "schema"], server=srv, env={"SOLOUA_CONFIG": cfg})
     keys = ["endpoint", "api_key", "model", "reasoning_effort", "temperature", "timeout",
             "system_prompt", "tmpdir", "user_agent", "session_header", "shell", "no_color",
             "reasoning_color", "tool_color", "context_window", "reserve_tokens", "cut_at",
             "verbose", "stream"]
     check(r["rc"] == 0, "config schema exits 0", r)
     contains(r["out"], "Format: one key = value per line", "schema describes file format")
+    contains(r["out"], "-c/--config", "schema shows -c lookup")
     contains(r["out"], "$SOLOUA_CONFIG", "schema shows SOLOUA_CONFIG lookup")
     contains(r["out"], "$XDG_CONFIG_HOME/soloua/config", "schema shows XDG lookup")
     contains(r["out"], "$HOME/.config/soloua/config", "schema shows HOME lookup")
@@ -730,14 +731,14 @@ def test_config_self_description():
         contains(r["out"], env, "schema lists environment %s" % env)
 
     # config init is the single source for the checked-in template.
-    p = subprocess.run([BIN, "-c", "init"], capture_output=True, text=True, timeout=20)
+    p = subprocess.run([BIN, "-C", "init"], capture_output=True, text=True, timeout=20)
     template = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.example")
     with open(template) as f:
         expected = f.read()
     check(p.returncode == 0 and p.stdout == expected,
-          "config.example matches soloua -c init", p.stderr[:200])
+          "config.example matches soloua -C init", p.stderr[:200])
 
-    r = run(None, args=["-c", "path"], server=srv, env={"SOLOUA_CONFIG": cfg})
+    r = run(None, args=["-C", "path"], server=srv, env={"SOLOUA_CONFIG": cfg})
     contains(r["out"], "selected config file: %s" % cfg, "config path prints SOLOUA_CONFIG")
     contains(r["out"], "state: loaded", "config path reports loaded file")
     contains(r["out"], "config dir: %s" % d, "config path prints config dir")
@@ -747,20 +748,20 @@ def test_config_self_description():
     xcfg = os.path.join(xdg, "soloua", "config")
     with open(xcfg, "w") as f:
         f.write("# empty\n")
-    r = run(None, args=["-c", "path"], server=srv,
+    r = run(None, args=["-C", "path"], server=srv,
             env={"SOLOUA_CONFIG": None, "XDG_CONFIG_HOME": xdg})
     contains(r["out"], "selected config file: %s" % xcfg, "config path falls back to XDG")
     contains(r["out"], "state: loaded", "XDG config is loaded")
 
     home = os.path.join(d, "home")
     os.makedirs(home)
-    r = run(None, args=["-c", "path"], server=srv,
+    r = run(None, args=["-C", "path"], server=srv,
             env={"SOLOUA_CONFIG": None, "XDG_CONFIG_HOME": None, "HOME": home})
     expected_home = os.path.join(home, ".config", "soloua", "config")
     contains(r["out"], "selected config file: %s" % expected_home, "config path falls back to HOME")
     contains(r["out"], "state: not found", "missing HOME config reported as not found")
 
-    r = run(None, args=["-c", "show"], server=srv,
+    r = run(None, args=["-C", "show"], server=srv,
             env={"SOLOUA_CONFIG": cfg, "SOLOUA_ENDPOINT": None,
                  "SOLOUA_MODEL": "env-model", "SOLOUA_API_KEY": "env-secret"})
     contains(r["out"], "= http://127.0.0.1:1/api (config)", "config show prints config value")
@@ -782,7 +783,7 @@ def test_config_self_description():
         })
     })
     missing = os.path.join(d, "missing.conf")
-    r = run(None, args=["-c", "show"], server=srv, workdir=sess_dir,
+    r = run(None, args=["-C", "show"], server=srv, workdir=sess_dir,
             env={"SOLOUA_CONFIG": missing})
     contains(r["out"], "= model-id (default)", "config show ignores session file at startup")
     r = run(None, args=["--resume"], server=srv, workdir=sess_dir,
@@ -798,8 +799,30 @@ def test_config_self_description():
     bad = os.path.join(d, "bad.conf")
     with open(bad, "w") as f:
         f.write("bogus = 1\n")
-    r = run(None, args=["-c", "show"], server=srv, env={"SOLOUA_CONFIG": bad})
-    contains(r["err"], "run: soloua -c schema", "unknown config key points to config schema")
+    r = run(None, args=["-C", "show"], server=srv, env={"SOLOUA_CONFIG": bad})
+    contains(r["err"], "run: soloua -C schema", "unknown config key points to config schema")
+
+    other = os.path.join(d, "other.conf")
+    with open(other, "w") as f:
+        f.write("endpoint = http://config.invalid/api\n"
+                "model = cli-model\n")
+    r = run(None, args=["-c", other, "-C", "path"], server=srv,
+            env={"SOLOUA_CONFIG": cfg})
+    contains(r["out"], "-c/--config = %s (selected)" % other,
+             "config path reports -c override")
+    contains(r["out"], "selected config file: %s" % other, "-c overrides SOLOUA_CONFIG")
+    contains(r["out"], "config dir: %s" % d, "-c sets config dir")
+
+    r = run(None, args=["--config=" + other, "-C", "show"], server=srv,
+            env={"SOLOUA_CONFIG": cfg, "SOLOUA_ENDPOINT": None})
+    contains(r["out"], "= cli-model (config)", "--config feeds config show")
+    contains(r["out"], "= http://config.invalid/api (config)", "--config file endpoint")
+    check("cfg-model" not in r["out"], "-c file overrides SOLOUA_CONFIG", r["out"])
+
+    r = run([{"role": "assistant", "content": "ok"}], args=["-c", other, "-p", "go"])
+    check(r["rc"] == 0 and r["requests"] and
+          r["requests"][0].get("model") == "cli-model",
+          "-c file applies to one-shot runs", r)
     srv.close()
 
 
@@ -810,7 +833,10 @@ def test_cli_flags_and_errors():
           "bare positional prompt is rejected", r)
     r = run(None, args=["config", "schema"], server=srv)
     check(r["rc"] == 2 and "unexpected argument: config" in r["err"],
-          "old bare config subcommand is rejected", r)
+          "positional config subcommand is rejected", r)
+    r = run(None, args=["-C", "schema", "extra"], server=srv)
+    check(r["rc"] == 2 and "unexpected argument: extra" in r["err"],
+          "extra argument after -C is rejected", r)
     r = run(None, args=["-p", "go", "extra"], server=srv)
     check(r["rc"] == 2 and "unexpected argument: extra" in r["err"],
           "extra argument after -p is rejected", r)
@@ -823,17 +849,17 @@ def test_cli_flags_and_errors():
     r = run(None, args=["-p", "   "], server=srv)
     check(r["rc"] == 2 and "non-empty task" in r["err"],
           "empty prompt is rejected", r)
-    r = run(None, args=["-c", "bogus"], server=srv)
-    check(r["rc"] == 2 and "Usage: soloua -c <path|schema|show|init>" in r["err"],
+    r = run(None, args=["-C", "bogus"], server=srv)
+    check(r["rc"] == 2 and "Usage: soloua -C <path|schema|show|init>" in r["err"],
           "unknown config action is rejected", r)
-    r = run(None, args=["-c", "schema", "-p", "go"], server=srv)
+    r = run(None, args=["-C", "schema", "-p", "go"], server=srv)
     check(r["rc"] == 2 and "cannot be combined" in r["err"],
           "config action cannot be combined with a prompt", r)
+    r = run(None, args=["-c", ""], server=srv)
+    check(r["rc"] == 2 and "non-empty path" in r["err"],
+          "empty -c value is rejected", r)
     check(len(srv.requests) == 0, "CLI parse errors send no provider request",
           str(srv.requests))
-    r = run(None, args=["--config=schema"], server=srv)
-    check(r["rc"] == 0 and "Soloua configuration schema" in r["out"],
-          "--config=schema works", r)
     r = run(None, args=["--help"], server=srv)
     check(r["rc"] == 0 and "Usage: soloua [options]" in r["out"] and
           "-p, --prompt <text>" in r["out"], "--help documents flag-only CLI", r)
@@ -3661,7 +3687,7 @@ def test_config_and_runtime_error_edges():
                 b"temperature = nan\n"
                 b"malformed line\n")
     srv = Server([])
-    r = run(None, args=["-c", "show"], server=srv, env={"SOLOUA_CONFIG": cfg})
+    r = run(None, args=["-C", "show"], server=srv, env={"SOLOUA_CONFIG": cfg})
     srv.close()
     check(r["rc"] == 0, "invalid config values still allow startup", r)
     for needle in ["invalid timeout", "invalid no_color",
@@ -3677,7 +3703,7 @@ def test_config_and_runtime_error_edges():
     srv = Server([])
     r = run(None, args=["-c", ""], server=srv)
     srv.close()
-    check(r["rc"] == 2 and "Usage: soloua -c" in r["err"], "empty -c value shows usage", r)
+    check(r["rc"] == 2 and "non-empty path" in r["err"], "empty -c value is rejected", r)
 
     corrupt = make_workdir({".soloua_sess.json": "not json"})
     srv = Server([])

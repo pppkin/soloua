@@ -162,6 +162,7 @@ void read_fd_until(int fd, BUF *b, double deadline, int *status) {
 }
 
 char *config_dir(void) {
+  if(CFG_FILE_ARG && *CFG_FILE_ARG) return path_dirname(CFG_FILE_ARG);
   const char *cfg = getenv("SOLOUA_CONFIG");
   if(cfg && *cfg) return path_dirname(cfg);
   const char *xdg = getenv("XDG_CONFIG_HOME");

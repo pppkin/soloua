@@ -32,6 +32,7 @@ void __gcov_dump(void);
 #include <json-c/json.h>
 
 /* Owned by main.c */
+extern const char *CFG_FILE_ARG; /* -c/--config override, 0 when unset */
 extern char *TMP;
 extern int TO;
 extern int CLR;

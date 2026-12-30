@@ -64,10 +64,10 @@ cp config.example ~/.config/soloua/config   # 设置 endpoint、api_key、model
 在 agent 工作的目录中启动 Soloua。endpoint、key 与 model 也可通过 `SOLOUA_ENDPOINT`、`SOLOUA_API_KEY`、`SOLOUA_MODEL` 提供。配置是自描述的：
 
 ```sh
-soloua -c path     # 查找顺序与加载状态
-soloua -c schema   # 每个 key 的类型、默认值与环境变量
-soloua -c show     # 生效值及其来源（不打印 API key）
-soloua -c init     # 带注释的模板（与 config.example 相同）
+soloua -C path     # 查找顺序与加载状态
+soloua -C schema   # 每个 key 的类型、默认值与环境变量
+soloua -C show     # 生效值及其来源（不打印 API key）
+soloua -C init     # 带注释的模板（与 config.example 相同）
 ```
 
 无需进入 REPL 即可执行单个任务；答案与进度输出到 stdout，banner 输出到 stderr：
@@ -78,11 +78,11 @@ soloua -p '!make test'   # 直接运行 shell 命令；退出码为该命令的�
 soloua -r -p "continue"  # 先恢复当前 .soloua_sess.json
 ```
 
-非交互退出码：`0` 成功，`1` 请求或模型失败，`130` Ctrl-C；`!cmd` 返回命令自身的退出码。其他 CLI 选项：`-h/--help` 打印用法与命令列表，`-V/--version` 打印版本。位置参数与未知选项均视为错误。
+非交互退出码：`0` 成功，`1` 请求或模型失败，`130` Ctrl-C；`!cmd` 返回命令自身的退出码。其他 CLI 选项：`-c/--config <file>` 指定配置文件，`-C/--config-info <path|schema|show|init>` 探查配置，`-h/--help` 打印用法与命令列表，`-V/--version` 打印版本。位置参数与未知选项均视为错误。
 
 ## 配置
 
-配置从按行排列的 `key = value` 文件读取，路径依次为 `$SOLOUA_CONFIG`、`$XDG_CONFIG_HOME/soloua/config`、`~/.config/soloua/config`。环境变量覆盖配置文件。配置文件所在目录称为 config dir，同时存放 `AGENTS.md`、`skills/`、`commands/`、`mcp.json`、`plugins/` 与 `tools.json`。可复制的模板为 [`config.example`](config.example)，由 `soloua -c init` 生成。
+配置从按行排列的 `key = value` 文件读取，路径依次为 `-c/--config` 指定的文件、`$SOLOUA_CONFIG`、`$XDG_CONFIG_HOME/soloua/config`、`~/.config/soloua/config`。环境变量覆盖配置文件。配置文件所在目录称为 config dir，同时存放 `AGENTS.md`、`skills/`、`commands/`、`mcp.json`、`plugins/` 与 `tools.json`。可复制的模板为 [`config.example`](config.example)，由 `soloua -C init` 生成。
 
 | Key | 环境变量 | 默认值 |
 | --- | --- | --- |
