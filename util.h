@@ -21,7 +21,6 @@ void __gcov_dump(void);
 #define COV_DUMP() ((void)0)
 #endif
 
-#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

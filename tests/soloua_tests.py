@@ -3266,7 +3266,8 @@ def test_bark_notify_example():
         check(path == "/k%2Fey%2B1", "bark key is URL-encoded in path", path)
         contains(ctype, "application/json", "bark request uses JSON content type")
         check(payload.get("group") == "soloua-test", "bark payload uses config group", str(payload))
-        check(payload.get("copy") == d, "bark payload copies cwd", str(payload))
+        d_real = os.path.realpath(d)
+        check(payload.get("copy") == d_real, "bark payload copies cwd", str(payload))
         check(payload.get("level") == "active", "bark payload level active", str(payload))
         contains(payload.get("title", ""), "soloua 任务结束",
                  "bark title announces turn end", str(payload))
@@ -3274,7 +3275,7 @@ def test_bark_notify_example():
                  "bark title includes project name", str(payload))
         check(payload.get("body") == "all done here read it",
               "bark body is cleaned reply summary", str(payload))
-        contains(payload.get("subtitle", ""), d,
+        contains(payload.get("subtitle", ""), d_real,
                  "bark subtitle includes cwd", str(payload))
     write_cfg(3600)
     srv2 = Server([{"role": "assistant", "content": "too quick"}])
@@ -3811,8 +3812,10 @@ def test_library_public_boundary():
         main_src = f.read()
     check('#include "libsoloua.h"' in main_src, "CLI includes the public engine header")
     check('#include "soloua.h"' not in main_src, "CLI does not include the internal header")
-    lib = os.path.join(REPO, "libsoloua.so")
-    check(os.path.isfile(lib), "libsoloua.so is built")
+    darwin = sys.platform == "darwin"
+    libname = "libsoloua.dylib" if darwin else "libsoloua.so"
+    lib = os.path.join(REPO, libname)
+    check(os.path.isfile(lib), libname + " is built")
     if not os.path.isfile(os.path.join(REPO, "libsoloua.a")):
         check(False, "libsoloua.a is built")
     if not os.path.isfile(lib):
@@ -3824,12 +3827,13 @@ def test_library_public_boundary():
         f.write(LIB_CONSUMER_SRC)
     pc = subprocess.run(["pkg-config", "--libs", "libcurl", "json-c", "luajit"],
                         capture_output=True, text=True)
-    libs = pc.stdout.split() + ["-lm", "-ldl"] if pc.returncode == 0 else ["-lcurl", "-ljson-c", "-lluajit-5.1", "-lm", "-ldl"]
+    extra_libs = ["-lm"] + ([] if darwin else ["-ldl"])
+    libs = pc.stdout.split() + extra_libs if pc.returncode == 0 else ["-lcurl", "-ljson-c", "-lluajit-5.1"] + extra_libs
     # --coverage keeps the consumer linkable against a coverage-built library.
     build = subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "--coverage", "-I", REPO,
                             "-o", exe, src, "-L", REPO, "-lsoloua",
                             "-Wl,-rpath," + REPO] + libs, capture_output=True, text=True)
-    check(build.returncode == 0, "external consumer links libsoloua.so with only libsoloua.h",
+    check(build.returncode == 0, "external consumer links the shared library with only libsoloua.h",
           build.stdout + build.stderr)
     if build.returncode != 0:
         return
@@ -3847,7 +3851,15 @@ def test_library_public_boundary():
     check(len(srv.requests) == 1 and srv.requests[0].get("model") == "lib-model",
           "library consumer sends the model set through an op", str(srv.requests[:1]))
     # The consumer is dynamically linked, and the shared library exports only the public API.
-    if shutil.which("readelf"):
+    if darwin:
+        rd = subprocess.run(["otool", "-L", exe], capture_output=True, text=True)
+        check("libsoloua.0.dylib" in rd.stdout,
+              "consumer requests libsoloua.0.dylib at load time", rd.stdout)
+        so = os.path.join(REPO, "libsoloua.0.dylib")
+        rd2 = subprocess.run(["otool", "-D", so], capture_output=True, text=True)
+        check("@rpath/libsoloua.0.dylib" in rd2.stdout,
+              "shared library carries install name @rpath/libsoloua.0.dylib", rd2.stdout)
+    elif shutil.which("readelf"):
         rd = subprocess.run(["readelf", "-d", exe], capture_output=True, text=True)
         check("NEEDED" in rd.stdout and "libsoloua.so.0" in rd.stdout,
               "consumer requests libsoloua.so.0 at load time", rd.stdout)
@@ -3856,10 +3868,16 @@ def test_library_public_boundary():
         check("SONAME" in rd2.stdout and "libsoloua.so.0" in rd2.stdout,
               "shared library carries SONAME libsoloua.so.0", rd2.stdout)
     if shutil.which("nm"):
-        nm = subprocess.run(["nm", "-D", "--defined-only", os.path.join(REPO, "libsoloua.so.0")],
-                            capture_output=True, text=True)
+        if darwin:
+            nm = subprocess.run(["nm", "-gU", os.path.join(REPO, "libsoloua.0.dylib")],
+                                capture_output=True, text=True)
+        else:
+            nm = subprocess.run(["nm", "-D", "--defined-only", os.path.join(REPO, "libsoloua.so.0")],
+                                capture_output=True, text=True)
         exported = {line.split()[-1] for line in nm.stdout.splitlines()
                     if line.split() and len(line.split()) >= 3}
+        if darwin:
+            exported = {n[1:] if n.startswith("_") else n for n in exported}
         public = {"soloua_open", "soloua_start", "soloua_close", "soloua_send", "soloua_cancel",
                   "soloua_op", "soloua_free", "soloua_plugin_worker"}
         check(all(name in exported for name in public),

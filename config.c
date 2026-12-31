@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <ctype.h>
 #include <limits.h>
+#include <unistd.h>
 
 /* ------------------------------------------------------------------------- */
 /* Configuration (line-oriented key = value; environment overrides file)     */

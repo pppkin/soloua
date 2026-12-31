@@ -6,6 +6,12 @@
 *.a
 *.so
 *.so.*
+*.dylib
+/Makefile
+/configure
+/config.log
+/config.status
+/autom4te.cache/
 
 # Live session state: may contain secrets and transcript data.
 .soloua_sess.json
@@ -34,3 +40,6 @@ Thumbs.db
 .env.local
 SOLOUA_API_KEY
 SOLOUA_SYSPROMPT.local
+
+# Release tarballs.
+/soloua-*.tar.gz

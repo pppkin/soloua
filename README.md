@@ -29,28 +29,33 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 
 ## Build
 
-Dependencies: a C99 compiler (GCC / Clang), GNU make, `pkg-config`, and development headers for libcurl, json-c, readline, LuaJIT 2.1.
+Dependencies: a C99 compiler (GCC / Clang), GNU make, `pkg-config`, and development headers for libcurl, json-c, readline, LuaJIT 2.1. Git checkouts also need `autoconf` to generate `./configure`; release tarballs ship it.
 
 ```sh
 # Debian / Ubuntu
-sudo apt install build-essential pkg-config libcurl4-openssl-dev libjson-c-dev libreadline-dev libluajit-5.1-dev
-# Alpine:  sudo apk add build-base pkgconf curl-dev json-c-dev readline-dev luajit-dev
-# Void:    sudo xbps-install -S gcc make pkg-config curl-devel json-c-devel readline-devel luajit-devel
+sudo apt install build-essential pkg-config autoconf libcurl4-openssl-dev libjson-c-dev libreadline-dev libluajit-5.1-dev
+# Alpine:  sudo apk add build-base pkgconf autoconf curl-dev json-c-dev readline-dev luajit-dev
+# Void:    sudo xbps-install -S gcc make pkg-config autoconf curl-devel json-c-devel readline-devel luajit-devel
+# macOS (Homebrew): brew install libcurl json-c readline luajit autoconf
 
-make                # build libsoloua.so, libsoloua.a, and ./soloua
+./autogen.sh        # git checkout only: generate ./configure from configure.ac (run once)
+./configure         # detect OS/compiler/dependencies and generate Makefile
+make                # build libsoloua.so / .dylib, libsoloua.a, and ./soloua
 make test           # offline end-to-end tests; no network or API key required
 make sanitize       # ASan + UBSan build and full test run
 make coverage       # gcov line/branch report with regression floors
 make valgrind       # ./soloua-debug and a parallel Valgrind smoke suite
 make valgrind-full  # broader Valgrind suite with fd leak checks
 make install        # default $(PREFIX)/bin/soloua
-make clean
+make dist           # release tarball with generated ./configure; builds with ./configure && make
+make clean          # remove build artifacts; make distclean also removes Makefile/config.status
 ```
 
-Default flags are `-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99 -march=native`. On a machine without `-march=native` support, rebuild with:
+`./configure` uses the flags `-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99 -march=native` by default. On a machine without `-march=native` support, configure with:
 
 ```sh
-make CFLAGS="-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99"
+./configure CFLAGS="-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99"
+make
 ```
 
 Check the Clang build with `make clean && make CC=clang test`. `make sanitize` leaves LeakSanitizer off because it needs `ptrace` and fails in restricted containers; `make valgrind` and `make valgrind-full` cover leaks instead. `make valgrind-full` skips tests with wall-clock timeout assertions, which are too tight under Valgrind.
@@ -201,7 +206,7 @@ return {count = #lines, lines = lines}
 | Symptom | Cause / fix |
 | --- | --- |
 | Missing headers or `pkg-config` lookup failure | Install the libcurl / json-c / readline / LuaJIT development packages |
-| `Illegal instruction` | Default `-march=native`; rebuild with `make CFLAGS="-Wall -Wextra -O2 -std=c99"` |
+| `Illegal instruction` | Default `-march=native`; reconfigure with `./configure CFLAGS="-Wall -Wextra -O2 -std=c99"` and `make` |
 | Request failure | Inspect the printed `--- provider error: <METHOD> <URL> -> ...` line; verify endpoint (including any `/v1` prefix), API key, and model, or use `/models` |
 | Repeated bash timeouts | Raise `SOLOUA_TIMEOUT` or run long jobs in the background with `nohup ... &` |
 | codemode timeout or memory error | Adjust `timeout_ms` / `max_output_tokens` via `-- @options`, or aggregate results inside the script; the hard limit is 256MB per script |

@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <sys/wait.h>
 #include <curl/curl.h>
+#include <unistd.h>
 
 /* ------------------------------------------------------------------------- */
 /* HTTP provider shim (OpenAI-compatible /chat/completions and /models)      */

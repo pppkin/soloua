@@ -5,7 +5,8 @@ supplements). A front end can link the shared library under the LGPL without
 being LGPL itself, as long as users can replace the library; changes to the
 library stay under the LGPL.
 
-Soloua is split into an engine library (`libsoloua.so` / `libsoloua.a`,
+Soloua is split into an engine library (`libsoloua.so` / `libsoloua.a` on
+Linux; `libsoloua.<version>.dylib` / `libsoloua.a` on macOS, with
 `libsoloua.h`, and `engine.c`, `config.c`, `provider.c`, `session.c`,
 `skills.c`, `agent.c`, `ops.c` behind the internal `engine.h`) and a CLI front
 end (`main.c`). The CLI includes only `libsoloua.h` and links the shared
@@ -15,7 +16,8 @@ same library and drive the same engine.
 ## Linking
 
 ```sh
-make                      # builds libsoloua.so.0.1.1 (+ symlinks), libsoloua.a, and the soloua CLI
+./autogen.sh && ./configure   # once from a source checkout; generates Makefile
+make                          # builds libsoloua.so.0.1.1 (+ symlinks), libsoloua.a, and the soloua CLI
 cc myfront.c -I. -L. -lsoloua -Wl,-rpath,"$PWD" \
    $(pkg-config --libs libcurl json-c luajit) -lm -ldl
 # or statically:
@@ -24,15 +26,20 @@ cc myfront.c -I. libsoloua.a $(pkg-config --libs libcurl json-c luajit) -lm -ldl
 
 - The shared library carries `SONAME libsoloua.so.0`; `libsoloua.so.0.1.1`
   is the real file and `libsoloua.so.0` / `libsoloua.so` are symlinks.
-- The CLI is linked with `-lsoloua` and run path `$ORIGIN:$ORIGIN/../lib`,
-  so in-tree runs find the library next to the binary and installed runs
-  find it in `<prefix>/lib`.
+  On macOS the install name is `@rpath/libsoloua.0.dylib` and the real file
+  is `libsoloua.0.1.1.dylib`, symlinked from `libsoloua.0.dylib` /
+  `libsoloua.dylib`; linking needs no `-ldl`.
+- The CLI is linked with `-lsoloua` and run path `$ORIGIN:$ORIGIN/../lib`
+  (`@loader_path` / `@loader_path/../lib` on macOS), so in-tree runs find
+  the library next to the binary and installed runs find it in
+  `<prefix>/lib`.
 - `make install` installs the binary to `$(PREFIX)/bin` (`BINDIR`), the
   libraries to `$(PREFIX)/lib` (`LIBDIR`), and `libsoloua.h` to
   `$(PREFIX)/include` (`INCDIR`). The run path makes the CLI work from any
   prefix; `PREFIX=/usr` installs `/usr/bin/soloua` and
-  `/usr/lib/libsoloua.so.0`. Other front ends need their own run path or the
-  library in a loader-visible directory.
+  `/usr/lib/libsoloua.so.0` on Linux (the dylib equivalents on macOS).
+  Other front ends need their own run path or the library in a
+  loader-visible directory.
 - Only the public functions below are exported (`-fvisibility=hidden`);
   internal module symbols are not visible to the host process and cannot
   collide with or be interposed by host symbols.

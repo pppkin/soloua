@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <math.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 soloua_ctx *SOLOUA_CUR = 0;
 
