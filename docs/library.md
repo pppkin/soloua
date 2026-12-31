@@ -27,8 +27,12 @@ cc myfront.c -I. libsoloua.a $(pkg-config --libs libcurl json-c luajit) -lm -ldl
 - The CLI is linked with `-lsoloua` and run path `$ORIGIN:$ORIGIN/../lib`,
   so in-tree runs find the library next to the binary and installed runs
   find it in `<prefix>/lib`.
-- `make install` installs the binary to `bin/`, the libraries to `lib/`
-  (`LIBDIR`), and `libsoloua.h` to `include/` (`INCDIR`).
+- `make install` installs the binary to `$(PREFIX)/bin` (`BINDIR`), the
+  libraries to `$(PREFIX)/lib` (`LIBDIR`), and `libsoloua.h` to
+  `$(PREFIX)/include` (`INCDIR`). The run path makes the CLI work from any
+  prefix; `PREFIX=/usr` installs `/usr/bin/soloua` and
+  `/usr/lib/libsoloua.so.0`. Other front ends need their own run path or the
+  library in a loader-visible directory.
 - Only the public functions below are exported (`-fvisibility=hidden`);
   internal module symbols are not visible to the host process and cannot
   collide with or be interposed by host symbols.

@@ -9,7 +9,6 @@ PREFIX ?= /usr/local
 BINDIR ?=
 LIBDIR ?=
 INCDIR ?=
-DIR ?=
 
 # Homebrew's readline is keg-only on macOS, so its .pc is not on the default path.
 READLINE_PC := $(shell pkg-config --exists readline 2>/dev/null || brew --prefix readline 2>/dev/null)/lib/pkgconfig
@@ -103,7 +102,7 @@ valgrind-full: debug
 	python3 tests/valgrind.py --full ./$(TARGET)-debug
 
 install: $(TARGET) $(LIB) $(LIB_SO)
-	@d="$(if $(DIR),$(DIR),$(if $(BINDIR),$(BINDIR),$(PREFIX)/bin))"; \
+	@d="$(if $(BINDIR),$(BINDIR),$(PREFIX)/bin)"; \
 	mkdir -p "$(DESTDIR)$$d" && install -m 0755 $(TARGET) "$(DESTDIR)$$d/$(TARGET)"
 	@l="$(if $(LIBDIR),$(LIBDIR),$(PREFIX)/lib)"; \
 	mkdir -p "$(DESTDIR)$$l" && install -m 0755 $(LIB_SO) "$(DESTDIR)$$l/$(LIB_SO)" && \
@@ -113,11 +112,8 @@ install: $(TARGET) $(LIB) $(LIB_SO)
 	@i="$(if $(INCDIR),$(INCDIR),$(PREFIX)/include)"; \
 	mkdir -p "$(DESTDIR)$$i" && install -m 0644 libsoloua.h "$(DESTDIR)$$i/libsoloua.h"
 
-installdir:
-	@printf '%s\n' "$(if $(DIR),$(DIR),$(if $(BINDIR),$(BINDIR),$(PREFIX)/bin))"
-
 uninstall:
-	@d="$(if $(DIR),$(DIR),$(if $(BINDIR),$(BINDIR),$(PREFIX)/bin))"; \
+	@d="$(if $(BINDIR),$(BINDIR),$(PREFIX)/bin)"; \
 	rm -f "$(DESTDIR)$$d/$(TARGET)"
 	@l="$(if $(LIBDIR),$(LIBDIR),$(PREFIX)/lib)"; \
 	rm -f "$(DESTDIR)$$l/$(LIB_SO)" "$(DESTDIR)$$l/libsoloua.so.$(LIB_MAJOR)" \
@@ -130,4 +126,4 @@ clean:
 	  $(LIB_SO) libsoloua.so.$(LIB_MAJOR) libsoloua.so $(OBJS) \
 	  *.gcda *.gcno *.gcov *.gcov.json.gz
 
-.PHONY: all test sanitize coverage debug valgrind valgrind-full install installdir uninstall clean
+.PHONY: all test sanitize coverage debug valgrind valgrind-full install uninstall clean
