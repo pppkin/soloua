@@ -31,6 +31,8 @@ char *xstrndup(const char *s, size_t n) {
   return p;
 }
 void close_extra_fds(int keep1, int keep2) {
+  const char *preload = getenv("LD_PRELOAD");
+  int vg = preload && strstr(preload, "vgpreload");
   DIR *d = opendir("/proc/self/fd");
   if(d) {
     int dfd = dirfd(d);
@@ -38,9 +40,9 @@ void close_extra_fds(int keep1, int keep2) {
     while((e = readdir(d))) {
       char *end = 0;
       long fd = strtol(e->d_name, &end, 10);
-      /* Valgrind lists synthetic 2M+ descriptors in /proc/self/fd. */
+      /* Valgrind lists its reserved descriptors in /proc/self/fd. */
       if(!end || *end || fd < 3 || fd >= (1L << 20) || fd == dfd ||
-         fd == keep1 || fd == keep2) continue;
+         fd == keep1 || fd == keep2 || (vg && fd >= 2048)) continue;
       close((int)fd);
     }
     closedir(d);

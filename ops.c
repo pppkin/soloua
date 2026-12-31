@@ -248,8 +248,10 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
     A(out, "commands", list_commands_json());
     ret = ret_json(out);
   } else if(!strcmp(op, "expand")) {
+    json_object_put(out);
     ret = op_expand(a);
   } else if(!strcmp(op, "mcp")) {
+    json_object_put(out);
     ret = ret_json(mcp_list_info());
   } else if(!strcmp(op, "plugins")) {
     const char *act = GS(a, "action");
@@ -279,15 +281,21 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
         A(out, "enabled", B(0));
       }
       ret = ret_json(out);
-    } else ret = ret_json(plugin_list_info());
+    } else {
+      json_object_put(out);
+      ret = ret_json(plugin_list_info());
+    }
   } else if(!strcmp(op, "refresh")) {
+    json_object_put(out);
     ret = op_refresh(a);
   } else if(!strcmp(op, "compact")) {
     A(out, "compacted", B(tuck_compact(1)));
     ret = ret_json(out);
   } else if(!strcmp(op, "context")) {
+    json_object_put(out);
     ret = ret_json(context_info_json());
   } else if(!strcmp(op, "models")) {
+    json_object_put(out);
     ret = op_models(a);
   } else if(!strcmp(op, "model")) {
     s = GS(a, "set");
@@ -320,6 +328,7 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
         json_object *eo = json_object_new_object();
         A(eo, "error", S(eb.p ? eb.p : ""));
         bfree(&eb);
+        json_object_put(out);
         ret = ret_json(eo);
       } else { VERBOSE = b; CFG_SRC[CK_VERBOSE] = CFG_SRC_RUNTIME; }
     }
@@ -334,6 +343,7 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
         json_object *eo = json_object_new_object();
         A(eo, "error", S(eb.p ? eb.p : ""));
         bfree(&eb);
+        json_object_put(out);
         ret = ret_json(eo);
       } else {
         STREAM = b;
@@ -347,7 +357,10 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
     s = GS(a, "set");
     if(s && *s) {
       double d = 0;
-      if(!parse_double_value(s, &d)) ret = res_err_val("temperature", s);
+      if(!parse_double_value(s, &d)) {
+        json_object_put(out);
+        ret = res_err_val("temperature", s);
+      }
       else {
         TEMP = d;
         CFG_SRC[CK_TEMPERATURE] = CFG_SRC_RUNTIME;
