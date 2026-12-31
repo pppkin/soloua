@@ -1,0 +1,147 @@
+# soloua-web: browser front end
+
+`soloua-web` is a localhost HTTP front end for `libsoloua`: a directory picker
+chooses a workspace, a session picker resumes a saved session or starts a new
+one, and the chat view streams assistant text, reasoning, and tool calls. Any
+number of panes can be open at once, including several panes in the same
+workspace, and each one keeps working while you look at another.
+
+Like the CLI, it is a thin front end: it links `libsoloua` and uses only
+`libsoloua.h` (plus the inline helpers in `util.h`).
+
+## Usage
+
+```sh
+make                      # builds ./soloua, libsoloua, and ./soloua-web
+./soloua-web              # prints http://127.0.0.1:8787/#TOKEN; open it
+./soloua-web --port 0 --root ~/Projects --config ~/.config/soloua/config
+```
+
+Options:
+
+| Flag | Meaning |
+| --- | --- |
+| `--port N` | listen port on 127.0.0.1 (default 8787, `0` picks a free port) |
+| `--root DIR` | filesystem picker root (default `$HOME`) |
+| `--web-root DIR` | directory with `index.html`, `app.js`, `style.css` |
+| `--config FILE` | soloua config file passed to every engine worker |
+| `--token T` | access token (default: random 16 bytes, printed in the URL) |
+
+The printed URL carries the access token in the fragment (`#TOKEN`), so it
+never reaches server logs. All `/api` requests need the token in an
+`X-Soloua-Token` header (or `?token=` for the SSE stream), and the broker
+rejects non-loopback `Host`/`Origin` headers.
+
+The agent can run shell commands with your privileges, so the broker binds
+127.0.0.1 only and must not be exposed to other machines. Never add a
+permissive CORS policy; the token and the `Host`/`Origin` checks are what keep
+a random web page from driving your shell.
+
+## Architecture
+
+```
+browser (web/index.html, app.js, style.css)
+   |  fetch POST/GET + one EventSource per pane
+   v
+soloua-web --port ... (web.c): single poll() loop, no threads
+   |  HTTP/1.1, JSON, SSE; filesystem picker; pane table; auth
+   |  one pipe pair per pane, JSON lines both ways
+   v
+soloua-web --engine-worker WORKSPACE SESSION CONFIG (worker.c)
+   |  chdir(workspace), soloua_open, soloua_attach, soloua_send/soloua_op
+   v
+libsoloua
+```
+
+A pane is one engine worker process owning one context, one pinned session
+(`soloua_attach`), and one working directory. The engine keeps module state in
+process globals and forks for provider calls, sandboxed codemode, shell tools,
+MCP servers, and plugin hooks, so process-per-pane is the only concurrency
+model that needs no engine changes and gives crash isolation for free. The
+broker never calls the engine itself.
+
+Panes never touch `.soloua_sess.json`: they read and write only
+`.soloua_sessions/<id>.json` through `soloua_attach`, so two panes (even in
+the same workspace) cannot clobber each other or the CLI's current session.
+Session files are written through a temp file and `rename()`.
+
+### Worker protocol
+
+Worker argv is `soloua-web --engine-worker WORKSPACE SESSION CONFIG`; an empty
+`SESSION` starts a fresh pinned session. stdin receives JSON-line commands
+and stdout carries JSON-line output:
+
+```
+-> {"id":1,"cmd":"send","text":"..."}        <- {"res":1,"ok":true,"result":{"rc":0}}
+-> {"id":2,"cmd":"op","op":"status","args":{}} <- {"res":2,"ok":true,"result":{...}}
+-> {"id":3,"cmd":"shutdown"}
+```
+
+Engine events are forwarded verbatim (they never carry `res`). Before the
+first command the worker emits `{"ready":true}` or
+`{"ready":false,"error":"..."}`. `SIGUSR1` asks a running turn to stop
+(`soloua_cancel`). Commands execute one at a time; the broker queues per pane.
+
+### HTTP API
+
+Every response is `Connection: close` except the SSE stream. Errors are JSON
+`{"error":"..."}` with a matching status code.
+
+| Route | Body | Result |
+| --- | --- | --- |
+| `GET /`, `/app.js`, `/style.css` | | static assets (no auth) |
+| `GET /api/info` | | `root`, `version` |
+| `GET /api/fs?path=` | | `root`, `path`, `parent`, `dirs` (`name`, `git`, `sessions`) |
+| `GET /api/panes` | | `panes` (`id`, `workspace`, `alive`) |
+| `POST /api/panes` | `path`, `session_id`? | `id`, `workspace` (waits for worker ready) |
+| `POST /api/panes/<id>/op` | `op`, `args`? | the engine op result |
+| `POST /api/panes/<id>/send` | `text` | `rc` (`0` ok, `1` error, `130` interrupted) |
+| `POST /api/panes/<id>/cancel` | | `ok` (`SIGUSR1` to the worker) |
+| `POST /api/panes/<id>/close` | | `ok` |
+| `GET /api/panes/<id>/events` | | SSE stream of engine events (`data: {...}`) |
+
+The picker only serves directories under `--root` (resolved with `realpath`)
+and marks those holding `.git` or `.soloua_sessions`.
+
+### Front end
+
+`web/app.js` is plain ES modules with no framework or build step. It keeps a
+small item list per pane (user, assistant with reasoning/tools, notice, error,
+stats) and renders incrementally while events stream; switching panes
+re-renders from the model. Model text and tool output always go through
+`textContent`, never `innerHTML`. The transcript op feeds
+`transcriptToItems` on load and after a session switch; live events mutate
+the same item shapes.
+
+Panels: sidebar pane list (state dot, close), header (workspace, session,
+model, context usage, Sessions/Settings dialogs), chat, composer with Send
+and Stop. The Sessions dialog resumes a saved session or starts a new one
+through `op resume` / `op clear`; Settings uses the existing `model`,
+`reasoning`, `stream`, `temperature`, `endpoint`, `api_key`, and `model_ids`
+ops.
+
+Reloading the page reconnects to the panes the broker still has open and
+reloads their transcripts; turns keep running in their worker regardless of
+the browser. Events emitted while a tab was disconnected are not replayed.
+
+## Constraints
+
+- One turn per pane at a time; other panes keep running in parallel.
+- Each pane starts its own skills, MCP servers, and plugins, so opening many
+  panes repeats that startup cost.
+- Panes in one workspace share a working tree: parallel `bash`/`write`/`edit`
+  calls can collide on files, exactly like two terminals in one directory.
+  Use separate checkouts or `git worktree` for hard isolation.
+- The engine resolves relative tool paths and shell commands from the process
+  cwd; the worker does `chdir(workspace)` before `soloua_open`. Other front
+  ends passing a `workspace` different from their cwd must do the same.
+- No TLS, no multi-user auth. Loopback only.
+
+## Tests
+
+`python3 tests/soloua_web_tests.py ./soloua-web` (also part of `make test` and
+`make sanitize`) covers auth/host/origin checks, path traversal, streaming
+events, tool execution inside the workspace, transcript and pinned-session
+semantics, resuming and clearing sessions, parallel panes across workspaces
+and within one workspace, cancel, and the UI-facing ops. It uses the same
+scripted mock provider as `tests/soloua_tests.py`; no network is needed.

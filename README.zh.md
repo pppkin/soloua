@@ -15,11 +15,13 @@
 | [`docs/plugins.md`](docs/plugins.md) | 共享库 hook 插件与 C ABI |
 | [`docs/codemode.md`](docs/codemode.md) | LuaJIT codemode、自定义工具、限制与沙盒约定 |
 | [`docs/library.md`](docs/library.md) | `libsoloua` 共享/静态引擎库：API、事件、操作与链接方式 |
+| [`docs/web.md`](docs/web.md) | `soloua-web` 浏览器前端：pane、会话、worker 协议与 HTTP API |
 
 ## 特性
 
 - 单个 C99 二进制，链接 `libcurl`、`json-c`、`readline`、`LuaJIT`；无框架、无运行时依赖管理、无守护进程。
-- 引擎同时构建为库（`libsoloua.so` 与 `libsoloua.a`，公开头文件 `libsoloua.h`）；REPL 是动态链接它、仅使用公开接口的薄前端（见 [`docs/library.md`](docs/library.md)）。
+- 引擎同时构建为库（`libsoloua.so` 与 `libsoloua.a`，公开头文件 `libsoloua.h`）；REPL 与浏览器前端（`soloua-web`）都是动态链接它、仅使用公开接口的薄前端（见 [`docs/library.md`](docs/library.md)）。
+- `soloua-web`：本地浏览器界面，含工作区目录选择、会话选择、流式聊天（文本、推理与工具卡片），并可像 tmux 窗口一样并行打开多个 pane（同一工作区也可多个）（见 [`docs/web.md`](docs/web.md)）。
 - readline REPL，支持斜杠命令与 Tab 补全；`-p/--prompt` 执行单个任务后退出。
 - OpenAI-compatible chat-completions provider，默认使用 SSE 流式响应（也接受普通 JSON 响应）；每个工作目录对应一个会话。
 - 内置工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`；`read` 同时支持图片（按内容识别 JPEG、非动图 PNG、GIF、WebP、BMP）。
@@ -40,7 +42,7 @@ sudo apt install build-essential pkg-config autoconf libcurl4-openssl-dev libjso
 
 ./autogen.sh        # 仅 Git 检出需要：由 configure.ac 生成 ./configure 与 config.h.in
 ./configure         # 探测目标平台/编译器/依赖并生成 Makefile 与 config.h
-make                # 生成 libsoloua.so / .dylib、libsoloua.a 与 ./soloua
+make                # 生成 libsoloua.so / .dylib、libsoloua.a、./soloua 与 ./soloua-web
 make test           # 离线端到端测试，不需要网络或 API key
 make sanitize       # ASan + UBSan 构建并运行全量测试
 make coverage       # gcov 行/分支覆盖率报告与回归阈值
@@ -80,6 +82,10 @@ soloua -p "list every TODO and fix the easy ones" | tee report.txt
 soloua -p '!make test'   # 直接运行 shell 命令；退出码为该命令的退出码
 soloua -r -p "continue"  # 先恢复当前 .soloua_sess.json
 ```
+
+也可以使用浏览器界面：`./soloua-web --root ~/Projects` 会打印
+`http://127.0.0.1:8787/#TOKEN` 链接；打开后选择工作区，再恢复已有会话或开始
+新会话。每个打开的工作区都是一个 pane，可并行工作；详见 [`docs/web.md`](docs/web.md)。
 
 非交互退出码：`0` 成功，`1` 请求或模型失败，`130` Ctrl-C；`!cmd` 返回命令自身的退出码。其他 CLI 选项：`-c/--config <file>` 指定配置文件，`-C/--config-info <path|schema|show|init>` 探查配置，`-h/--help` 打印用法与命令列表，`-V/--version` 打印版本。位置参数与未知选项均视为错误。
 

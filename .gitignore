@@ -1,7 +1,12 @@
 # Build artifacts
+__pycache__/
 /soloua
 /soloua.new
 /soloua-debug
+/soloua-asan
+/soloua-web
+/soloua-web.new
+/soloua-web-asan
 *.o
 *.a
 *.so

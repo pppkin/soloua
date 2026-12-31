@@ -44,6 +44,9 @@ RPATH = @RPATH@
 LIB_FLAGS = @LIB_FLAGS@
 SRCS = main.c engine.c config.c provider.c session.c skills.c agent.c ops.c \
        util.c tools.c codemode.c tuck.c mcp.c plugin.c
+WEB = soloua-web
+WEB_SRCS = web.c worker.c
+WEB_OBJS = web.o worker.o
 LIB_SRCS = $(filter-out main.c,$(SRCS))
 LIB_OBJS = $(LIB_SRCS:.c=.o)
 OBJS = main.o $(LIB_OBJS)
@@ -51,7 +54,7 @@ DEBUG_CFLAGS ?= -O0 -g
 SAN_CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 COV_CFLAGS ?= -O0 -g --coverage -DSOLOUA_COVERAGE
 
-all: $(TARGET) $(LIB)
+all: $(TARGET) $(LIB) $(WEB)
 
 $(LIB): $(LIB_OBJS)
 	rm -f $(LIB)
@@ -68,7 +71,13 @@ $(TARGET): main.o $(LIB_SO)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(TARGET).new main.o -L. -lsoloua $(RPATH) $(CLI_LIBS)
 	mv $(TARGET).new $(TARGET)
 
+$(WEB): $(WEB_OBJS) $(LIB_SO)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $(WEB).new $(WEB_OBJS) -L. -lsoloua $(RPATH) $(ENGINE_LIBS)
+	mv $(WEB).new $(WEB)
+
 main.o: main.c libsoloua.h util.h
+web.o: web.c libsoloua.h util.h web.h
+worker.o: worker.c libsoloua.h util.h web.h
 $(LIB_OBJS): soloua.h util.h libsoloua.h engine.h
 plugin.o: soloua_plugin.h
 $(OBJS): config.h
@@ -79,15 +88,19 @@ $(LIB_OBJS): %.o: %.c
 .c.o:
 	$(CC) $(DEFS) $(BASE_CFLAGS) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
-test: $(TARGET) $(LIB)
+test: $(TARGET) $(LIB) $(WEB)
 	sh test.sh
 
 # LeakSanitizer needs ptrace and fails in restricted containers; Valgrind covers leaks.
-sanitize: $(SRCS) soloua.h util.h libsoloua.h soloua_plugin.h config.h $(LIB_SO) $(LIB)
+sanitize: $(SRCS) $(WEB_SRCS) web.h soloua.h util.h libsoloua.h soloua_plugin.h config.h $(LIB_SO) $(LIB)
 	$(CC) $(DEFS) $(BASE_CFLAGS) $(CPPFLAGS) $(SAN_CFLAGS) $(LDFLAGS) -o $(TARGET)-asan $(SRCS) $(LDLIBS)
+	$(CC) $(DEFS) $(BASE_CFLAGS) $(CPPFLAGS) $(SAN_CFLAGS) $(LDFLAGS) -o $(WEB)-asan $(LIB_SRCS) $(WEB_SRCS) $(ENGINE_LIBS)
 	ASAN_OPTIONS='detect_leaks=0:abort_on_error=1:strict_string_checks=1' \
 	UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1' \
 	python3 tests/soloua_tests.py ./$(TARGET)-asan
+	ASAN_OPTIONS='detect_leaks=0:abort_on_error=1:strict_string_checks=1' \
+	UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1' \
+	python3 tests/soloua_web_tests.py ./$(WEB)-asan
 
 coverage:
 	$(MAKE) clean
@@ -106,17 +119,21 @@ valgrind-full: debug
 	python3 tests/valgrind.py --full ./$(TARGET)-debug
 
 install: $(TARGET) $(LIB) $(LIB_SO)
-	@d="$(DESTDIR)$(BINDIR)"; mkdir -p "$$d" && $(INSTALL) -m 0755 $(TARGET) "$$d/$(TARGET)"
+	@d="$(DESTDIR)$(BINDIR)"; mkdir -p "$$d" && \
+	  $(INSTALL) -m 0755 $(TARGET) "$$d/$(TARGET)" && $(INSTALL) -m 0755 $(WEB) "$$d/$(WEB)"
 	@l="$(DESTDIR)$(LIBDIR)"; mkdir -p "$$l" && $(INSTALL) -m 0755 $(LIB_SO) "$$l/$(LIB_SO)" && \
 	ln -sf $(LIB_SO) "$$l/$(LIB_SO_MAJOR)" && ln -sf $(LIB_SO) "$$l/$(LIB_SO_LINK)" && \
 	$(INSTALL) -m 0644 $(LIB) "$$l/$(LIB)"
 	@i="$(DESTDIR)$(INCDIR)"; mkdir -p "$$i" && $(INSTALL) -m 0644 libsoloua.h "$$i/libsoloua.h"
+	@w="$(DESTDIR)$(prefix)/share/soloua/web"; mkdir -p "$$w" && \
+	  $(INSTALL) -m 0644 web/index.html web/app.js web/style.css "$$w/"
 
 uninstall:
-	@rm -f "$(DESTDIR)$(BINDIR)/$(TARGET)"
+	@rm -f "$(DESTDIR)$(BINDIR)/$(TARGET)" "$(DESTDIR)$(BINDIR)/$(WEB)"
 	@rm -f "$(DESTDIR)$(LIBDIR)/$(LIB_SO)" "$(DESTDIR)$(LIBDIR)/$(LIB_SO_MAJOR)" \
 	  "$(DESTDIR)$(LIBDIR)/$(LIB_SO_LINK)" "$(DESTDIR)$(LIBDIR)/$(LIB)"
 	@rm -f "$(DESTDIR)$(INCDIR)/libsoloua.h"
+	@rm -rf "$(DESTDIR)$(prefix)/share/soloua/web"
 
 # Generated build files: git checkouts do not ship configure or config.h.in;
 # release tarballs do.
@@ -152,8 +169,9 @@ dist:
 	git ls-files -z | tar --null -T - -cf - | tar -xf - -C $(DISTNAME)
 	cp -p configure config.h.in $(DISTNAME)/
 	rm -f $(DISTNAME)/.gitignore $(DISTNAME)/AGENTS.md
-	@for f in $(SRCS) soloua.h util.h libsoloua.h engine.h soloua_plugin.h \
-	    Makefile.in configure config.h.in tests/soloua_tests.py; do \
+	@for f in $(SRCS) $(WEB_SRCS) soloua.h util.h libsoloua.h engine.h soloua_plugin.h web.h \
+	    Makefile.in configure config.h.in tests/soloua_tests.py tests/soloua_web_tests.py \
+	    web/index.html web/app.js web/style.css; do \
 	  test -f "$(DISTNAME)/$$f" || \
 	    { echo "dist: missing $$f (untracked?)" >&2; rm -rf $(DISTNAME); exit 1; }; \
 	done
@@ -167,8 +185,8 @@ distcheck: dist
 	rm -rf $(DISTNAME)
 
 clean:
-	rm -f $(TARGET) $(TARGET).new $(TARGET)-debug $(TARGET)-asan $(LIB) \
-	  $(LIB_SO) $(LIB_SO_MAJOR) $(LIB_SO_LINK) $(OBJS) \
+	rm -f $(TARGET) $(TARGET).new $(TARGET)-debug $(TARGET)-asan $(WEB) $(WEB).new $(WEB)-asan \
+	  $(LIB) $(LIB_SO) $(LIB_SO_MAJOR) $(LIB_SO_LINK) $(OBJS) $(WEB_OBJS) \
 	  *.gcda *.gcno *.gcov *.gcov.json.gz $(DISTNAME).tar.gz
 
 distclean: clean

@@ -33,6 +33,10 @@ make dist        # requires a git checkout; distcheck builds and tests the tarba
 - `ops.c` — `soloua_op` operations.
 - `engine.h` — internal engine module interface: context field macros, config keys, cross-module prototypes.
 - `main.c` — CLI front end: readline REPL, slash commands, completion, event rendering; includes only `libsoloua.h` (plus `util.h`).
+- `web.c` — `soloua-web` broker: single poll() loop, HTTP/1.1 + SSE, filesystem picker, pane table, token/Host/Origin checks, one engine worker process per pane.
+- `worker.c` — `soloua-web --engine-worker` process: chdir(workspace), `soloua_attach` pinned session, JSON-line protocol on stdio, SIGUSR1 cancels a turn.
+- `web.h` — shared declarations for the two `soloua-web` translation units.
+- `web/index.html`, `web/app.js`, `web/style.css` — dependency-free browser UI (panes, path picker, sessions, chat, settings).
 - `util.h` / `util.c` — buffers, compact JSON helpers, filesystem, temp files, truncation helpers.
 - `tools.c` — built-in tools, custom tool definitions/schema, bash runner.
 - `codemode.c` — LuaJIT sandbox, fork worker IPC, tool bridge, store, discovery, output format.
@@ -42,7 +46,9 @@ make dist        # requires a git checkout; distcheck builds and tests the tarba
 - `soloua.h` — internal shared types/API and the engine context used by modules.
 - `docs/library.md` — `libsoloua` public API, events, operations, linking.
 - `docs/codemode.md` — codemode contract; keep it in sync with behavior.
+- `docs/web.md` — `soloua-web` architecture, worker protocol, HTTP/SSE API, security constraints.
 - `tests/soloua_tests.py` — end-to-end tests against a scripted mock server.
+- `tests/soloua_web_tests.py` — end-to-end tests for `soloua-web` against mock providers.
 - `tests/valgrind.py` — Valgrind smoke/full runners; `tests/coverage.py` — gcov summary and thresholds.
 
 ## Rules

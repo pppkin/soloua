@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>soloua</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">soloua</div>
+    <button id="new-ws" class="primary wide">Open workspace</button>
+    <ul id="pane-list" class="pane-list"></ul>
+  </aside>
+  <main id="main">
+    <div id="empty" class="empty">Pick a workspace to begin.</div>
+    <section id="pane-view" hidden>
+      <header id="pane-head">
+        <div class="head-left">
+          <div id="ws-path" class="ws-path"></div>
+          <div id="sess-line" class="sess-line"></div>
+        </div>
+        <div class="head-right">
+          <span id="ctx-bar" class="ctx"></span>
+          <button id="btn-sessions">Sessions</button>
+          <button id="btn-settings">Settings</button>
+        </div>
+      </header>
+      <div id="chat" class="chat"></div>
+      <footer id="composer">
+        <textarea id="input" rows="1" placeholder="Message Soloua (Enter to send, Shift+Enter for newline)"></textarea>
+        <button id="send" class="primary">Send</button>
+        <button id="stop" class="danger" hidden>Stop</button>
+      </footer>
+    </section>
+  </main>
+</div>
+
+<dialog id="picker">
+  <div class="dlg-head"><strong>Open workspace</strong><button class="x" data-close>&times;</button></div>
+  <div id="picker-path" class="crumbs"></div>
+  <div class="picker-actions">
+    <button id="picker-up">Up</button>
+    <button id="picker-choose" class="primary">Use this directory</button>
+  </div>
+  <div id="picker-error" class="picker-error"></div>
+  <ul id="picker-list" class="picker-list"></ul>
+</dialog>
+
+<dialog id="sessions">
+  <div class="dlg-head"><strong>Sessions</strong><button class="x" data-close>&times;</button></div>
+  <div class="dlg-hint">Resume a saved session in this workspace, or start a new one.</div>
+  <ul id="sessions-list" class="sessions-list"></ul>
+  <div class="dlg-foot"><button id="new-session" class="primary">Start new session</button></div>
+</dialog>
+
+<dialog id="settings">
+  <div class="dlg-head"><strong>Settings</strong><button class="x" data-close>&times;</button></div>
+  <div class="settings-grid">
+    <label>Model <input id="set-model" list="model-list" autocomplete="off"><datalist id="model-list"></datalist></label>
+    <label>Reasoning
+      <select id="set-reasoning">
+        <option value="">default</option>
+        <option value="low">low</option>
+        <option value="medium">medium</option>
+        <option value="high">high</option>
+      </select>
+    </label>
+    <label class="inline">Stream <input id="set-stream" type="checkbox"></label>
+    <label>Temperature <input id="set-temperature" type="number" step="0.1" min="0" max="2"></label>
+    <label>Endpoint <input id="set-endpoint" autocomplete="off"></label>
+    <label>API key <input id="set-apikey" type="password" autocomplete="off"></label>
+  </div>
+  <div id="settings-error" class="picker-error"></div>
+  <div class="dlg-foot">
+    <button id="btn-fetch-models">Fetch models</button>
+    <button id="btn-apply-settings" class="primary">Apply</button>
+  </div>
+</dialog>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>
