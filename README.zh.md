@@ -29,7 +29,7 @@
 
 ## 构建
 
-依赖：C99 编译器（GCC / Clang）、GNU make、`pkg-config`、libcurl/json-c/readline/LuaJIT 2.1 的开发头文件。Git 源代码检出还需要 `autoconf` 生成 `./configure`；发布 tarball 已自带。
+依赖：C99 编译器（GCC / Clang）、GNU make、`pkg-config`、libcurl >= 7.16.2 / json-c >= 0.13 / readline / LuaJIT >= 2.1 的开发头文件。Git 源代码检出还需要 `autoconf`（含 `autoheader`）生成 `./configure` 与 `config.h.in`；发布 tarball 已自带两者。
 
 ```sh
 # Debian / Ubuntu
@@ -38,25 +38,21 @@ sudo apt install build-essential pkg-config autoconf libcurl4-openssl-dev libjso
 # Void:    sudo xbps-install -S gcc make pkg-config autoconf curl-devel json-c-devel readline-devel luajit-devel
 # macOS (Homebrew): brew install libcurl json-c readline luajit autoconf
 
-./autogen.sh        # 仅 Git 检出需要：由 configure.ac 生成 ./configure（只需运行一次）
-./configure         # 探测系统/编译器/依赖并生成 Makefile
+./autogen.sh        # 仅 Git 检出需要：由 configure.ac 生成 ./configure 与 config.h.in
+./configure         # 探测目标平台/编译器/依赖并生成 Makefile 与 config.h
 make                # 生成 libsoloua.so / .dylib、libsoloua.a 与 ./soloua
 make test           # 离线端到端测试，不需要网络或 API key
 make sanitize       # ASan + UBSan 构建并运行全量测试
 make coverage       # gcov 行/分支覆盖率报告与回归阈值
 make valgrind       # 生成 ./soloua-debug 并并行运行 Valgrind 冒烟测试
 make valgrind-full  # 更完整的 Valgrind 测试（含 fd 泄漏检查）
-make install        # 默认 $(PREFIX)/bin/soloua
-make dist           # 生成自带 ./configure 的发布 tarball，解包后 ./configure && make 即可
-make clean          # 清理构建产物；make distclean 同时删除 Makefile/config.status
+make install        # 安装到 --prefix/--bindir/--libdir/--includedir 指定的目录
+make dist           # 生成发布 tarball（需要 git 检出），自带 ./configure 与 config.h.in
+make distcheck      # 解包、构建并测试发布 tarball
+make clean          # 清理构建产物；make distclean 同时删除 Makefile/config.h/config.status
 ```
 
-`./configure` 默认使用编译参数 `-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99 -march=native`。在不支持 `-march=native` 的机器上，使用以下命令配置：
-
-```sh
-./configure CFLAGS="-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99"
-make
-```
+`./configure` 始终使用 `-std=c99 -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow`；`CFLAGS` 默认为 `-O2`，只放优化调优（`./configure CFLAGS="-O0 -g"` 不会丢掉警告与 C99 模式）。默认产物可移植；若想针对构建机 CPU 优化，加 `--enable-native` 启用 `-march=native`。安装路径由 `./configure --prefix=... --bindir=... --libdir=... --includedir=...` 决定（也可 `make install BINDIR=... LIBDIR=... INCDIR=... DESTDIR=...`）。交叉编译时传 `CC=<交叉编译器>`；用于库名与链接参数的目标系统取自 `${CC} -dumpmachine`。
 
 用 `make clean && make CC=clang test` 检查 Clang 构建。`make sanitize` 关闭 LeakSanitizer（它依赖 `ptrace`，在受限容器中会失败）；泄漏检查由 `make valgrind` / `make valgrind-full` 负责。`make valgrind-full` 会跳过依赖墙钟超时的测试，它们在 Valgrind 下过于紧张。
 
@@ -206,7 +202,7 @@ return {count = #lines, lines = lines}
 | 现象 | 原因 / 处理 |
 | --- | --- |
 | 缺少头文件或 `pkg-config` 找不到包 | 安装 libcurl / json-c / readline / LuaJIT 开发包 |
-| `Illegal instruction` | 默认 `-march=native`；使用 `./configure CFLAGS="-Wall -Wextra -O2 -std=c99"` 重新配置并 `make` |
+| `Illegal instruction` | 用 `--enable-native`（或 `-march=native`）为另一台 CPU 构建；去掉该选项重新 `./configure` 并 `make` |
 | 请求失败 | 查看打印的 `--- provider error: <METHOD> <URL> -> ...` 行；核对 endpoint（包括 `/v1` 之类前缀）、API key 与 model，或使用 `/models` |
 | bash 反复超时 | 提高 `SOLOUA_TIMEOUT`，或用 `nohup ... &` 在后台运行长任务 |
 | codemode 超时或内存错误 | 通过 `-- @options` 调整 `timeout_ms` / `max_output_tokens`，或在脚本内聚合结果；单个脚本的硬限制为 256MB |

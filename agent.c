@@ -4,6 +4,9 @@
 
   Soloua engine: tool call dispatch and the agent turn loop.
 */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "engine.h"
 #include <ctype.h>
 

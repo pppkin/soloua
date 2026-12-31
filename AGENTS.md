@@ -7,18 +7,22 @@ Soloua is a tiny coding agent in C99: readline REPL, OpenAI-compatible provider,
 ## Build & Test
 
 ```sh
+./autogen.sh  # git checkout only: generate configure and config.h.in
+./configure   # generate Makefile and config.h
 make          # build ./soloua (needs libcurl, json-c, readline, LuaJIT)
 make test     # mock provider, no network/API key required
 make sanitize # ASan + UBSan full suite
 make coverage # gcov line/branch coverage with floors
 make valgrind # Valgrind smoke suite
 make valgrind-full # broader Valgrind suite with fd leak checks
+make dist        # requires a git checkout; distcheck builds and tests the tarball
 ```
 
-`make test` runs `tests/soloua_tests.py`. Add a regression test for every bug fix or behavior change.
+`make test` runs `tests/soloua_tests.py`. Add a regression test for every bug fix or behavior change. The version lives in `libsoloua.h` (`SOLOUA_VERSION`) and `configure.ac` reads it; derived library names, `Makefile`, and `config.h` are regenerated when it changes.
 
 ## Layout
 
+- `configure.ac` / `Makefile.in` / `autogen.sh` — autoconf-only build: base/warning flags always applied (portable defaults, `--enable-native` opt-in), version derived from `libsoloua.h`, install dirs from `--prefix/--bindir/--libdir/--includedir`, platform names/ldflags from `${CC} -dumpmachine`.
 - `libsoloua.h` — public engine library interface: open/start/send/cancel/op/close, plugin worker, event sink; `SOLOUA_API` exports and `SOLOUA_ABI_VERSION`/SONAME major.
 - `engine.c` — engine base: events, shared helpers, lifecycle (`soloua_open`..`soloua_close`).
 - `config.c` — configuration loading, validation and config query text.

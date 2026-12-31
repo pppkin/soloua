@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -3888,6 +3889,124 @@ def test_library_public_boundary():
         check(not leaked, "shared library hides internal symbols", str(leaked))
 
 
+
+def test_build_configuration():
+    # SOLOUA_VERSION is defined only in libsoloua.h; the binary and every
+    # library name derived by configure must agree with it.
+    with open(os.path.join(REPO, "libsoloua.h")) as f:
+        m = re.search(r'^#define SOLOUA_VERSION "([^"]+)"', f.read(), re.M)
+    check(m is not None, "libsoloua.h defines SOLOUA_VERSION")
+    ver = m.group(1) if m else ""
+    v = subprocess.run([BIN, "-V"], capture_output=True, text=True, timeout=RUN_TIMEOUT)
+    check(v.returncode == 0 and v.stdout.strip() == "soloua " + ver,
+          "-V reports the SOLOUA_VERSION version", v.stdout + v.stderr)
+    libname = f"libsoloua.{ver}.dylib" if sys.platform == "darwin" else f"libsoloua.so.{ver}"
+    check(os.path.isfile(os.path.join(REPO, libname)),
+          "shared library name matches SOLOUA_VERSION", libname)
+    mk = os.path.join(REPO, "Makefile")
+    if not os.path.isfile(mk):
+        check(False, "configure generated Makefile")
+        return
+    with open(mk) as f:
+        mk_text = f.read()
+    check(re.search(r'@[A-Za-z_][A-Za-z0-9_]*@', mk_text) is None,
+          "generated Makefile has no unresolved @...@ substitutions")
+    check(os.path.isfile(os.path.join(REPO, "config.h")),
+          "configure generated config.h")
+
+    for tool in ("autoconf", "autoheader", "pkg-config"):
+        if not shutil.which(tool):
+            return
+    # Isolate the probe from outer make overrides (e.g. make coverage CFLAGS=...).
+    clean_env = os.environ.copy()
+    for name in ("CFLAGS", "CPPFLAGS", "LDFLAGS", "LIBS", "MAKEFLAGS", "MAKELEVEL",
+                 "MFLAGS", "CC", "AR", "RANLIB"):
+        clean_env.pop(name, None)
+    d = tempfile.mkdtemp(prefix="soloua-configure-")
+    TMP_ROOTS.append(d)
+    for name in ("configure.ac", "autogen.sh", "Makefile.in", "libsoloua.h", "engine.c"):
+        shutil.copy2(os.path.join(REPO, name), os.path.join(d, name))
+    hdr = os.path.join(d, "libsoloua.h")
+
+    def set_version(new):
+        with open(hdr) as f:
+            src = f.read()
+        with open(hdr, "w") as f:
+            f.write(re.sub(r'(#define SOLOUA_VERSION ")[^"]+(")', r'\g<1>' + new + r'\g<2>', src))
+
+    def makefile_var(name):
+        with open(os.path.join(d, "Makefile")) as f:
+            found = re.search(rf'^{name} \??= (.*)$', f.read(), re.M)
+        return found.group(1) if found else ""
+
+    set_version("9.9.9")
+    a = subprocess.run(["./autogen.sh"], cwd=d, env=clean_env, capture_output=True, text=True, timeout=60)
+    check(a.returncode == 0 and os.path.isfile(os.path.join(d, "configure"))
+          and os.path.isfile(os.path.join(d, "config.h.in")),
+          "autogen.sh generates configure and config.h.in", a.stdout + a.stderr)
+    if a.returncode != 0:
+        return
+    c = subprocess.run(["./configure", "-q", "--prefix=/opt/s", "--bindir=/opt/s/bin",
+                        "--libdir=/opt/s/lib64", "--includedir=/opt/s/inc"],
+                       cwd=d, env=clean_env, capture_output=True, text=True, timeout=120)
+    check(c.returncode == 0, "configure succeeds on a minimal tree", c.stdout + c.stderr)
+    if c.returncode != 0:
+        return
+    lib_so = "libsoloua.9.9.9.dylib" if sys.platform == "darwin" else "libsoloua.so.9.9.9"
+    check(makefile_var("LIB_SO") == lib_so,
+          "configure derives library names from SOLOUA_VERSION", makefile_var("LIB_SO"))
+    check(makefile_var("BINDIR") == "/opt/s/bin" and makefile_var("LIBDIR") == "/opt/s/lib64"
+          and makefile_var("INCDIR") == "/opt/s/inc",
+          "--bindir/--libdir/--includedir reach the Makefile",
+          f'{makefile_var("BINDIR")} {makefile_var("LIBDIR")} {makefile_var("INCDIR")}')
+    base = makefile_var("BASE_CFLAGS")
+    check("-std=c99" in base and "-Wall" in base,
+          "c99 and warning flags are always applied", base)
+    check(makefile_var("CFLAGS") == "-O2" and "-march=native" not in makefile_var("CFLAGS"),
+          "default CFLAGS is portable -O2 without -march=native", makefile_var("CFLAGS"))
+    check(makefile_var("DEFS") == "-DHAVE_CONFIG_H"
+          and os.path.isfile(os.path.join(d, "config.h")),
+          "configure writes config.h behind -DHAVE_CONFIG_H", makefile_var("DEFS"))
+    with open(os.path.join(d, "Makefile")) as f:
+        check(re.search(r'@[A-Za-z_][A-Za-z0-9_]*@', f.read()) is None,
+              "fresh Makefile has no unresolved @...@ substitutions")
+
+    c2 = subprocess.run(["./configure", "-q", "CFLAGS=-O0 -g"],
+                        cwd=d, env=clean_env, capture_output=True, text=True, timeout=120)
+    check(c2.returncode == 0 and makefile_var("CFLAGS") == "-O0 -g"
+          and "-Wall" in makefile_var("BASE_CFLAGS"),
+          "CFLAGS override keeps the warning flags", c2.stdout + c2.stderr)
+
+    c3 = subprocess.run(["./configure", "-q", "--enable-native"],
+                        cwd=d, env=clean_env, capture_output=True, text=True, timeout=120)
+    if c3.returncode == 0:
+        check("-march=native" in makefile_var("CFLAGS"),
+              "--enable-native adds -march=native", makefile_var("CFLAGS"))
+    else:
+        check("-march=native is not supported" in c3.stdout + c3.stderr,
+              "--enable-native rejects a compiler without -march=native", c3.stdout + c3.stderr)
+
+    if not shutil.which("make"):
+        return
+    # Editing SOLOUA_VERSION must regenerate configure and Makefile via make.
+    set_version("9.9.10")
+    m2 = subprocess.run(["make", "Makefile"], cwd=d, env=clean_env, capture_output=True, text=True, timeout=180)
+    with open(os.path.join(d, "Makefile")) as f:
+        mk2 = f.read()
+    bumped = "libsoloua.9.9.10.dylib" if sys.platform == "darwin" else "libsoloua.so.9.9.10"
+    check(m2.returncode == 0 and f"LIB_SO = {bumped}" in mk2,
+          "make regenerates configure and Makefile after SOLOUA_VERSION changes",
+          m2.stdout + m2.stderr)
+
+    # dist must fail loudly outside a git checkout instead of packing an empty tree.
+    env = clean_env.copy()
+    env["GIT_CEILING_DIRECTORIES"] = os.path.dirname(d)
+    ds = subprocess.run(["make", "dist"], cwd=d, env=env, capture_output=True, text=True,
+                        timeout=180)
+    packed = [n for n in os.listdir(d) if n.startswith("soloua-") and n.endswith(".tar.gz")]
+    check(ds.returncode != 0 and not packed and "needs a git checkout" in ds.stdout + ds.stderr,
+          "make dist fails outside a git checkout", ds.stdout + ds.stderr)
+
 def main():
     tests = [
         test_schemas_and_provider,
@@ -3965,6 +4084,7 @@ def main():
         test_config_and_runtime_error_edges,
         test_interrupts,
         test_library_public_boundary,
+        test_build_configuration,
     ]
     filters = [a for a in sys.argv[2:] if a and not a.startswith("--skip=")]
     skips = [a[len("--skip="):] for a in sys.argv[2:] if a.startswith("--skip=")]

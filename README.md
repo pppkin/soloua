@@ -29,7 +29,7 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 
 ## Build
 
-Dependencies: a C99 compiler (GCC / Clang), GNU make, `pkg-config`, and development headers for libcurl, json-c, readline, LuaJIT 2.1. Git checkouts also need `autoconf` to generate `./configure`; release tarballs ship it.
+Dependencies: a C99 compiler (GCC / Clang), GNU make, `pkg-config`, and development headers for libcurl >= 7.16.2, json-c >= 0.13, readline, LuaJIT >= 2.1. Git checkouts also need `autoconf` (including `autoheader`) to generate `./configure` and `config.h.in`; release tarballs ship both.
 
 ```sh
 # Debian / Ubuntu
@@ -38,25 +38,21 @@ sudo apt install build-essential pkg-config autoconf libcurl4-openssl-dev libjso
 # Void:    sudo xbps-install -S gcc make pkg-config autoconf curl-devel json-c-devel readline-devel luajit-devel
 # macOS (Homebrew): brew install libcurl json-c readline luajit autoconf
 
-./autogen.sh        # git checkout only: generate ./configure from configure.ac (run once)
-./configure         # detect OS/compiler/dependencies and generate Makefile
+./autogen.sh        # git checkout only: generate ./configure and config.h.in from configure.ac
+./configure         # detect host/compiler/dependencies and generate Makefile and config.h
 make                # build libsoloua.so / .dylib, libsoloua.a, and ./soloua
 make test           # offline end-to-end tests; no network or API key required
 make sanitize       # ASan + UBSan build and full test run
 make coverage       # gcov line/branch report with regression floors
 make valgrind       # ./soloua-debug and a parallel Valgrind smoke suite
 make valgrind-full  # broader Valgrind suite with fd leak checks
-make install        # default $(PREFIX)/bin/soloua
-make dist           # release tarball with generated ./configure; builds with ./configure && make
-make clean          # remove build artifacts; make distclean also removes Makefile/config.status
+make install        # installs to the dirs from --prefix/--bindir/--libdir/--includedir
+make dist           # release tarball (needs a git checkout) with ./configure and config.h.in
+make distcheck      # build and test the release tarball
+make clean          # remove build artifacts; make distclean also removes Makefile/config.h/config.status
 ```
 
-`./configure` uses the flags `-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99 -march=native` by default. On a machine without `-march=native` support, configure with:
-
-```sh
-./configure CFLAGS="-Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O2 -std=c99"
-make
-```
+`./configure` always uses `-std=c99 -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow`; `CFLAGS` defaults to `-O2` and only carries optimization tuning (`./configure CFLAGS="-O0 -g"` keeps the warnings and C99 mode). Binaries are portable by default: pass `--enable-native` to add `-march=native` for the build machine CPU. Install locations follow `./configure --prefix=... --bindir=... --libdir=... --includedir=...` (or `make install BINDIR=... LIBDIR=... INCDIR=... DESTDIR=...`). Pass `CC=<cross compiler>` to select the target; the host OS used for library names and linker flags comes from `${CC} -dumpmachine`.
 
 Check the Clang build with `make clean && make CC=clang test`. `make sanitize` leaves LeakSanitizer off because it needs `ptrace` and fails in restricted containers; `make valgrind` and `make valgrind-full` cover leaks instead. `make valgrind-full` skips tests with wall-clock timeout assertions, which are too tight under Valgrind.
 
@@ -206,7 +202,7 @@ return {count = #lines, lines = lines}
 | Symptom | Cause / fix |
 | --- | --- |
 | Missing headers or `pkg-config` lookup failure | Install the libcurl / json-c / readline / LuaJIT development packages |
-| `Illegal instruction` | Default `-march=native`; reconfigure with `./configure CFLAGS="-Wall -Wextra -O2 -std=c99"` and `make` |
+| `Illegal instruction` | Built with `--enable-native` (or `-march=native`) on a different CPU; rerun `./configure` without it and `make` |
 | Request failure | Inspect the printed `--- provider error: <METHOD> <URL> -> ...` line; verify endpoint (including any `/v1` prefix), API key, and model, or use `/models` |
 | Repeated bash timeouts | Raise `SOLOUA_TIMEOUT` or run long jobs in the background with `nohup ... &` |
 | codemode timeout or memory error | Adjust `timeout_ms` / `max_output_tokens` via `-- @options`, or aggregate results inside the script; the hard limit is 256MB per script |

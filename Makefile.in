@@ -2,23 +2,31 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 # Makefile.in for Soloua; ./configure fills in @...@ substitutions.
-# POSIX make compatible; platform-specific names and linker flags come from
+# Requires GNU make; platform-specific names and linker flags come from
 # configure so the recipes below stay shared.
 
-VERSION := $(shell sed -n 's/.*SOLOUA_VERSION "\([^"]*\)".*/\1/p' libsoloua.h)
-DISTNAME := soloua-$(VERSION)
+VERSION = @PACKAGE_VERSION@
+DISTNAME = soloua-$(VERSION)
 
 CC = @CC@
 DEFS = @DEFS@
+BASE_CFLAGS = @BASE_CFLAGS@
 CFLAGS = @CFLAGS@
 CPPFLAGS = @CPPFLAGS@ @PKG_CFLAGS@
 LDFLAGS = @LDFLAGS@
 LIBS = @LIBS@
+AR = @AR@
+RANLIB = @RANLIB@
+INSTALL = @INSTALL@
 
-PREFIX ?= @prefix@
-BINDIR ?=
-LIBDIR ?=
-INCDIR ?=
+# Install dirs come from ./configure (--prefix/--bindir/--libdir/--includedir);
+# prefix/exec_prefix expand configure's ${...} defaults, and each dir stays
+# overridable on the make command line or in the environment.
+prefix = @prefix@
+exec_prefix = @exec_prefix@
+BINDIR ?= @bindir@
+LIBDIR ?= @libdir@
+INCDIR ?= @includedir@
 
 ENGINE_LIBS = @ENGINE_PKG_LIBS@ -lm @PLUGIN_LIBS@ $(LIBS)
 CLI_LIBS = $(ENGINE_LIBS) @READLINE_LIBS@
@@ -33,21 +41,22 @@ LIB_SO_LINK = @LIB_SO_LINK@
 SHLIB_LDFLAGS = @SHLIB_LDFLAGS@
 # In-tree runs find the library next to the binary; installed runs use ../lib.
 RPATH = @RPATH@
-LIB_FLAGS = -fPIC -fvisibility=hidden
+LIB_FLAGS = @LIB_FLAGS@
 SRCS = main.c engine.c config.c provider.c session.c skills.c agent.c ops.c \
        util.c tools.c codemode.c tuck.c mcp.c plugin.c
 LIB_SRCS = $(filter-out main.c,$(SRCS))
 LIB_OBJS = $(LIB_SRCS:.c=.o)
 OBJS = main.o $(LIB_OBJS)
-DEBUG_CFLAGS ?= -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O0 -g -std=c99
-SAN_CFLAGS ?= -Wall -Wextra -O1 -g -std=c99 -fsanitize=address,undefined -fno-omit-frame-pointer
-COV_CFLAGS ?= -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -Wshadow -O0 -g -std=c99 --coverage -DSOLOUA_COVERAGE
+DEBUG_CFLAGS ?= -O0 -g
+SAN_CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+COV_CFLAGS ?= -O0 -g --coverage -DSOLOUA_COVERAGE
 
 all: $(TARGET) $(LIB)
 
 $(LIB): $(LIB_OBJS)
 	rm -f $(LIB)
-	ar rcs $(LIB) $(LIB_OBJS)
+	$(AR) rcs $(LIB) $(LIB_OBJS)
+	$(RANLIB) $(LIB)
 
 $(LIB_SO): $(LIB_OBJS)
 	$(CC) $(CFLAGS) $(LIB_FLAGS) $(LDFLAGS) $(SHLIB_LDFLAGS) \
@@ -62,19 +71,20 @@ $(TARGET): main.o $(LIB_SO)
 main.o: main.c libsoloua.h util.h
 $(LIB_OBJS): soloua.h util.h libsoloua.h engine.h
 plugin.o: soloua_plugin.h
+$(OBJS): config.h
 
 $(LIB_OBJS): %.o: %.c
-	$(CC) $(DEFS) $(CFLAGS) $(LIB_FLAGS) $(CPPFLAGS) -c -o $@ $<
+	$(CC) $(DEFS) $(BASE_CFLAGS) $(CPPFLAGS) $(LIB_FLAGS) $(CFLAGS) -c -o $@ $<
 
 .c.o:
-	$(CC) $(DEFS) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
+	$(CC) $(DEFS) $(BASE_CFLAGS) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 test: $(TARGET) $(LIB)
 	sh test.sh
 
 # LeakSanitizer needs ptrace and fails in restricted containers; Valgrind covers leaks.
-sanitize: $(SRCS) soloua.h util.h libsoloua.h soloua_plugin.h $(LIB_SO) $(LIB)
-	$(CC) $(DEFS) $(SAN_CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TARGET)-asan $(SRCS) $(LDLIBS)
+sanitize: $(SRCS) soloua.h util.h libsoloua.h soloua_plugin.h config.h $(LIB_SO) $(LIB)
+	$(CC) $(DEFS) $(BASE_CFLAGS) $(CPPFLAGS) $(SAN_CFLAGS) $(LDFLAGS) -o $(TARGET)-asan $(SRCS) $(LDLIBS)
 	ASAN_OPTIONS='detect_leaks=0:abort_on_error=1:strict_string_checks=1' \
 	UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1' \
 	python3 tests/soloua_tests.py ./$(TARGET)-asan
@@ -86,8 +96,8 @@ coverage:
 
 debug: $(TARGET)-debug
 
-$(TARGET)-debug: $(SRCS) soloua.h util.h libsoloua.h soloua_plugin.h $(LIB_SO) $(LIB)
-	$(CC) $(DEFS) $(DEBUG_CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $(TARGET)-debug $(SRCS) $(LDLIBS)
+$(TARGET)-debug: $(SRCS) soloua.h util.h libsoloua.h soloua_plugin.h config.h $(LIB_SO) $(LIB)
+	$(CC) $(DEFS) $(BASE_CFLAGS) $(CPPFLAGS) $(DEBUG_CFLAGS) $(LDFLAGS) -o $(TARGET)-debug $(SRCS) $(LDLIBS)
 
 valgrind: debug
 	python3 tests/valgrind.py ./$(TARGET)-debug
@@ -96,37 +106,64 @@ valgrind-full: debug
 	python3 tests/valgrind.py --full ./$(TARGET)-debug
 
 install: $(TARGET) $(LIB) $(LIB_SO)
-	@d="$(if $(BINDIR),$(BINDIR),$(PREFIX)/bin)"; \
-	mkdir -p "$(DESTDIR)$$d" && install -m 0755 $(TARGET) "$(DESTDIR)$$d/$(TARGET)"
-	@l="$(if $(LIBDIR),$(LIBDIR),$(PREFIX)/lib)"; \
-	mkdir -p "$(DESTDIR)$$l" && install -m 0755 $(LIB_SO) "$(DESTDIR)$$l/$(LIB_SO)" && \
-	ln -sf $(LIB_SO) "$(DESTDIR)$$l/$(LIB_SO_MAJOR)" && \
-	ln -sf $(LIB_SO) "$(DESTDIR)$$l/$(LIB_SO_LINK)" && \
-	install -m 0644 $(LIB) "$(DESTDIR)$$l/$(LIB)"
-	@i="$(if $(INCDIR),$(INCDIR),$(PREFIX)/include)"; \
-	mkdir -p "$(DESTDIR)$$i" && install -m 0644 libsoloua.h "$(DESTDIR)$$i/libsoloua.h"
+	@d="$(DESTDIR)$(BINDIR)"; mkdir -p "$$d" && $(INSTALL) -m 0755 $(TARGET) "$$d/$(TARGET)"
+	@l="$(DESTDIR)$(LIBDIR)"; mkdir -p "$$l" && $(INSTALL) -m 0755 $(LIB_SO) "$$l/$(LIB_SO)" && \
+	ln -sf $(LIB_SO) "$$l/$(LIB_SO_MAJOR)" && ln -sf $(LIB_SO) "$$l/$(LIB_SO_LINK)" && \
+	$(INSTALL) -m 0644 $(LIB) "$$l/$(LIB)"
+	@i="$(DESTDIR)$(INCDIR)"; mkdir -p "$$i" && $(INSTALL) -m 0644 libsoloua.h "$$i/libsoloua.h"
 
 uninstall:
-	@d="$(if $(BINDIR),$(BINDIR),$(PREFIX)/bin)"; \
-	rm -f "$(DESTDIR)$$d/$(TARGET)"
-	@l="$(if $(LIBDIR),$(LIBDIR),$(PREFIX)/lib)"; \
-	rm -f "$(DESTDIR)$$l/$(LIB_SO)" "$(DESTDIR)$$l/$(LIB_SO_MAJOR)" \
-	  "$(DESTDIR)$$l/$(LIB_SO_LINK)" "$(DESTDIR)$$l/$(LIB)"
-	@i="$(if $(INCDIR),$(INCDIR),$(PREFIX)/include)"; \
-	rm -f "$(DESTDIR)$$i/libsoloua.h"
+	@rm -f "$(DESTDIR)$(BINDIR)/$(TARGET)"
+	@rm -f "$(DESTDIR)$(LIBDIR)/$(LIB_SO)" "$(DESTDIR)$(LIBDIR)/$(LIB_SO_MAJOR)" \
+	  "$(DESTDIR)$(LIBDIR)/$(LIB_SO_LINK)" "$(DESTDIR)$(LIBDIR)/$(LIB)"
+	@rm -f "$(DESTDIR)$(INCDIR)/libsoloua.h"
 
-# Git checkouts do not ship configure; release tarballs do.
-configure: configure.ac autogen.sh
+# Generated build files: git checkouts do not ship configure or config.h.in;
+# release tarballs do.
+configure: configure.ac autogen.sh libsoloua.h
 	./autogen.sh
 
+config.h.in: configure
+	@test -f $@ || ./autogen.sh
+
+config.h: stamp-h1
+	@test -f $@ || rm -f stamp-h1
+	@test -f $@ || $(MAKE) stamp-h1
+
+stamp-h1: config.h.in config.status
+	rm -f stamp-h1
+	./config.status config.h
+	touch stamp-h1
+
+Makefile: Makefile.in config.status
+	./config.status Makefile
+
+config.status: configure
+	./config.status --recheck
+
+# Release tarballs are built from a git checkout; untracked files are not
+# included, so dist verifies that every build input made it in.
 dist:
+	@git rev-parse --is-inside-work-tree >/dev/null 2>&1 || \
+	  { echo "dist: needs a git checkout" >&2; exit 1; }
 	./autogen.sh
 	rm -rf $(DISTNAME) $(DISTNAME).tar.gz
 	mkdir $(DISTNAME)
 	git ls-files -z | tar --null -T - -cf - | tar -xf - -C $(DISTNAME)
-	cp -p configure $(DISTNAME)/
+	cp -p configure config.h.in $(DISTNAME)/
 	rm -f $(DISTNAME)/.gitignore $(DISTNAME)/AGENTS.md
+	@for f in $(SRCS) soloua.h util.h libsoloua.h engine.h soloua_plugin.h \
+	    Makefile.in configure config.h.in tests/soloua_tests.py; do \
+	  test -f "$(DISTNAME)/$$f" || \
+	    { echo "dist: missing $$f (untracked?)" >&2; rm -rf $(DISTNAME); exit 1; }; \
+	done
 	tar -czf $(DISTNAME).tar.gz $(DISTNAME)
+	rm -rf $(DISTNAME)
+
+distcheck: dist
+	rm -rf $(DISTNAME)
+	tar -xzf $(DISTNAME).tar.gz
+	cd $(DISTNAME) && ./configure -q && $(MAKE) test
 	rm -rf $(DISTNAME)
 
 clean:
@@ -135,10 +172,11 @@ clean:
 	  *.gcda *.gcno *.gcov *.gcov.json.gz $(DISTNAME).tar.gz
 
 distclean: clean
-	rm -f Makefile config.log config.status
+	rm -f Makefile config.h config.log config.status stamp-h1
 	rm -rf autom4te.cache
 
 maintainer-clean: distclean
-	rm -f configure
+	rm -f configure config.h.in
 
-.PHONY: all test sanitize coverage debug valgrind valgrind-full install uninstall dist clean distclean maintainer-clean
+.PHONY: all test sanitize coverage debug valgrind valgrind-full install uninstall \
+	dist distcheck clean distclean maintainer-clean

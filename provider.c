@@ -4,6 +4,9 @@
 
   Soloua engine: HTTP provider calls, streaming parser and request body.
 */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "engine.h"
 #include <errno.h>
 #include <sys/wait.h>

@@ -7,6 +7,9 @@
   tools are exposed to the model as mcp__<server>__<tool>. Transports: stdio
   (command/args/env) and Streamable HTTP (url/headers).
 */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "soloua.h"
 #include <curl/curl.h>
 #include <errno.h>

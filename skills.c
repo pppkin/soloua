@@ -4,6 +4,9 @@
 
   Soloua engine: skills and custom command discovery and metadata.
 */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "engine.h"
 #include <ctype.h>
 #include <dirent.h>

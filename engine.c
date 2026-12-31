@@ -5,6 +5,9 @@
   Soloua engine: events, shared helpers, context plumbing and the public lifecycle.
   Front ends use libsoloua.h; engine modules share internals via engine.h.
 */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "engine.h"
 #include <errno.h>
 #include <math.h>

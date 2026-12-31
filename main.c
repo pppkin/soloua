@@ -5,6 +5,9 @@
   Soloua CLI: a REPL front end over libsoloua. It renders events and
   operation results and never touches engine internals.
 */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "libsoloua.h"
 #include "util.h"
 #include <unistd.h>

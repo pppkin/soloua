@@ -9,8 +9,11 @@
 *.dylib
 /Makefile
 /configure
+/config.h
+/config.h.in
 /config.log
 /config.status
+/stamp-h1
 /autom4te.cache/
 
 # Live session state: may contain secrets and transcript data.

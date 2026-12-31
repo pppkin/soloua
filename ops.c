@@ -4,6 +4,9 @@
 
   Soloua engine: soloua_op operations (models, refresh, expand, config, sessions).
 */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "engine.h"
 #include <dirent.h>
 

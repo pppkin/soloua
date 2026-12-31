@@ -4,6 +4,9 @@
 
   Soloua engine: session persistence, system prompt, resume, list and export.
 */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "engine.h"
 #include <dirent.h>
 #include <sys/stat.h>

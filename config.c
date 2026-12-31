@@ -4,6 +4,9 @@
 
   Soloua engine: configuration loading, validation and config query text.
 */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "engine.h"
 #include <errno.h>
 #include <ctype.h>

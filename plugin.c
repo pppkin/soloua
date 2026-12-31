@@ -11,6 +11,9 @@
   over a non-blocking socketpair: the plugin's call_tool() requests are
   forwarded to the parent, which executes tools without triggering hooks.
 */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include "soloua.h"
 #include "soloua_plugin.h"
 
