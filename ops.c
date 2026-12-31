@@ -54,6 +54,39 @@ static json_object *list_commands_json(void) {
 
 static json_object *context_info_json(void) { return tuck_context_info(); }
 
+/* Conversation messages without the system prompt or image payloads; front
+   ends render transcripts from this instead of reading session files. */
+static json_object *transcript_json(void) {
+  json_object *arr = json_object_new_array();
+  json_object *ms = SSN ? G(SSN, "messages") : 0;
+  if(ms && json_object_get_type(ms) == json_type_array) {
+    for(size_t i = 0; i < json_object_array_length(ms); i++) {
+      json_object *m = json_object_array_get_idx(ms, (int)i);
+      if(!m || json_object_get_type(m) != json_type_object) continue;
+      const char *role = GS(m, "role");
+      if(!role || !strcmp(role, "system")) continue;
+      json_object *o = json_object_new_object();
+      A(o, "role", S(role));
+      const char *s = GS(m, "content");
+      if(s) A(o, "content", S(s));
+      s = GS(m, "reasoning");
+      if(!s) s = GS(m, "reasoning_content");
+      if(s) A(o, "reasoning", S(s));
+      s = GS(m, "tool_call_id");
+      if(s) A(o, "tool_call_id", S(s));
+      json_object *tc = G(m, "tool_calls");
+      if(tc && json_object_get_type(tc) == json_type_array) A(o, "tool_calls", json_object_get(tc));
+      json_object *imgs = G(m, "images");
+      if(imgs && json_object_get_type(imgs) == json_type_array)
+        A(o, "images", N((int)json_object_array_length(imgs)));
+      json_object_array_add(arr, o);
+    }
+  }
+  json_object *out = json_object_new_object();
+  A(out, "messages", arr);
+  return out;
+}
+
 static char *op_models(json_object *a) {
   (void)a;
   json_object *out = json_object_new_object();
@@ -178,6 +211,7 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
     A(out, "tool_color", N(TOOL_COLOR));
     A(out, "timeout", N(SOLOUA_CUR->to));
     A(out, "session_file", S(SF ? SF : ""));
+    A(out, "workspace", S(SOLOUA_CUR->workspace ? SOLOUA_CUR->workspace : ""));
     A(out, "session_id", S(GS(SSN, "session_id") ? GS(SSN, "session_id") : ""));
     A(out, "session_name", S(GS(SSN, "name") ? GS(SSN, "name") : ""));
     A(out, "version", S(SOLOUA_VERSION));
@@ -294,6 +328,9 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
   } else if(!strcmp(op, "context")) {
     json_object_put(out);
     ret = ret_json(context_info_json());
+  } else if(!strcmp(op, "transcript")) {
+    json_object_put(out);
+    ret = ret_json(transcript_json());
   } else if(!strcmp(op, "models")) {
     json_object_put(out);
     ret = op_models(a);

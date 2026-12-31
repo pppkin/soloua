@@ -3805,6 +3805,7 @@ def test_config_and_runtime_error_edges():
 LIB_CONSUMER_SRC = r"""
 #include "libsoloua.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static char last_event[65536];
@@ -3816,6 +3817,17 @@ static void sink(void *ud, const char *ev) {
   snprintf(last_event, sizeof last_event, "%s", ev ? ev : "");
 }
 
+static char *read_text(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if(!f) return 0;
+  char *buf = malloc(1 << 20);
+  if(!buf) { fclose(f); return 0; }
+  size_t n = fread(buf, 1, (1 << 20) - 1, f);
+  fclose(f);
+  buf[n] = 0;
+  return buf;
+}
+
 int main(void) {
   soloua_options o;
   memset(&o, 0, sizeof o);
@@ -3825,7 +3837,7 @@ int main(void) {
   soloua_ctx *ctx = soloua_open(&o, &err);
   if(!ctx) return 2;
   char *st = soloua_op(ctx, "status", 0);
-  if(!st || !strstr(st, "\"endpoint\"")) return 3;
+  if(!st || !strstr(st, "\"endpoint\"") || !strstr(st, "\"workspace\"")) return 3;
   soloua_free(st);
   if(soloua_start(ctx, 0) != 0) return 4;
   char *res = soloua_op(ctx, "model", "{\"set\":\"lib-model\"}");
@@ -3834,7 +3846,55 @@ int main(void) {
   if(soloua_send(ctx, "hello") != 0) return 6;
   if(events < 2) return 7;
   if(!strstr(last_event, "\"type\":\"turn_end\"") || !strstr(last_event, "\"status\":\"ok\"")) return 8;
+  char *tr = soloua_op(ctx, "transcript", 0);
+  if(!tr || !strstr(tr, "\"role\":\"user\"") || !strstr(tr, "hello") ||
+     !strstr(tr, "hi from lib") || strstr(tr, "\"role\":\"system\"")) return 9;
+  soloua_free(tr);
+  char *ids = soloua_op(ctx, "session_ids", 0);
+  char id[64] = "";
+  const char *p = ids ? strstr(ids, "\"ids\":[\"") : 0;
+  if(p) {
+    p += 8;
+    size_t n = strcspn(p, "\"");
+    if(n >= sizeof id) n = sizeof id - 1;
+    memcpy(id, p, n);
+    id[n] = 0;
+  }
+  soloua_free(ids);
+  if(!id[0]) return 10;
   soloua_close(ctx);
+  char *before = read_text(".soloua_sess.json");
+  if(!before) return 11;
+
+  /* Pinned attach: loads .soloua_sessions/<id>.json and never touches the
+     current-session pointer or archives anything there. */
+  ctx = soloua_open(&o, &err);
+  if(!ctx) return 12;
+  if(soloua_attach(ctx, "no-such-session") != 1) return 13;
+  if(soloua_attach(ctx, id) != 0) return 14;
+  char *st2 = soloua_op(ctx, "status", 0);
+  if(!st2 || !strstr(st2, id)) return 15;
+  soloua_free(st2);
+  char *tr2 = soloua_op(ctx, "transcript", 0);
+  if(!tr2 || !strstr(tr2, "hi from lib")) return 16;
+  soloua_free(tr2);
+  soloua_close(ctx);
+
+  /* An empty session id starts a fresh pinned session. */
+  ctx = soloua_open(&o, &err);
+  if(!ctx) return 17;
+  if(soloua_attach(ctx, 0) != 0) return 18;
+  char *st3 = soloua_op(ctx, "status", 0);
+  char *tr3 = soloua_op(ctx, "transcript", 0);
+  int ok3 = st3 && !strstr(st3, id) && tr3 && strstr(tr3, "[]");
+  soloua_free(st3);
+  soloua_free(tr3);
+  soloua_close(ctx);
+  if(!ok3) return 19;
+  char *after = read_text(".soloua_sess.json");
+  if(!after || strcmp(before, after)) return 20;
+  free(before);
+  free(after);
   return 0;
 }
 """
@@ -3912,8 +3972,8 @@ def test_library_public_boundary():
                     if line.split() and len(line.split()) >= 3}
         if darwin:
             exported = {n[1:] if n.startswith("_") else n for n in exported}
-        public = {"soloua_open", "soloua_start", "soloua_close", "soloua_send", "soloua_cancel",
-                  "soloua_op", "soloua_free", "soloua_plugin_worker"}
+        public = {"soloua_open", "soloua_start", "soloua_attach", "soloua_close", "soloua_send",
+                  "soloua_cancel", "soloua_op", "soloua_free", "soloua_plugin_worker"}
         check(all(name in exported for name in public),
               "shared library exports the public API", str(sorted(exported)))
         # mangle_path is a gcov runtime symbol present only in --coverage builds.

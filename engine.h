@@ -106,6 +106,7 @@ void refresh_models(void);
 void refresh_system_message(void);
 void reset_current_session(const char *name);
 int resume_session(const char *arg);
+int session_attach(const char *id);
 int session_json_name(const char *name, size_t *stem_len);
 void session_load(void);
 void session_tails(const char **last_user, const char **last_assistant);

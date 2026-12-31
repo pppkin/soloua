@@ -11,7 +11,8 @@ Linux; `libsoloua.<version>.dylib` / `libsoloua.a` on macOS, with
 `skills.c`, `agent.c`, `ops.c` behind the internal `engine.h`) and a CLI front
 end (`main.c`). The CLI includes only `libsoloua.h` and links the shared
 library dynamically; other terminal, web, or native front ends can link the
-same library and drive the same engine.
+same library and drive the same engine; `soloua-web` (`web.c`, `worker.c`,
+see [`docs/web.md`](web.md)) is the browser front end.
 
 ## Linking
 
@@ -77,6 +78,7 @@ typedef struct {
 
 soloua_ctx *soloua_open(const soloua_options *opt, char **err);
 int soloua_start(soloua_ctx *ctx, int resume);
+int soloua_attach(soloua_ctx *ctx, const char *session_id);
 void soloua_close(soloua_ctx *ctx);
 int soloua_send(soloua_ctx *ctx, const char *text);
 void soloua_cancel(soloua_ctx *ctx);
@@ -95,6 +97,16 @@ All public functions are marked `SOLOUA_API` (default symbol visibility).
   plugins, then creates a fresh session or resumes the current session
   file. Returns `0` ok, `1` when resuming but no session file exists, `2`
   when the file cannot be resumed.
+- `soloua_attach(ctx, session_id)` loads the same registries and attaches
+  `.soloua_sessions/<session_id>.json`; an empty or NULL `session_id` starts a
+  fresh session. The context stays pinned: saves go only to that session file
+  and `.soloua_sess.json` (the current-session pointer) is never read or
+  written, so several processes can drive sessions of one workspace in
+  parallel. Returns `0` ok, `1` when the session file is missing, `2` when it
+  cannot be loaded. Tools and shell commands run in the process working
+  directory, so `chdir()` to the workspace before opening the context when the
+  two differ; session paths and the prompt's workspace block still come from
+  the `workspace` option.
 - `soloua_send` runs one full user turn synchronously (provider request,
   streaming, tool calls, compaction, session saves) and returns `0` ok,
   `1` error, `130` interrupted. Events fire on the calling thread.
@@ -142,12 +154,13 @@ lines, verbose blocks, truncation for display) belongs to the front end.
 
 | op | args | result |
 | --- | --- | --- |
-| `status` | | endpoint, model, reasoning, temperature, stream, verbose, no_color, reasoning_color, tool_color, timeout, session_file, session_id, session_name, version, abi |
+| `status` | | endpoint, model, reasoning, temperature, stream, verbose, no_color, reasoning_color, tool_color, timeout, session_file, workspace, session_id, session_name, version, abi |
 | `config` | `action`: show/path/schema/init | `text` (preformatted report) |
 | `new` | `name`? | `ok` |
 | `clear` | | `ok` |
 | `resume` | `id`? | `sessions` array, or `resumed` |
 | `session_info` | | session_id, name, last_user, last_assistant |
+| `transcript` | | messages (role, content, reasoning, tool_calls, tool_call_id, images count; no system prompt, no image payloads) |
 | `fork` | `name`? | session_id |
 | `export` | `path`? | ok, path |
 | `usage` | | counters, or `none` |

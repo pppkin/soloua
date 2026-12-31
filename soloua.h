@@ -32,6 +32,7 @@ struct soloua_ctx {
   double cfg_cut_at;
   char *workspace;
   /* runtime */
+  int session_pinned; /* soloua_attach(): save only to .soloua_sessions/<id>.json */
   volatile sig_atomic_t in;
   json_object *ssn;
   char **models;

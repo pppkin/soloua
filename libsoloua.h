@@ -52,6 +52,17 @@ SOLOUA_API soloua_ctx *soloua_open(const soloua_options *opt, char **err);
    cannot be resumed. */
 SOLOUA_API int soloua_start(soloua_ctx *ctx, int resume);
 
+/* Loads the same registries as soloua_start() and attaches the workspace
+   session .soloua_sessions/<session_id>.json. An empty or NULL session_id
+   starts a fresh session. The context stays pinned: saves go only to
+   .soloua_sessions/<id>.json and the current-session pointer
+   (.soloua_sess.json) is never read or written, so several processes can
+   drive sessions of one workspace in parallel. Tools and shell commands run
+   in the process working directory; chdir() to the workspace before calling
+   this if the two differ. Returns 0 on success, 1 when the session file is
+   missing, 2 when it cannot be loaded. */
+SOLOUA_API int soloua_attach(soloua_ctx *ctx, const char *session_id);
+
 SOLOUA_API void soloua_close(soloua_ctx *ctx);
 
 /* Runs one full user turn synchronously. Returns 0 ok, 1 error, 130

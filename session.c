@@ -28,22 +28,39 @@ static int session_has_conversation(json_object *o) {
   return 0;
 }
 
+/* Writes a session file through a temp file so a crash or a concurrent
+   reader never sees a truncated session. */
+static void session_write(const char *path, const char *data, size_t len) {
+  BUF t; bg(&t);
+  bf(&t, "%s.tmp.%ld", path, (long)getpid());
+  if(write_file_all(t.p, data, len, 1) == 0) rename(t.p, path);
+  else remove(t.p);
+  bfree(&t);
+}
+
+static void session_save_file(const char *dir, const char *sid, const char *j) {
+  if(!dir || !*dir || !sid || !*sid) return;
+  char *mp = malloc(strlen(dir) + strlen(sid) + 8);
+  if(!mp) return;
+  sprintf(mp, "%s/%s.json", dir, sid);
+  mkdir_p(dir);
+  session_write(mp, j, strlen(j));
+  free(mp);
+}
+
 void session_save(void) {
   const char *j, *sid;
   if(!SSN || !SF) return;
   j = json_object_to_json_string_ext(SSN, JSON_C_TO_STRING_PRETTY);
   if(!j) return;
-  write_file_all(SF, j, strlen(j), 0);
   sid = GS(SSN, "session_id");
-  if(SDIR && *SDIR && sid && *sid && session_has_conversation(SSN)) {
-    char *mp = malloc(strlen(SDIR) + strlen(sid) + 8);
-    if(mp) {
-      sprintf(mp, "%s/%s.json", SDIR, sid);
-      mkdir_p(SDIR);
-      write_file_all(mp, j, strlen(j), 1);
-      free(mp);
-    }
+  if(SOLOUA_CUR && SOLOUA_CUR->session_pinned) {
+    /* Pinned sessions only ever live in .soloua_sessions/<id>.json. */
+    session_save_file(SDIR, sid, j);
+    return;
   }
+  session_write(SF, j, strlen(j));
+  if(session_has_conversation(SSN)) session_save_file(SDIR, sid, j);
 }
 
 static json_object *read_json_object_file(const char *path) {
@@ -500,6 +517,26 @@ int resume_session(const char *arg) {
   sync_globals_from_session();
   sync_session_defaults();
   return 1;
+}
+
+/* Attaches .soloua_sessions/<id>.json as a pinned session; an empty id
+   starts a fresh pinned session. The caller syncs globals and defaults. */
+int session_attach(const char *id) {
+  if(!id || !*id) {
+    SOLOUA_CUR->session_pinned = 1;
+    create_session();
+    ensure_session_id(1);
+    return 0;
+  }
+  if(!SDIR || strchr(id, '/') || strchr(id, '\\') || strstr(id, "..")) return 1;
+  BUF b; bg(&b);
+  bf(&b, "%s/%s.json", SDIR, id);
+  if(!path_exists(b.p)) { bfree(&b); return 1; }
+  int ok = session_load_file(b.p);
+  bfree(&b);
+  if(!ok) return 2;
+  SOLOUA_CUR->session_pinned = 1;
+  return 0;
 }
 
 void fork_session(const char *name) {

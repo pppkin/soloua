@@ -166,17 +166,58 @@ soloua_ctx *soloua_open(const soloua_options *opt, char **err) {
   return ctx;
 }
 
+/* Config/env values set explicitly at startup win over saved session values. */
+typedef struct {
+  char *model, *reason;
+  int has_temp;
+  double temp;
+  unsigned char model_src, reason_src, temp_src;
+} START_OVERRIDES;
+
+static void overrides_capture(START_OVERRIDES *ov) {
+  ov->model = CFG_SET_MODEL ? xstrdup(MOD) : 0;
+  ov->reason = CFG_SET_REASON ? xstrdup(RSN) : 0;
+  ov->has_temp = CFG_SET_TEMP;
+  ov->temp = TEMP;
+  ov->model_src = CFG_SRC[CK_MODEL];
+  ov->reason_src = CFG_SRC[CK_REASONING];
+  ov->temp_src = CFG_SRC[CK_TEMPERATURE];
+}
+
+static void overrides_apply(START_OVERRIDES *ov) {
+  if(ov->model) {
+    setstr(&MOD, ov->model);
+    A(SSN, "model", S(ov->model));
+    CFG_SRC[CK_MODEL] = ov->model_src;
+    free(ov->model);
+    ov->model = 0;
+  }
+  if(ov->has_temp) {
+    TEMP = ov->temp;
+    A(SSN, "temperature", D(TEMP));
+    CFG_SRC[CK_TEMPERATURE] = ov->temp_src;
+  }
+  if(ov->reason) {
+    setstr(&RSN, ov->reason);
+    A(SSN, "reasoning_effort", S(ov->reason));
+    CFG_SRC[CK_REASONING] = ov->reason_src;
+    free(ov->reason);
+    ov->reason = 0;
+  }
+}
+
+static void overrides_free(START_OVERRIDES *ov) {
+  free(ov->model);
+  free(ov->reason);
+}
+
 static int start_session(int resume_flag) {
-  char *ov_model = CFG_SET_MODEL ? xstrdup(MOD) : 0;
-  char *ov_reason = CFG_SET_REASON ? xstrdup(RSN) : 0;
-  int ov_temp = CFG_SET_TEMP;
-  double ov_temp_val = TEMP;
-  unsigned char ov_model_src = CFG_SRC[CK_MODEL], ov_reason_src = CFG_SRC[CK_REASONING], ov_temp_src = CFG_SRC[CK_TEMPERATURE];
+  START_OVERRIDES ov;
+  overrides_capture(&ov);
   if(resume_flag) {
     session_load();
     if(!SSN) {
-      free(ov_model);
-      free(ov_reason);
+      overrides_free(&ov);
       return 2;
     }
   } else {
@@ -188,17 +229,15 @@ static int start_session(int resume_flag) {
   ensure_session_id(0);
   if(resume_flag) sync_globals_from_session();
   /* Config/env overrides saved settings when explicitly present at startup. */
-  if(ov_model) { setstr(&MOD, ov_model); A(SSN, "model", S(ov_model)); CFG_SRC[CK_MODEL] = ov_model_src; free(ov_model); }
-  if(ov_temp) { TEMP = ov_temp_val; A(SSN, "temperature", D(TEMP)); CFG_SRC[CK_TEMPERATURE] = ov_temp_src; }
-  if(ov_reason) { setstr(&RSN, ov_reason); A(SSN, "reasoning_effort", S(ov_reason)); CFG_SRC[CK_REASONING] = ov_reason_src; free(ov_reason); }
+  overrides_apply(&ov);
   sync_session_defaults();
+  overrides_free(&ov);
   return 0;
 }
 
-int soloua_start(soloua_ctx *ctx, int resume) {
-  if(!ctx) return 1;
+/* Registries shared by soloua_start() and soloua_attach(). */
+static void start_registries(soloua_ctx *ctx) {
   SOLOUA_CUR = ctx;
-  if(resume && (!SF || !path_exists(SF))) return 1;
   struct stat st;
   const char *tmp = ctx->tmp;
   if(tmp && stat(tmp, &st)) mkdir_p(tmp);
@@ -206,7 +245,33 @@ int soloua_start(soloua_ctx *ctx, int resume) {
   load_skills();
   mcp_init();
   plugin_init();
+}
+
+int soloua_start(soloua_ctx *ctx, int resume) {
+  if(!ctx) return 1;
+  SOLOUA_CUR = ctx;
+  if(resume && (!SF || !path_exists(SF))) return 1;
+  start_registries(ctx);
   return start_session(resume);
+}
+
+int soloua_attach(soloua_ctx *ctx, const char *session_id) {
+  if(!ctx) return 1;
+  SOLOUA_CUR = ctx;
+  start_registries(ctx);
+  START_OVERRIDES ov;
+  overrides_capture(&ov);
+  int rc = session_attach(session_id);
+  if(rc != 0) {
+    overrides_free(&ov);
+    return rc;
+  }
+  ensure_session_id(0);
+  if(session_id && *session_id) sync_globals_from_session();
+  overrides_apply(&ov);
+  sync_session_defaults();
+  overrides_free(&ov);
+  return 0;
 }
 
 int soloua_send(soloua_ctx *ctx, const char *text) {
@@ -224,6 +289,7 @@ void soloua_close(soloua_ctx *ctx) {
   if(!ctx) return;
   SOLOUA_CUR = ctx;
   plugin_shutdown();
+  mcp_shutdown();
   free_user_commands();
   free_skills();
   free_models();
