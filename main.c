@@ -55,8 +55,10 @@ static void oneline(char *dst, size_t n, const char *s, size_t max) {
   size_t i = 0;
   if(!n) return;
   if(max >= n) max = n - 1;
-  for(; s && s[i] && i < max; i++)
-    dst[i] = (s[i] == '\n' || s[i] == '\r') ? ' ' : s[i];
+  for(; s && s[i] && i < max; i++) {
+    unsigned char c = (unsigned char)s[i];
+    dst[i] = (c < 0x20 || c == 0x7f) ? ' ' : s[i];
+  }
   dst[i] = 0;
 }
 
@@ -85,45 +87,85 @@ static int term_width(void) {
   return v > 0 ? v : 120;
 }
 
-static void trunc_text(char *dst, size_t dn, const char *src, size_t max) {
-  size_t len, keep;
-  if(!dn) return;
-  if(!src) src = "";
-  len = strlen(src);
-  if(max > dn - 1) max = dn - 1;
-  if(len <= max) { memcpy(dst, src, len + 1); return; }
-  if(max < 4) {
-    if(max > len) max = len;
-    memcpy(dst, src, max);
-    dst[max] = 0;
-    return;
-  }
-  keep = max - 3;
-  while(keep > 0 && ((unsigned char)src[keep] & 0xC0) == 0x80) keep--;
-  memcpy(dst, src, keep);
-  memcpy(dst + keep, "...", 4);
+/* Display width upper bound: ASCII is one column and every non-ASCII code
+   point is counted as two, so wide or ambiguous characters never make a
+   status line wrap and desynchronise the in-place redraw. */
+static size_t u8_step(const char *s, int *cols) {
+  const unsigned char *u = (const unsigned char *)s;
+  size_t n, k;
+  if(u[0] < 0x80) { *cols = 1; return 1; }
+  if((u[0] & 0xE0) == 0xC0) n = 2;
+  else if((u[0] & 0xF0) == 0xE0) n = 3;
+  else if((u[0] & 0xF8) == 0xF0) n = 4;
+  else { *cols = 1; return 1; }
+  for(k = 1; k < n; k++)
+    if((u[k] & 0xC0) != 0x80) { *cols = 1; return 1; }
+  *cols = 2;
+  return n;
 }
 
-static void suffix_ellipsis(char *dst, size_t dn, const char *src, size_t max) {
-  size_t len, keep, start;
+static void trim_last_unit(char *dst, size_t *jp, int *colsp) {
+  size_t j = *jp, start;
+  if(!j) return;
+  start = j - 1;
+  while(start > 0 && ((unsigned char)dst[start] & 0xC0) == 0x80) start--;
+  *colsp -= ((unsigned char)dst[start] < 0x80) ? 1 : 2;
+  *jp = start;
+}
+
+static void trunc_text(char *dst, size_t dn, const char *src, int max) {
+  size_t i = 0, j = 0;
+  int cols = 0;
   if(!dn) return;
   if(!src) src = "";
-  len = strlen(src);
-  if(max > dn - 1) max = dn - 1;
-  if(len <= max) { memcpy(dst, src, len + 1); return; }
-  if(max < 4) {
-    start = len - max;
-    while(start < len && ((unsigned char)src[start] & 0xC0) == 0x80) start++;
-    memcpy(dst, src + start, len - start);
-    dst[len - start] = 0;
-    return;
+  if(max < 0) max = 0;
+  while(src[i]) {
+    int w;
+    size_t step = u8_step(src + i, &w);
+    if(cols + w > max || j + step >= dn) break;
+    memcpy(dst + j, src + i, step);
+    i += step;
+    j += step;
+    cols += w;
   }
-  keep = max - 3;
-  start = len - keep;
-  while(start < len && ((unsigned char)src[start] & 0xC0) == 0x80) start++;
-  keep = len - start;
-  memcpy(dst, src + start, keep);
-  memcpy(dst + keep, "...", 4);
+  if(!src[i]) { dst[j] = 0; return; }
+  if(max >= 3) {
+    while(j > 0 && cols + 3 > max) trim_last_unit(dst, &j, &cols);
+    if(cols + 3 <= max && j + 4 <= dn) { memcpy(dst + j, "...", 4); j += 3; }
+  }
+  dst[j] = 0;
+}
+
+static void suffix_ellipsis(char *dst, size_t dn, const char *src, int max) {
+  size_t i = 0, end, pos, j = 0, cap;
+  int total = 0, cols = 0;
+  if(!dn) return;
+  if(!src) src = "";
+  if(max < 0) max = 0;
+  end = strlen(src);
+  while(src[i]) {
+    int w;
+    i += u8_step(src + i, &w);
+    total += w;
+  }
+  if(total <= max && end < dn) { memcpy(dst, src, end + 1); return; }
+  cap = max >= 3 ? (size_t)max - 3 : (size_t)max;
+  if(dn > 4 && end > dn - 4) end = dn - 4;
+  if(dn <= 4) { dst[0] = 0; return; }
+  pos = end;
+  while(pos > 0) {
+    size_t start = pos - 1;
+    int w;
+    while(start > 0 && ((unsigned char)src[start] & 0xC0) == 0x80) start--;
+    w = ((unsigned char)src[start] < 0x80) ? 1 : 2;
+    if(cols + w > (int)cap) break;
+    cols += w;
+    pos = start;
+  }
+  memcpy(dst, src + pos, end - pos);
+  j = end - pos;
+  if(pos > 0 && max >= 3) { memcpy(dst + j, "...", 4); j += 3; }
+  dst[j] = 0;
 }
 
 static void fmt_compact(char *out, size_t n, long long v) {
@@ -163,7 +205,7 @@ static void buf_keep_tail(BUF *b, size_t max) {
 
 static void status_build_tool(char *line, size_t ln) {
   int width = term_width();
-  size_t max = width > 1 ? (size_t)width - 1 : 0;
+  int max = width > 1 ? width - 1 : 0;
   char full[8192];
   if(!ln) return;
   line[0] = 0;
@@ -174,7 +216,7 @@ static void status_build_tool(char *line, size_t ln) {
 
 static void status_build_reason(char *line, size_t ln) {
   int width = term_width();
-  size_t max = width > 1 ? (size_t)width - 1 : 0;
+  int max = width > 1 ? width - 1 : 0;
   char cnt[32], prefix[96], content[2048], rs[2048], full[4096];
   size_t plen;
   if(!ln) return;
@@ -184,11 +226,11 @@ static void status_build_reason(char *line, size_t ln) {
   snprintf(prefix, sizeof prefix, "--- Reasoning(%s): ", cnt);
   oneline(content, sizeof content, ST.reason_tail.n ? ST.reason_tail.p : "", sizeof content - 1);
   plen = strlen(prefix);
-  if(plen >= max) {
+  if(plen >= (size_t)max) {
     trunc_text(line, ln, prefix, max);
     return;
   }
-  suffix_ellipsis(rs, sizeof rs, content, max - plen);
+  suffix_ellipsis(rs, sizeof rs, content, max - (int)plen);
   snprintf(full, sizeof full, "%s%s", prefix, rs);
   trunc_text(line, ln, full, max);
 }

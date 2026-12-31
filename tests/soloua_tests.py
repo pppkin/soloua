@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 RUN_TIMEOUT = float(os.environ.get("SOLOUA_TEST_TIMEOUT", "20"))
@@ -1337,6 +1338,38 @@ def test_compact_status_resets_and_truncates():
     check(len(tiny) == 2 and all(len(ln) <= 11 for ln in tiny),
           "extreme narrow terminal status lines are clipped to 11 columns", repr(tiny))
 
+
+
+def test_status_line_width_and_control_chars():
+    # Tabs, escape sequences, and wide characters must not push a status line
+    # past the terminal width or reach the terminal as control bytes: a wrapped
+    # line would desynchronise the in-place redraw and leave stale copies.
+    def disp_width(s):
+        w = 0
+        for ch in s:
+            if unicodedata.combining(ch):
+                continue
+            w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        return w
+    reason = "\t\x1b[31m中\t" * 40 + "TAIL"
+    srv = Server([
+        {"role": "assistant", "reasoning": reason,
+         "tool_calls": [{"id": "w1", "type": "function",
+                         "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}}]},
+        {"role": "assistant", "content": "sanitized"},
+    ])
+    r = run(None, args=[], server=srv, env={"COLUMNS": "40"},
+            input_text="/verbose off\ngo\n/quit\n")
+    srv.close()
+    out = r["out"]
+    check("\x1b" not in out and "\t" not in out,
+          "status output strips escape and tab characters", repr(out))
+    lines = [ln for ln in out.splitlines()
+             if ln.startswith("--- ") and "turn:" not in ln]
+    check(bool(lines) and all(disp_width(ln) <= 39 for ln in lines),
+          "wide and control characters stay within 39 columns", repr(lines))
+    check(any(ln.startswith("--- Reasoning(") for ln in lines),
+          "reasoning status survives sanitization", repr(lines))
 
 def test_status_colors_and_config():
     srv = Server([
@@ -4034,6 +4067,7 @@ def main():
         test_tool_call_display,
         test_verbose_and_minimal_modes,
         test_compact_status_resets_and_truncates,
+        test_status_line_width_and_control_chars,
         test_status_colors_and_config,
         test_skills_discovery_and_invocation,
         test_plugins_hooks_and_abi,

@@ -25,8 +25,10 @@ void oneline(char *dst, size_t n, const char *s, size_t max) {
   size_t i = 0;
   if(!n) return;
   if(max >= n) max = n - 1;
-  for(; s && s[i] && i < max; i++)
-    dst[i] = (s[i] == '\n' || s[i] == '\r') ? ' ' : s[i];
+  for(; s && s[i] && i < max; i++) {
+    unsigned char c = (unsigned char)s[i];
+    dst[i] = (c < 0x20 || c == 0x7f) ? ' ' : s[i];
+  }
   dst[i] = 0;
 }
 
