@@ -108,7 +108,7 @@ soloua -r -p "continue"  # 先恢复当前 .soloua_sess.json
 | `verbose` | `SOLOUA_VERBOSE` | `false` |
 | `stream` | `SOLOUA_STREAM` | `true` |
 
-其他变量：`SOLOUA_CONFIG`（配置文件路径）、`SOLOUA_MCP_CONFIG`（最后加载的额外 MCP 配置）、`TMPDIR` 与 `SHELL`（回退）。完整语义、优先级及与会话文件的交互见 [`docs/config.md`](docs/config.md)；解析逻辑与 schema 表位于 [`engine.c`](engine.c)。
+其他变量：`SOLOUA_CONFIG`（配置文件路径）、`SOLOUA_MCP_CONFIG`（最后加载的额外 MCP 配置）、`TMPDIR` 与 `SHELL`（回退）。完整语义、优先级及与会话文件的交互见 [`docs/config.md`](docs/config.md)；解析逻辑与 schema 表位于 [`config.c`](config.c)。
 
 会话 ID（UUID）保存在 `.soloua_sess.json` 中，并作为 `session_header` 请求头发送；它不会出现在请求体中。配置文件修改在重启后生效；`/model` 等 REPL 命令立即生效。
 
@@ -133,7 +133,7 @@ soloua -r -p "continue"  # 先恢复当前 .soloua_sess.json
 
 ## Skills
 
-`SKILL.md` 格式的 Agent Skills 在启动时及 `/refresh skills` 时被发现，查找位置为 config dir 的 `skills/<name>/SKILL.md`、git root 与 cwd 的 `.agents/skills/` 和 `.soloua/skills/`。仅名称、描述与路径被注入 system prompt；正文由模型在需要时读取。`/skills` 列出技能，`/<skill-name> [arguments]` 调用技能。实现位于 [`engine.c`](engine.c)（技能发现与 prompt 注入）；细节见 [`docs/skills.md`](docs/skills.md)。
+`SKILL.md` 格式的 Agent Skills 在启动时及 `/refresh skills` 时被发现，查找位置为 config dir 的 `skills/<name>/SKILL.md`、git root 与 cwd 的 `.agents/skills/` 和 `.soloua/skills/`。仅名称、描述与路径被注入 system prompt；正文由模型在需要时读取。`/skills` 列出技能，`/<skill-name> [arguments]` 调用技能。实现位于 [`skills.c`](skills.c) 与 [`session.c`](session.c)（技能发现与 prompt 注入）；细节见 [`docs/skills.md`](docs/skills.md)。
 
 ## MCP
 

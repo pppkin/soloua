@@ -41,7 +41,8 @@ LIB_SO = libsoloua.so.$(VERSION)
 LIB_FLAGS = -fPIC -fvisibility=hidden
 # In-tree runs find the library next to the binary; installed runs use ../lib.
 RPATH = -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib' 
-SRCS = main.c engine.c util.c tools.c codemode.c tuck.c mcp.c plugin.c
+SRCS = main.c engine.c config.c provider.c session.c skills.c agent.c ops.c \
+       util.c tools.c codemode.c tuck.c mcp.c plugin.c
 LIB_SRCS = $(filter-out main.c,$(SRCS))
 LIB_OBJS = $(LIB_SRCS:.c=.o)
 OBJS = main.o $(LIB_OBJS)
@@ -66,7 +67,7 @@ $(TARGET): main.o $(LIB_SO)
 	mv $(TARGET).new $(TARGET)
 
 main.o: main.c libsoloua.h util.h
-$(LIB_OBJS): soloua.h util.h libsoloua.h
+$(LIB_OBJS): soloua.h util.h libsoloua.h engine.h
 plugin.o: soloua_plugin.h
 
 $(LIB_OBJS): %.o: %.c

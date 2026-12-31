@@ -23,7 +23,7 @@ struct soloua_ctx {
   int to;
   double temp;
   int stream, verbose, no_color, reasoning_color, tool_color;
-  unsigned char cfg_src[24]; /* CFG_COUNT in engine.c */
+  unsigned char cfg_src[24]; /* CFG_COUNT in engine.h */
   char *cfg_file;
   int cfg_file_loaded;
   char *cfg_file_arg;
@@ -134,7 +134,7 @@ int run_codemode_tool(json_object *args, TOOLRES *res);
 int run_custom_tool(json_object *def, json_object *args, TOOLRES *res, double deadline);
 char *codemode_declaration(const TOOL_DEF *d);
 
-/* Session save (engine.c) */
+/* Session save (session.c) */
 void session_save(void);
 void session_tools_changed(void);
 
@@ -148,7 +148,7 @@ json_object *tuck_context_info(void);
 json_object *tuck_request_messages(void);
 int tuck_recall_tool(json_object *args, TOOLRES *res);
 
-/* Provider helpers exposed to tuck.c (engine.c) */
+/* Provider helpers exposed to tuck.c (provider.c) */
 json_object *provider_get(const char *path);
 const char *provider_model_id(void);
 const char *provider_endpoint(void);

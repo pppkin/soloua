@@ -6,10 +6,11 @@ being LGPL itself, as long as users can replace the library; changes to the
 library stay under the LGPL.
 
 Soloua is split into an engine library (`libsoloua.so` / `libsoloua.a`,
-`libsoloua.h`, `engine.c`) and a CLI front end (`main.c`). The CLI includes
-only `libsoloua.h` and links the shared library dynamically; other terminal,
-web, or native front ends can link the same library and drive the same
-engine.
+`libsoloua.h`, and `engine.c`, `config.c`, `provider.c`, `session.c`,
+`skills.c`, `agent.c`, `ops.c` behind the internal `engine.h`) and a CLI front
+end (`main.c`). The CLI includes only `libsoloua.h` and links the shared
+library dynamically; other terminal, web, or native front ends can link the
+same library and drive the same engine.
 
 ## Linking
 

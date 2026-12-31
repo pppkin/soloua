@@ -108,7 +108,7 @@ Settings are read from a line-oriented `key = value` file selected by `-c/--conf
 | `verbose` | `SOLOUA_VERBOSE` | `false` |
 | `stream` | `SOLOUA_STREAM` | `true` |
 
-Additional variables: `SOLOUA_CONFIG` (config file path), `SOLOUA_MCP_CONFIG` (extra MCP config loaded last), `TMPDIR` and `SHELL` (fallbacks). Full semantics, precedence, and session-file interaction are documented in [`docs/config.md`](docs/config.md); the parser and schema table live in [`engine.c`](engine.c).
+Additional variables: `SOLOUA_CONFIG` (config file path), `SOLOUA_MCP_CONFIG` (extra MCP config loaded last), `TMPDIR` and `SHELL` (fallbacks). Full semantics, precedence, and session-file interaction are documented in [`docs/config.md`](docs/config.md); the parser and schema table live in [`config.c`](config.c).
 
 The session ID (UUID) is stored in `.soloua_sess.json` and sent as the `session_header` header on provider requests; it is never placed in the request body. Config-file changes apply on restart; REPL commands such as `/model` apply immediately.
 
@@ -133,7 +133,7 @@ Responses stream over SSE by default (`stream = true`, requesting `stream_option
 
 ## Skills
 
-Agent Skills in the `SKILL.md` format are discovered at startup and on `/refresh skills` from config dir `skills/<name>/SKILL.md`, git root and cwd `.agents/skills/` and `.soloua/skills/`. Only name, description, and path are injected into the system prompt; the body is read by the model when relevant. `/skills` lists skills and `/<skill-name> [arguments]` invokes one. Implementation: [`engine.c`](engine.c) (skill discovery and prompt injection); details: [`docs/skills.md`](docs/skills.md).
+Agent Skills in the `SKILL.md` format are discovered at startup and on `/refresh skills` from config dir `skills/<name>/SKILL.md`, git root and cwd `.agents/skills/` and `.soloua/skills/`. Only name, description, and path are injected into the system prompt; the body is read by the model when relevant. `/skills` lists skills and `/<skill-name> [arguments]` invokes one. Implementation: [`skills.c`](skills.c) and [`session.c`](session.c) (skill discovery and prompt injection); details: [`docs/skills.md`](docs/skills.md).
 
 ## MCP
 

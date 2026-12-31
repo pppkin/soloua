@@ -20,7 +20,14 @@ make valgrind-full # broader Valgrind suite with fd leak checks
 ## Layout
 
 - `libsoloua.h` — public engine library interface: open/start/send/cancel/op/close, plugin worker, event sink; `SOLOUA_API` exports and `SOLOUA_ABI_VERSION`/SONAME major.
-- `engine.c` — engine behind `libsoloua.h`: configuration, provider calls, sessions, system prompt, tool loop, ops, events.
+- `engine.c` — engine base: events, shared helpers, lifecycle (`soloua_open`..`soloua_close`).
+- `config.c` — configuration loading, validation and config query text.
+- `provider.c` — HTTP provider calls, SSE stream parser, request body.
+- `session.c` — session persistence, system prompt, resume/list/export, models.
+- `skills.c` — skills and custom command discovery and metadata.
+- `agent.c` — tool call dispatch and the agent turn loop.
+- `ops.c` — `soloua_op` operations.
+- `engine.h` — internal engine module interface: context field macros, config keys, cross-module prototypes.
 - `main.c` — CLI front end: readline REPL, slash commands, completion, event rendering; includes only `libsoloua.h` (plus `util.h`).
 - `util.h` / `util.c` — buffers, compact JSON helpers, filesystem, temp files, truncation helpers.
 - `tools.c` — built-in tools, custom tool definitions/schema, bash runner.
@@ -37,7 +44,7 @@ make valgrind-full # broader Valgrind suite with fd leak checks
 ## Rules
 
 - Keep it minimal and C99-clean (`-Wall -Wextra`). No new dependencies or frameworks without a strong reason; reuse existing helpers.
-- `main.c` must use only `libsoloua.h` (plus `util.h` helpers); engine internals (`soloua.h`, `engine.c` globals) belong behind the public API. Library objects compile with `-fPIC -fvisibility=hidden`; only `SOLOUA_API` functions may be exported. Keep `docs/library.md` in sync with events and ops, and bump `SOLOUA_ABI_VERSION` and `LIB_MAJOR` together on ABI breaks.
+- `main.c` must use only `libsoloua.h` (plus `util.h` helpers); engine internals (`soloua.h`, `engine.h`, engine globals) belong behind the public API. Library objects compile with `-fPIC -fvisibility=hidden`; only `SOLOUA_API` functions may be exported. Keep `docs/library.md` in sync with events and ops, and bump `SOLOUA_ABI_VERSION` and `LIB_MAJOR` together on ABI breaks.
 - Respect ownership: buffers, JSON objects, and strings must have one clear owner; avoid leaks, double frees, and use-after-free.
 - Preserve the codemode contract: `-- @options` first-line parsing, globals, discovery APIs, output/error formats, store rollback-on-failure and commit-on-success, limits, and hidden globals (`io`, `os`, `package`, `require`, `debug`, `ffi`, `jit`, `coroutine`, `dofile`, `loadfile`, `loadstring`, `getfenv`, `setfenv`).
 - Tools run in a fork worker with JIT enabled. Timeout and Ctrl-C kill/reap the worker; never rely on Lua hooks. Tools execute in the parent and may have real side effects; only codemode store writes roll back on failure.
