@@ -22,7 +22,7 @@
 - 单个 C99 二进制，链接 `libcurl`、`json-c`、`readline`、`LuaJIT`；无框架、无运行时依赖管理、无守护进程。
 - 引擎同时构建为库（`libsoloua.so` 与 `libsoloua.a`，公开头文件 `libsoloua.h`）；REPL 与浏览器前端（`soloua-web`）都是动态链接它、仅使用公开接口的薄前端（见 [`docs/library.md`](docs/library.md)）。
 - `soloua-web`：本地浏览器界面，含工作区目录选择、会话选择、流式聊天（文本、推理与工具卡片），并可像 tmux 窗口一样并行打开多个 pane（同一工作区也可多个）（见 [`docs/web.md`](docs/web.md)）。
-- readline REPL，支持斜杠命令与 Tab 补全；`-p/--prompt` 执行单个任务后退出。
+- readline REPL，支持持久化历史、斜杠命令与 Tab 补全；`-p/--prompt` 执行单个任务后退出。
 - OpenAI-compatible chat-completions provider，默认使用 SSE 流式响应（也接受普通 JSON 响应）；每个工作目录对应一个会话。
 - 内置工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`；`read` 同时支持图片（按内容识别 JPEG、非动图 PNG、GIF、WebP、BMP）。
 - Agent Skills（`SKILL.md`）、MCP servers（stdio 与 Streamable HTTP），以及本地 C ABI hook 插件（`user_prompt`、`pre_tool`、`post_tool`、`turn_end`）。
@@ -96,7 +96,7 @@ Raemote 通知，点击通知会在 Raemote app 中打开该链接。
 
 ## 配置
 
-配置从按行排列的 `key = value` 文件读取，路径依次为 `-c/--config` 指定的文件、`$SOLOUA_CONFIG`、`$XDG_CONFIG_HOME/soloua/config`、`~/.config/soloua/config`。环境变量覆盖配置文件。配置文件所在目录称为 config dir，同时存放 `AGENTS.md`、`skills/`、`commands/`、`mcp.json`、`plugins/` 与 `tools.json`。可复制的模板为 [`config.example`](config.example)，由 `soloua -C init` 生成。
+配置从按行排列的 `key = value` 文件读取，路径依次为 `-c/--config` 指定的文件、`$SOLOUA_CONFIG`、`$XDG_CONFIG_HOME/soloua/config`、`~/.config/soloua/config`。环境变量覆盖配置文件。配置文件所在目录称为 config dir，同时存放 `AGENTS.md`、`skills/`、`commands/`、`mcp.json`、`plugins/`、`tools.json` 与 `history`。可复制的模板为 [`config.example`](config.example)，由 `soloua -C init` 生成。
 
 | Key | 环境变量 | 默认值 |
 | --- | --- | --- |
@@ -141,7 +141,7 @@ Raemote 通知，点击通知会在 Raemote app 中打开该链接。
 | `/models`、`/config [path\|schema\|show\|init]` | 列出 endpoint 模型；配置自省 |
 | `!command` | 绕过模型执行本地 shell 命令 |
 
-响应默认通过 SSE 流式返回（`stream = true`，并请求 `stream_options.include_usage`）；内容与 reasoning 随 token 到达即时打印，tool_call 参数分片会被重新拼接，provider 若返回普通 JSON 也能透明处理。`/stream off`、`stream = false` 或 `SOLOUA_STREAM=0` 改为单次 JSON 响应。verbose 模式（`/verbose on`、`verbose = true` 或 `SOLOUA_VERBOSE=1`）会完整打印 reasoning 与详细的 tool_call 预览。简约模式（默认；`/verbose off`、`verbose = false` 或 `SOLOUA_VERBOSE=0`）不再打印详细预览，而是用两行随流式输出原地刷新的状态行：`--- tool use(3): bash, read, edit...` 与 `--- Reasoning(5k): ...tail...`（reasoning 按字符数统计）。tool use 使用蓝色（ANSI 256 色索引 4），reasoning 使用绿色（索引 2），可通过 `tool_color` 与 `reasoning_color` 自定义，`no_color` 会禁用全部 ANSI 样式。每行按检测到的终端宽度截断（宽度未知时按 120 列），因此不会折行；工具名保留前面的条目，reasoning 显示最新文本，截断时以 `...` 结尾。计数会跨连续的 reasoning 与工具调用轮次累加，在出现给用户看的内容或工具错误时固定到输出上方并清空重置。行尾反斜杠可将输入续至下一行。Tab 补全覆盖命令、内置命令参数、模型 ID 与归档会话 ID。前导空格跳过 readline 历史。Ctrl-C 不会终止 agent：它会终止正在运行命令的进程组、放弃等待中的 API 请求，或清空当前输入行。
+响应默认通过 SSE 流式返回（`stream = true`，并请求 `stream_options.include_usage`）；内容与 reasoning 随 token 到达即时打印，tool_call 参数分片会被重新拼接，provider 若返回普通 JSON 也能透明处理。`/stream off`、`stream = false` 或 `SOLOUA_STREAM=0` 改为单次 JSON 响应。verbose 模式（`/verbose on`、`verbose = true` 或 `SOLOUA_VERBOSE=1`）会完整打印 reasoning 与详细的 tool_call 预览。简约模式（默认；`/verbose off`、`verbose = false` 或 `SOLOUA_VERBOSE=0`）不再打印详细预览，而是用两行随流式输出原地刷新的状态行：`--- tool use(3): bash, read, edit...` 与 `--- Reasoning(5k): ...tail...`（reasoning 按字符数统计）。tool use 使用蓝色（ANSI 256 色索引 4），reasoning 使用绿色（索引 2），可通过 `tool_color` 与 `reasoning_color` 自定义，`no_color` 会禁用全部 ANSI 样式。每行按检测到的终端宽度截断（宽度未知时按 120 列），因此不会折行；工具名保留前面的条目，reasoning 显示最新文本，截断时以 `...` 结尾。计数会跨连续的 reasoning 与工具调用轮次累加，在出现给用户看的内容或工具错误时固定到输出上方并清空重置。行尾反斜杠可将输入续至下一行。Tab 补全覆盖命令、内置命令参数、模型 ID 与归档会话 ID。前导空格跳过 readline 历史。接受的 REPL 输入会保存到 config dir 的 `history`（权限 0600，最多保留 1000 条），下次启动自动加载。Ctrl-C 不会终止 agent：它会终止正在运行命令的进程组、放弃等待中的 API 请求，或清空当前输入行。
 
 ## Skills
 

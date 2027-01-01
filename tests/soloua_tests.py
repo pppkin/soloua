@@ -1820,6 +1820,34 @@ def test_repl_multiline_continuation():
           "backslash continuation joins lines with a newline", repr(users))
 
 
+def test_repl_history_persistence():
+    d = make_workdir()
+    cfg = os.path.join(d, "cfg", "config")
+    env = {"SOLOUA_CONFIG": cfg}
+    srv = Server([{"role": "assistant", "content": "one"}])
+    r = run(None, args=[], server=srv, workdir=d, env=env,
+            input_text="first task\n secret task\n/quit\n")
+    srv.close()
+    check(r["rc"] == 0, "history first REPL run exits 0", r.get("err", ""))
+    hist = os.path.join(d, "cfg", "history")
+    check(os.path.isfile(hist), "REPL writes history in the config dir", r.get("out", "")[-300:])
+    if os.path.isfile(hist):
+        mode = os.stat(hist).st_mode & 0o777
+        check(mode == 0o600, "history file mode is 0600", oct(mode))
+        with open(hist) as f:
+            body = f.read()
+        contains(body, "first task", "history records accepted input")
+        check("secret task" not in body,
+              "leading-space input stays out of persistent history", body)
+    srv2 = Server([{"role": "assistant", "content": "two"}])
+    r2 = run_pty(b"\x1b[A\x1b[A\n/quit\n", server=srv2, workdir=d, env=env, timeout=10)
+    reqs = srv2.requests
+    srv2.close()
+    users = [m.get("content") for m in reqs[-1]["messages"] if m.get("role") == "user"] if reqs else []
+    check(users and users[-1] == "first task",
+          "Up arrow recalls history from a previous REPL process", repr(users))
+
+
 def test_temperature_validation():
     srv = Server([])
     r = run(None, args=[], server=srv,
@@ -4352,6 +4380,7 @@ def main():
         test_models_and_repl_commands,
         test_bang_output_plain_color,
         test_repl_multiline_continuation,
+        test_repl_history_persistence,
         test_temperature_validation,
         test_model_and_reasoning_commands,
         test_repl_command_completion,

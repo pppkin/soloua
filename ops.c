@@ -213,6 +213,9 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
     A(out, "timeout", N(SOLOUA_CUR->to));
     A(out, "session_file", S(SF ? SF : ""));
     A(out, "workspace", S(SOLOUA_CUR->workspace ? SOLOUA_CUR->workspace : ""));
+    char *cfgdir = config_dir();
+    A(out, "config_dir", S(cfgdir ? cfgdir : ""));
+    free(cfgdir);
     A(out, "session_id", S(GS(SSN, "session_id") ? GS(SSN, "session_id") : ""));
     A(out, "session_name", S(GS(SSN, "name") ? GS(SSN, "name") : ""));
     A(out, "version", S(SOLOUA_VERSION));

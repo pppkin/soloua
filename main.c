@@ -17,6 +17,7 @@
 #include <math.h>
 #include <strings.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <getopt.h>
@@ -32,6 +33,8 @@ static int R_VERBOSE = 0;
 static int R_TIMEOUT = 120;
 static int REASONING_COLOR = 2;
 static int TOOL_COLOR = 4;
+static char *HISTORY_FILE = 0;
+#define HISTORY_MAX 1000
 
 /* Per-request rendering state machine. */
 enum { RSN_NONE = 0, RSN_VERBOSE, RSN_COMPACT, RSN_DONE };
@@ -1486,6 +1489,55 @@ static void print_config_text(const char *action) {
   json_object_put(r);
 }
 
+static char *path_parent(const char *path) {
+  if(!path || !*path) return 0;
+  char *d = xstrdup(path);
+  char *slash = strrchr(d, '/');
+  if(!slash) { free(d); return 0; }
+  if(slash == d) slash[1] = 0;
+  else *slash = 0;
+  return d;
+}
+
+static void mkdir_parents(const char *dir) {
+  if(!dir || !*dir) return;
+  char *p = xstrdup(dir);
+  for(char *q = p + (p[0] == '/' ? 1 : 0); *q; q++) {
+    if(*q != '/') continue;
+    *q = 0;
+    if(*p) mkdir(p, 0700);
+    *q = '/';
+  }
+  mkdir(p, 0700);
+  free(p);
+}
+
+static void history_prepare(void) {
+  if(!HISTORY_FILE || !*HISTORY_FILE) return;
+  char *dir = path_parent(HISTORY_FILE);
+  if(dir) {
+    mkdir_parents(dir);
+    free(dir);
+  }
+  int fd = open(HISTORY_FILE, O_WRONLY | O_CREAT | O_APPEND, 0600);
+  if(fd >= 0) close(fd);
+  chmod(HISTORY_FILE, 0600);
+}
+
+static void history_load(void) {
+  if(!HISTORY_FILE || !*HISTORY_FILE) return;
+  history_prepare();
+  read_history(HISTORY_FILE);
+  stifle_history(HISTORY_MAX);
+}
+
+static void history_save(void) {
+  if(!HISTORY_FILE || !*HISTORY_FILE) return;
+  history_prepare();
+  write_history(HISTORY_FILE);
+  chmod(HISTORY_FILE, 0600);
+}
+
 static void repl_loop(void) {
   char pb[64], *ln, *ac, *nx;
   while(!QUIT) {
@@ -1545,6 +1597,12 @@ int main(int argc, char **argv) {
     soloua_close(CAS);
     return 0;
   }
+  const char *cfgdir = GS(st, "config_dir");
+  if(!cli.one && cfgdir && *cfgdir) {
+    BUF hb; bg(&hb);
+    bf(&hb, "%s/history", cfgdir);
+    HISTORY_FILE = hb.p;
+  }
   const char *sess_file = GS(st, "session_file");
   signal(SIGINT, onint);
   signal(SIGPIPE, SIG_IGN);
@@ -1590,7 +1648,11 @@ int main(int argc, char **argv) {
     return rc;
   }
   free(task);
+  history_load();
   repl_loop();
+  history_save();
+  free(HISTORY_FILE);
+  HISTORY_FILE = 0;
   status_free();
   free_names(&GC_NAMES, &NGC_NAMES);
   free_names(&GS_NAMES, &NGS_NAMES);

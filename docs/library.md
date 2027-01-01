@@ -155,7 +155,7 @@ lines, verbose blocks, truncation for display) belongs to the front end.
 
 | op | args | result |
 | --- | --- | --- |
-| `status` | | endpoint, model, reasoning, temperature, stream, verbose, no_color, reasoning_color, tool_color, timeout, session_file, workspace, session_id, session_name, version, abi |
+| `status` | | endpoint, model, reasoning, temperature, stream, verbose, no_color, reasoning_color, tool_color, timeout, session_file, workspace, config_dir, session_id, session_name, version, abi |
 | `config` | `action`: show/path/schema/init | `text` (preformatted report) |
 | `new` | `name`? | `ok` |
 | `clear` | | `ok` |
