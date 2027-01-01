@@ -93,6 +93,9 @@ function makePane(info) {
     sessionName: "",
     model: "",
     reasoning: "",
+    esOpen: false,
+    needsResync: false,
+    resyncing: false,
   };
   state.panes.set(p.id, p);
   return p;
@@ -337,6 +340,12 @@ function applyEvent(p, ev) {
       pushItem(p, { kind: "notice", text: `context compacted: ${ev.before} -> ${ev.after} tokens` });
       break;
     case "turn_end": {
+      p.running = false;
+      const a = lastAssistant(p);
+      if (a && ev.reply && a.text !== ev.reply) {
+        a.text = ev.reply;
+        paintAssistant(p, a);
+      }
       const bits = [];
       if (ev.model) bits.push(ev.model);
       if (ev.duration !== undefined) bits.push(`${Number(ev.duration).toFixed(2)}s`);
@@ -344,7 +353,12 @@ function applyEvent(p, ev) {
       if (ev.status && ev.status !== "ok") bits.push(ev.status);
       if (bits.length) pushItem(p, { kind: "stats", text: bits.join(" · ") });
       p.cur = null;
-      refreshContext(p);
+      updateComposer(p);
+      renderPaneList();
+      if (p.needsResync) {
+        p.needsResync = false;
+        reloadTranscript(p).catch(() => {}).then(() => refreshContext(p));
+      } else refreshContext(p);
       break;
     }
     case "pane_exit":
@@ -359,6 +373,11 @@ function connectEvents(p) {
   if (p.es) p.es.close();
   const es = new EventSource(`/api/panes/${p.id}/events?token=${encodeURIComponent(TOKEN)}`);
   p.es = es;
+  es.onopen = () => {
+    if (p.es !== es) return;
+    if (!p.esOpen) { p.esOpen = true; return; }
+    resyncAfterReconnect(p);
+  };
   es.onmessage = (m) => {
     let ev;
     try { ev = JSON.parse(m.data); } catch { return; }
@@ -387,6 +406,45 @@ function connectEvents(p) {
       updateComposer(p);
     });
   };
+}
+
+// A proxy drop can lose events emitted during the gap. When the stream comes
+// back, ask the broker whether a turn is still running and rebuild the pane
+// state; while a turn runs, defer the transcript reload until turn_end.
+async function resyncAfterReconnect(p) {
+  if (p.resyncing) return;
+  p.resyncing = true;
+  let row = null;
+  try {
+    const r = await api("/api/panes");
+    row = (r.panes || []).find((x) => x.id === p.id) || null;
+  } catch { /* broker unreachable; retry on next open */ }
+  p.resyncing = false;
+  if (!row) return;
+  if (row.alive === false) {
+    paneDead(p, "engine exited");
+    return;
+  }
+  if (row.busy) {
+    p.running = true;
+    p.needsResync = true;
+    updateComposer(p);
+    renderPaneList();
+    return;
+  }
+  p.running = false;
+  p.buffering = true;
+  try {
+    applyStatus(p, await op(p, "status"));
+    await reloadTranscript(p);
+    await refreshContext(p);
+  } catch { /* pane may be gone */ }
+  p.buffering = false;
+  const pending = p.pending;
+  p.pending = [];
+  for (const ev of pending) applyEvent(p, ev);
+  updateComposer(p);
+  renderPaneList();
 }
 
 // ---------------------------------------------------------------------------
@@ -564,14 +622,12 @@ async function sendMessage() {
   try {
     await api(`/api/panes/${p.id}/send`, { text });
   } catch (e) {
+    p.running = false;
+    p.cur = null;
     pushItem(p, { kind: "error", text: String(e.message || e) });
+    updateComposer(p);
+    renderPaneList();
   }
-  p.running = false;
-  p.cur = null;
-  updateComposer(p);
-  renderPaneList();
-  try { applyStatus(p, await op(p, "status")); } catch { /* pane gone */ }
-  refreshContext(p);
 }
 
 async function cancelTurn() {

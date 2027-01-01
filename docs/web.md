@@ -142,10 +142,10 @@ Every response is `Connection: close` except the SSE stream. Errors are JSON
 | `GET /`, `/app.js`, `/style.css` | | static assets (no auth) |
 | `GET /api/info` | | `root`, `version` |
 | `GET /api/fs?path=` | | `root`, `path`, `parent`, `dirs` (`name`, `git`, `sessions`) |
-| `GET /api/panes` | | `panes` (`id`, `workspace`, `alive`) |
+| `GET /api/panes` | | `panes` (`id`, `workspace`, `alive`, `busy`) |
 | `POST /api/panes` | `path`, `session_id`? | `id`, `workspace` (waits for worker ready) |
 | `POST /api/panes/<id>/op` | `op`, `args`? | the engine op result |
-| `POST /api/panes/<id>/send` | `text` | `rc` (`0` ok, `1` error, `130` interrupted) |
+| `POST /api/panes/<id>/send` | `text` | `queued` (returns at once; outcome streams as `turn_end`) |
 | `POST /api/panes/<id>/cancel` | | `ok` (`SIGUSR1` to the worker) |
 | `POST /api/panes/<id>/close` | | `ok` |
 | `GET /api/panes/<id>/events` | | SSE stream of engine events (`data: {...}`) |
@@ -166,6 +166,14 @@ re-renders from the model. Model text and tool output always go through
 `textContent`, never `innerHTML`. The transcript op feeds
 `transcriptToItems` on load and after a session switch; live events mutate
 the same item shapes.
+
+`POST /send` only queues a turn, so a slow turn never leaves an HTTP request
+open past a reverse proxy timeout; the composer and pane dot follow `turn_end`
+over SSE instead. If the event stream drops and reopens, the client asks
+`/api/panes` whether the pane is still busy: when idle it reloads status,
+transcript, and context, and when a turn is running it waits for `turn_end`
+and then reloads the transcript, so missed events cannot leave a turn looking
+unfinished.
 
 Panels: sidebar pane list (state dot, close), header (workspace, session,
 model, context usage, Sessions/Settings dialogs), chat, composer with Send

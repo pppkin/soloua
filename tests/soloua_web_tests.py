@@ -221,6 +221,19 @@ class Web:
     def send(self, pane, text):
         return self.post(f"/api/panes/{pane}/send", {"text": text})
 
+    def send_turn(self, pane, text, timeout=15):
+        events = []
+
+        def read_events():
+            events.extend(self.events_until(pane, {"turn_end"}, timeout=timeout))
+
+        t = threading.Thread(target=read_events)
+        t.start()
+        time.sleep(0.12)
+        st, j = self.send(pane, text)
+        t.join(timeout)
+        return st, j, events
+
     def events_until(self, pane, types, timeout=10):
         """Reads the pane SSE stream until an event of a wanted type arrives."""
         events = []
@@ -413,7 +426,7 @@ def test_chat_tools_and_pinned_session():
         time.sleep(0.15)
         st, sent = web.send(p, "check")
         t.join(15)
-        base.check(st == 200 and sent.get("rc") == 0, "send returns rc 0", str(sent))
+        base.check(st == 200 and sent.get("queued") is True, "send queues the turn", str(sent))
         types = event_types(events)
         base.check("request" in types and "response_ready" in types, "engine events stream to SSE", str(types))
         base.check("text_delta" in types and "text_end" in types, "streamed text events arrive", str(types))
@@ -472,8 +485,10 @@ def test_resume_new_and_attach_pane():
     try:
         st, c1 = web.create(ws)
         base.check(st == 200, "first pane created", str(c1))
-        st, sent = web.send(c1["id"], "one")
-        base.check(st == 200 and sent.get("rc") == 0, "first turn ok", str(sent))
+        st, sent, evs = web.send_turn(c1["id"], "one")
+        base.check(st == 200 and sent.get("queued") is True and
+                   any(e.get("type") == "turn_end" for e in evs),
+                   "first turn ok", str(sent))
         _, status = web.op(c1["id"], "status")
         sid = status.get("session_id", "")
         base.check(bool(sid), "first session has an id")
@@ -491,8 +506,10 @@ def test_resume_new_and_attach_pane():
         st, tr = web.op(p2, "transcript")
         base.check(any(m.get("content") == "first reply" for m in tr.get("messages", [])),
                    "attached pane reloads the transcript", str(tr))
-        st, sent = web.send(p2, "two")
-        base.check(st == 200 and sent.get("rc") == 0, "second turn ok", str(sent))
+        st, sent, evs = web.send_turn(p2, "two")
+        base.check(st == 200 and sent.get("queued") is True and
+                   any(e.get("type") == "turn_end" for e in evs),
+                   "second turn ok", str(sent))
         with open(os.path.join(ws, ".soloua_sessions", sid + ".json")) as f:
             saved = json.load(f)
         base.check(any(m.get("content") == "second reply" for m in saved.get("messages", [])),
@@ -559,7 +576,7 @@ def test_parallel_panes():
         results = {}
 
         def run(pid, text):
-            results[text] = web.send(pid, text)
+            results[text] = web.send_turn(pid, text)
 
         threads = [
             threading.Thread(target=run, args=(pa["id"], "turn-A")),
@@ -571,7 +588,9 @@ def test_parallel_panes():
             t.start()
         for t in threads:
             t.join(20)
-        base.check(all(v[0] == 200 and v[1].get("rc") == 0 for v in results.values()),
+        base.check(all(v[0] == 200 and v[1].get("queued") is True and
+                       any(e.get("type") == "turn_end" for e in v[2])
+                       for v in results.values()),
                    "all parallel turns finish", str(results))
 
         # Workspace isolation: pane B cannot read pane A's file, A can.
@@ -642,8 +661,8 @@ def test_cancel_running_turn():
         send_thread.join(10)
         events_thread.join(10)
         sent = result.get("sent", (0, {}))
-        base.check(sent[0] == 200 and sent[1].get("rc") == 130,
-                   "interrupted turn returns rc 130", str(sent))
+        base.check(sent[0] == 200 and sent[1].get("queued") is True,
+                   "send accepts the queued turn", str(sent))
         notices = [e for e in events if e.get("type") == "notice"]
         base.check(any("interrupted" in n.get("text", "") for n in notices),
                    "interrupted notice streams over SSE", str(events and event_types(events)))
@@ -836,7 +855,7 @@ def test_turn_end_notification():
         base.check(st == 200, "pane created for notify test", str(created))
         p = created["id"]
         st, sent = web.send(p, "notify me")
-        base.check(st == 200 and sent.get("rc") == 0, "notify turn finishes", str(sent))
+        base.check(st == 200 and sent.get("queued") is True, "notify turn queued", str(sent))
         deadline = time.time() + 5
         while time.time() < deadline and not hook.hooks:
             time.sleep(0.05)

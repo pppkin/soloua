@@ -1066,6 +1066,7 @@ static void handle_panes_list(CONN *c) {
     A(row, "id", S(p->id));
     A(row, "workspace", S(p->workspace));
     A(row, "alive", B(pane_alive(p) ? 1 : 0));
+    A(row, "busy", B((p->busy || p->head) ? 1 : 0));
     json_object_array_add(arr, row);
   }
   A(out, "panes", arr);
@@ -1171,11 +1172,19 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
       json_object_put(req);
       return;
     }
+    if(!pane_alive(p)) {
+      conn_error(c, 502, "engine exited");
+      json_object_put(req);
+      return;
+    }
     json_object *cmd = json_object_new_object();
     A(cmd, "cmd", S("send"));
     A(cmd, "text", S(text));
     json_object_put(req);
-    pane_enqueue(p, c, cmd);
+    /* Answer right away: a turn can run for minutes and reverse proxies time
+       out waiting for response headers. The outcome streams as turn_end. */
+    pane_enqueue(p, 0, cmd);
+    conn_json(c, 200, "{\"queued\":true}");
     return;
   }
   if(!strcmp(action, "op")) {
