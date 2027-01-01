@@ -53,12 +53,20 @@ struct cmd {
   CMD *next;
 };
 
+/* Pane lifecycle: STARTING -> READY -> DEAD, or STARTING -> FAILED. */
+typedef enum {
+  PANE_STARTING = 0, /* worker spawned, waiting for its ready line */
+  PANE_READY,        /* worker reported ready and accepts commands */
+  PANE_DEAD,         /* was ready, worker exited (kept in the pane list) */
+  PANE_FAILED        /* never became ready (reaped, no ghost pane) */
+} PANE_STATE;
+
 struct pane {
   char id[8];
   char *workspace;
   pid_t pid;
   int to_child, from_child;
-  int alive, ready, started;
+  PANE_STATE state;
   int busy;
   CMD *cur, *head, *tail;
   CONN *ready_waiter;
@@ -90,6 +98,12 @@ static char *WEB_ROOT;
 static char *TOKEN;
 static char *CONFIG_FILE;
 static int PORT;
+
+/* Extra Host / Origin values accepted for a reverse proxy in front of us. */
+#define MAX_PUBLIC 8
+static const char *PUBLIC_HOST[MAX_PUBLIC];
+static const char *PUBLIC_ORIGIN[MAX_PUBLIC];
+static int N_PUBLIC;
 
 /* ------------------------------------------------------------------------- */
 /* Small local helpers (front ends only get inline helpers from util.h)      */
@@ -260,9 +274,13 @@ static PANE *pane_find(const char *id) {
   return 0;
 }
 
+static int pane_alive(const PANE *p) {
+  return p && (p->state == PANE_STARTING || p->state == PANE_READY);
+}
+
 static PANE *pane_by_fd(int fd, int write_end) {
   for(PANE *p = PANES; p; p = p->next) {
-    if(!p->alive) continue;
+    if(!pane_alive(p)) continue;
     if(write_end ? p->to_child == fd : p->from_child == fd) return p;
   }
   return 0;
@@ -275,8 +293,8 @@ static void cmd_free(CMD *c) {
 }
 
 static void pane_died(PANE *p, const char *why) {
-  if(!p || !p->alive) return;
-  p->alive = 0;
+  if(!pane_alive(p)) return;
+  p->state = p->state == PANE_READY ? PANE_DEAD : PANE_FAILED;
   if(p->ready_waiter) {
     conn_error(p->ready_waiter, 502, why ? why : "engine exited");
     p->ready_waiter = 0;
@@ -315,7 +333,7 @@ static void pane_died(PANE *p, const char *why) {
 }
 
 static void pane_pump(PANE *p) {
-  while(p->alive && p->ready && !p->busy && p->head) {
+  while(p->state == PANE_READY && !p->busy && p->head) {
     CMD *c = p->head;
     p->head = c->next;
     if(!p->head) p->tail = 0;
@@ -329,24 +347,28 @@ static void pane_pump(PANE *p) {
 
 /* Serializes cmd into a queue entry; takes ownership of cmd. */
 static void pane_enqueue(PANE *p, CONN *waiter, json_object *cmd) {
+  if(!pane_alive(p)) {
+    if(waiter) conn_error(waiter, 502, "engine exited");
+    json_object_put(cmd);
+    return;
+  }
+  CMD *c = calloc(1, sizeof *c);
+  if(!c) {
+    if(waiter) conn_error(waiter, 500, "out of memory");
+    json_object_put(cmd);
+    return;
+  }
   int id = NEXT_CMD++;
   A(cmd, "id", json_object_new_int(id));
   const char *s = json_object_to_json_string_ext(cmd, JSON_C_TO_STRING_PLAIN);
-  CMD *c = calloc(1, sizeof *c);
-  if(c) {
-    c->id = id;
-    c->waiter = waiter;
-    c->line = xstrdup(s ? s : "{}");
-    if(p->tail) {
-      p->tail->next = c;
-      p->tail = c;
-    } else p->head = p->tail = c;
-  }
+  c->id = id;
+  c->waiter = waiter;
+  c->line = xstrdup(s ? s : "{}");
+  if(p->tail) {
+    p->tail->next = c;
+    p->tail = c;
+  } else p->head = p->tail = c;
   json_object_put(cmd);
-  if(!p->alive) {
-    pane_died(p, "engine exited");
-    return;
-  }
   pane_pump(p);
 }
 
@@ -393,7 +415,7 @@ static PANE *pane_spawn(CONN *waiter, const char *workspace, const char *sid) {
   p->pid = pid;
   p->to_child = to_child[1];
   p->from_child = from_child[0];
-  p->alive = 1;
+  p->state = PANE_STARTING;
   bg(&p->in);
   bg(&p->out);
   p->ready_waiter = waiter;
@@ -409,11 +431,15 @@ static void pane_line(PANE *p, const char *line) {
     return;
   }
   if(G(o, "ready")) {
-    p->ready = 1;
-    if(GB(o, "ready", 0)) p->started = 1;
+    int ok = GB(o, "ready", 0);
     CONN *w = p->ready_waiter;
+    if(p->state != PANE_STARTING) {
+      json_object_put(o);
+      return;
+    }
     p->ready_waiter = 0;
-    if(GB(o, "ready", 0)) {
+    if(ok) {
+      p->state = PANE_READY;
       if(w) {
         json_object *r = json_object_new_object();
         A(r, "id", S(p->id));
@@ -490,7 +516,7 @@ static void pane_read(PANE *p) {
     size_t len = i - start;
     if(len && p->in.p[start + len - 1] == '\r') p->in.p[start + len - 1] = 0;
     if(len) pane_line(p, p->in.p + start);
-    if(!p->alive) return;
+    if(!pane_alive(p)) return;
     start = i + 1;
   }
   if(start) {
@@ -519,7 +545,7 @@ static void pane_flush(PANE *p) {
 static void pane_free(PANE *p) {
   if(p->to_child >= 0) close(p->to_child);
   if(p->from_child >= 0) close(p->from_child);
-  if(p->alive) kill(-p->pid, SIGTERM);
+  if(pane_alive(p)) kill(-p->pid, SIGTERM);
   for(CONN *k = CONNS; k; k = k->next)
     if(k->sse && k->pane == p) {
       k->pane = 0;
@@ -688,6 +714,8 @@ static int host_ok(const char *host) {
   if(!strcmp(host, want)) return 1;
   snprintf(want, sizeof want, "localhost:%d", PORT);
   if(!strcmp(host, want)) return 1;
+  for(int i = 0; i < N_PUBLIC; i++)
+    if(!strcmp(host, PUBLIC_HOST[i])) return 1;
   return 0;
 }
 
@@ -698,6 +726,36 @@ static int origin_ok(const char *origin) {
   if(!strcmp(origin, want)) return 1;
   snprintf(want, sizeof want, "http://localhost:%d", PORT);
   if(!strcmp(origin, want)) return 1;
+  for(int i = 0; i < N_PUBLIC; i++)
+    if(!strcmp(origin, PUBLIC_ORIGIN[i])) return 1;
+  return 0;
+}
+
+/* Accepts "https://host[:port]" (trailing slash/path allowed) and whitelists
+   that host for Host and that scheme+host for Origin. */
+static int add_public_url(const char *url) {
+  if(!url || !*url) return -1;
+  const char *scheme_end = strstr(url, "://");
+  if(!scheme_end || scheme_end == url) return -1;
+  const char *host = scheme_end + 3;
+  size_t host_len = strcspn(host, "/");
+  if(!host_len) return -1;
+  if(N_PUBLIC >= MAX_PUBLIC) return -1;
+  size_t pre = (size_t)(host - url) + host_len;
+  char *orig = malloc(pre + 1);
+  char *h = malloc(host_len + 1);
+  if(!orig || !h) {
+    free(orig);
+    free(h);
+    return -1;
+  }
+  memcpy(orig, url, pre);
+  orig[pre] = 0;
+  memcpy(h, host, host_len);
+  h[host_len] = 0;
+  PUBLIC_ORIGIN[N_PUBLIC] = orig;
+  PUBLIC_HOST[N_PUBLIC] = h;
+  N_PUBLIC++;
   return 0;
 }
 
@@ -758,7 +816,7 @@ static void handle_panes_list(CONN *c) {
     json_object *row = json_object_new_object();
     A(row, "id", S(p->id));
     A(row, "workspace", S(p->workspace));
-    A(row, "alive", B(p->alive ? 1 : 0));
+    A(row, "alive", B(pane_alive(p) ? 1 : 0));
     json_object_array_add(arr, row);
   }
   A(out, "panes", arr);
@@ -821,7 +879,7 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
   int is_post = !strcmp(method, "POST");
   if(!strcmp(action, "events")) {
     if(!strcmp(method, "GET")) {
-      if(!p->alive) {
+      if(!pane_alive(p)) {
         conn_error(c, 410, "pane exited");
         return;
       }
@@ -845,7 +903,7 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
     return;
   }
   if(!strcmp(action, "cancel")) {
-    if(p->alive) kill(p->pid, SIGUSR1);
+    if(pane_alive(p)) kill(p->pid, SIGUSR1);
     conn_json(c, 200, "{\"ok\":true}");
     return;
   }
@@ -1128,7 +1186,7 @@ static void loop(int listen_fd) {
       nw++;
     }
     for(PANE *p = PANES; p; p = p->next) {
-      if(!p->alive) continue;
+      if(!pane_alive(p)) continue;
       pf[nw].fd = p->from_child;
       pf[nw].events = POLLIN;
       kind[nw] = 2;
@@ -1175,7 +1233,7 @@ static void loop(int listen_fd) {
     PANE **pq = &PANES;
     while(*pq) {
       PANE *p = *pq;
-      if(!p->alive && !p->started) {
+      if(p->state == PANE_FAILED) {
         *pq = p->next;
         pane_free(p);
       } else pq = &p->next;
@@ -1203,12 +1261,15 @@ static void loop(int listen_fd) {
 
 static void usage(void) {
   puts("usage: soloua-web [--port N] [--root DIR] [--web-root DIR] [--config FILE] [--token T]");
+  puts("                    [--public-url URL]...");
   puts("");
   puts("  --port N       listen port on 127.0.0.1 (default 8787, 0 picks a free port)");
   puts("  --root DIR     filesystem picker root (default $HOME)");
   puts("  --web-root DIR directory holding index.html/app.js/style.css");
   puts("  --config FILE  soloua config file passed to engine workers");
   puts("  --token T      access token (default: random, printed in the URL)");
+  puts("  --public-url U reverse-proxy URL in front of us, e.g. https://me.example");
+  puts("                 (repeatable; whitelists its Host and Origin headers)");
   puts("");
   puts("Prints a http://127.0.0.1:PORT/#TOKEN URL; open it in a browser.");
 }
@@ -1294,6 +1355,12 @@ int web_broker_main(int argc, char **argv) {
     else if(!strcmp(argv[i], "--web-root") && i + 1 < argc) webroot = argv[++i];
     else if(!strcmp(argv[i], "--config") && i + 1 < argc) CONFIG_FILE = argv[++i];
     else if(!strcmp(argv[i], "--token") && i + 1 < argc) token_arg = argv[++i];
+    else if(!strcmp(argv[i], "--public-url") && i + 1 < argc) {
+      if(add_public_url(argv[++i]) != 0) {
+        fprintf(stderr, "soloua-web: bad --public-url (want https://host[:port])\n");
+        return 2;
+      }
+    }
     else if(!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
       usage();
       return 0;
@@ -1345,6 +1412,11 @@ int web_broker_main(int argc, char **argv) {
   snprintf(line, sizeof line, "soloua-web %s: listening on http://127.0.0.1:%d/#%s\n",
            SOLOUA_VERSION, PORT, TOKEN);
   fd_write_all(1, line, strlen(line));
+  for(int i = 0; i < N_PUBLIC; i++) {
+    snprintf(line, sizeof line, "soloua-web: public URL %s/#%s\n",
+             PUBLIC_ORIGIN[i], TOKEN);
+    fd_write_all(1, line, strlen(line));
+  }
   loop(fd);
   close(fd);
 
@@ -1356,6 +1428,10 @@ int web_broker_main(int argc, char **argv) {
   free(ROOT_DIR);
   free(WEB_ROOT);
   free(TOKEN);
+  for(int i = 0; i < N_PUBLIC; i++) {
+    free((void *)PUBLIC_HOST[i]);
+    free((void *)PUBLIC_ORIGIN[i]);
+  }
   return 0;
 }
 

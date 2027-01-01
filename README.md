@@ -86,7 +86,9 @@ soloua -r -p "continue"  # resume the current .soloua_sess.json first
 Or use the browser UI: `./soloua-web --root ~/Projects` prints a
 `http://127.0.0.1:8787/#TOKEN` URL; open it, pick a workspace, then resume a
 saved session or start a new one. Each open workspace is a pane that keeps
-working in parallel; see [`docs/web.md`](docs/web.md).
+working in parallel. To reach it from elsewhere, keep it on loopback and put an
+authenticated reverse proxy in front, naming the proxy URL with
+`--public-url https://agent.example`; see [`docs/web.md`](docs/web.md).
 
 Non-interactive exit codes: `0` success, `1` request/model failure, `130` Ctrl-C; `!cmd` returns the command's own exit code. Other CLI options: `-c/--config <file>` selects the config file, `-C/--config-info <path|schema|show|init>` inspects configuration, `-h/--help` prints usage and the command list, `-V/--version` prints the version. Positional arguments and unknown flags are errors.
 

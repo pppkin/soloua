@@ -574,7 +574,14 @@ async function loadFs(path) {
     err.textContent = String(e.message || e);
     return;
   }
-  $("picker-path").textContent = fsState.path;
+  $("picker-path").value = fsState.path;
+  const pathIn = $("picker-path");
+  pathIn.onkeydown = (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const v = pathIn.value.trim();
+    if (v) loadFs(v);
+  };
   const up = $("picker-up");
   up.disabled = !fsState.parent;
   up.onclick = () => {

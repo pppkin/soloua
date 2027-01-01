@@ -26,11 +26,33 @@ Options:
 | `--web-root DIR` | directory with `index.html`, `app.js`, `style.css` |
 | `--config FILE` | soloua config file passed to every engine worker |
 | `--token T` | access token (default: random 16 bytes, printed in the URL) |
+| `--public-url URL` | reverse-proxy URL in front of the broker (repeatable), e.g. `https://me.example` |
 
 The printed URL carries the access token in the fragment (`#TOKEN`), so it
 never reaches server logs. All `/api` requests need the token in an
 `X-Soloua-Token` header (or `?token=` for the SSE stream), and the broker
-rejects non-loopback `Host`/`Origin` headers.
+rejects unknown `Host`/`Origin` headers.
+
+### Behind a reverse proxy
+
+The broker still binds 127.0.0.1 and still requires the token; put an
+authenticating proxy (mTLS, HTTP basic auth, OAuth proxy, WireGuard/Tailscale)
+in front of it and name its external URL with `--public-url`:
+
+```sh
+soloua-web --root ~/Projects --token "$(cat ~/.soloua_token)" \
+           --public-url https://agent.example.com
+```
+
+`--public-url https://host[:port]` whitelists that host for the `Host` header
+and `https://host[:port]` for the `Origin` header; requests carrying any other
+`Host` or `Origin` are still 403, so a random web page cannot drive the agent
+even through the proxy. Repeat the flag for several names. The broker prints
+the matching `https://host/#TOKEN` URLs at startup; keep the token out of logs
+and proxy access logs. Your proxy must forward the `Host` header unchanged and
+must not buffer the SSE stream (`proxy_buffering off` in nginx, or use HTTP/2
+without buffering); the page uses root-relative asset URLs, so mount it at a
+host root rather than under a path prefix.
 
 The agent can run shell commands with your privileges, so the broker binds
 127.0.0.1 only and must not be exposed to other machines. Never add a
@@ -101,7 +123,11 @@ Every response is `Connection: close` except the SSE stream. Errors are JSON
 | `GET /api/panes/<id>/events` | | SSE stream of engine events (`data: {...}`) |
 
 The picker only serves directories under `--root` (resolved with `realpath`)
-and marks those holding `.git` or `.soloua_sessions`.
+and marks those holding `.git` or `.soloua_sessions`. Its path bar is an input:
+type an absolute path and press Enter to jump there, which beats clicking down
+a deep tree from a remote browser. There is no native OS file dialog anywhere
+in the UI; every panel is an in-page dialog, so the whole front end works over
+a plain HTTP reverse proxy.
 
 ### Front end
 
@@ -135,7 +161,8 @@ the browser. Events emitted while a tab was disconnected are not replayed.
 - The engine resolves relative tool paths and shell commands from the process
   cwd; the worker does `chdir(workspace)` before `soloua_open`. Other front
   ends passing a `workspace` different from their cwd must do the same.
-- No TLS, no multi-user auth. Loopback only.
+- No TLS, no multi-user auth. Loopback only; remote access is the job of a
+  reverse proxy in front of it, declared with `--public-url`.
 
 ## Tests
 

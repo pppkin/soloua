@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -150,7 +151,7 @@ class SlowServer(RuleServer):
 # Broker client
 
 class Web:
-    def __init__(self, root, server, extra_env=None):
+    def __init__(self, root, server, extra_env=None, args=None):
         self.scratch = tempfile.mkdtemp(prefix="soloua-web-tmp-")
         TMP_ROOTS.append(self.scratch)
         env = os.environ.copy()
@@ -165,7 +166,7 @@ class Web:
         if extra_env:
             env.update(extra_env)
         self.proc = subprocess.Popen(
-            [WEB, "--port", "0", "--root", root],
+            [WEB, "--port", "0", "--root", root] + list(args or []),
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         line = self.proc.stdout.readline()
         m = re.search(r"http://127\.0\.0\.1:(\d+)/#([0-9a-f]+)", line)
@@ -312,6 +313,38 @@ def test_http_auth_fs_and_static():
         st, info = web.get("/api/info")
         base.check(st == 200 and info.get("root") == root and info.get("version"),
                    "info reports root and version", str(info))
+    finally:
+        web.close()
+        srv.close()
+
+
+def test_public_url_for_reverse_proxy():
+    root = make_dir({"ws/.git/HEAD": "ref: refs/heads/main\n"})
+    srv = RuleServer({})
+    web = Web(root, srv, args=["--public-url", "https://agent.example",
+                               "--public-url", "https://box.example:8443/x"])
+    try:
+        h = {"Host": "agent.example", "Origin": "https://agent.example"}
+        st, page = web.get("/", token=False, headers=h)
+        base.check(st == 200, "static served through the proxy Host", str(page))
+        st, fs = web.get("/api/fs", headers=h)
+        base.check(st == 200 and fs.get("root") == root,
+                   "api works with the proxy Host and Origin", str(fs))
+        st, pane = web.post("/api/panes", {"path": root,
+                                           "session_id": ""},
+                            headers={"Host": "agent.example",
+                                     "Origin": "https://agent.example"})
+        base.check(st == 200 and pane.get("id"),
+                   "pane creation works through the proxy", str(pane))
+        st, _ = web.get("/api/fs", headers={"Host": "evil.example",
+                                            "Origin": "https://evil.example"})
+        base.check(st == 403, "hosts outside the whitelist stay rejected")
+        st, _ = web.get("/api/fs", headers={"Host": "agent.example",
+                                            "Origin": "http://agent.example"})
+        base.check(st == 403, "plain-http Origin is rejected for an https proxy")
+        st, _ = web.get("/api/fs", headers={"Host": "box.example:8443",
+                                            "Origin": "https://box.example:8443"})
+        base.check(st == 200, "second whitelisted proxy host is accepted", str(_))
     finally:
         web.close()
         srv.close()
@@ -595,6 +628,53 @@ def test_cancel_running_turn():
         srv.close()
 
 
+def worker_children(pid):
+    try:
+        with open(f"/proc/{pid}/task/{pid}/children") as f:
+            return [int(x) for x in f.read().split()]
+    except OSError:
+        return None
+
+
+def test_dead_pane_request_fails_fast():
+    ws = make_dir()
+    root = os.path.dirname(ws)
+    srv = RuleServer({})
+    web = Web(root, srv)
+    try:
+        st, created = web.create(ws)
+        base.check(st == 200, "pane created", str(created))
+        p = created["id"]
+        kids = worker_children(web.proc.pid)
+        if kids is None:
+            return  # /proc not available on this platform
+        base.check(len(kids) == 1, "one engine worker spawned", str(kids))
+        os.kill(kids[0], signal.SIGKILL)
+        row = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            _, listing = web.get("/api/panes")
+            row = next((r for r in listing.get("panes", []) if r.get("id") == p), None)
+            if row and row.get("alive") is False:
+                break
+            time.sleep(0.05)
+        base.check(row is not None and row.get("alive") is False,
+                   "killed worker marks the pane dead", str(row))
+        t0 = time.time()
+        st, res = web.op(p, "status")
+        elapsed = time.time() - t0
+        base.check(st == 502 and "engine exited" in str(res.get("error", "")),
+                   "request to a dead pane fails fast", f"{st} {res}")
+        base.check(elapsed < 2, "dead pane request does not hang", str(elapsed))
+        st, _ = web.post(f"/api/panes/{p}/close", {})
+        base.check(st == 200, "dead pane can be closed", str(st))
+        _, listing = web.get("/api/panes")
+        base.check(listing.get("panes") == [], "closed dead pane is gone", str(listing))
+    finally:
+        web.close()
+        srv.close()
+
+
 def test_plugin_worker_route():
     # Plugin hooks re-exec argv[0] with --plugin-worker; the broker binary must
     # route that to the library instead of starting a server.
@@ -652,10 +732,12 @@ def test_pane_ops_used_by_ui():
 def main():
     tests = [
         test_http_auth_fs_and_static,
+        test_public_url_for_reverse_proxy,
         test_chat_tools_and_pinned_session,
         test_resume_new_and_attach_pane,
         test_parallel_panes,
         test_cancel_running_turn,
+        test_dead_pane_request_fails_fast,
         test_pane_ops_used_by_ui,
         test_plugin_worker_route,
     ]
