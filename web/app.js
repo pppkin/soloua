@@ -81,6 +81,25 @@ function scrollBottom() {
   chatEl.scrollTop = chatEl.scrollHeight;
 }
 
+// Keep the layout sized to the visual viewport: when the on-screen keyboard
+// opens, iOS Safari leaves the layout viewport alone and Android Chrome only
+// resizes it with interactive-widget=resizes-content. Pinning the app to
+// visualViewport.height keeps the composer above the keyboard; the transcript
+// stays at the bottom if it was following output there.
+function syncViewport() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const stick = atBottom();
+  document.documentElement.style.setProperty("--vvh", `${vv.height}px`);
+  if (stick) scrollBottom();
+}
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", syncViewport);
+  window.visualViewport.addEventListener("scroll", syncViewport);
+  syncViewport();
+}
+
 // ---------------------------------------------------------------------------
 // Pane state
 
@@ -143,15 +162,23 @@ function wakeLabel() {
   return "awake ...";
 }
 
+function paintWake() {
+  const e = $("awake");
+  const label = wakeLabel();
+  e.hidden = !label;
+  e.textContent = label;
+  e.classList.toggle("off", !!label && label !== "awake");
+}
+
 function setWakeStatus(s) {
   wakeStatus = s;
-  const p = activePane();
-  if (p) renderHeader(p);
+  paintWake();
 }
 
 async function syncWakeLock() {
   const p = activePane();
   wantWakeLock = !!(p && p.alive && p.running);
+  paintWake();
   if (!wantWakeLock) {
     if (wakeLock) {
       const lock = wakeLock;
@@ -193,7 +220,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") syncWakeLock();
   else if (wakeLock) setWakeStatus("hidden");
 });
-for (const ev of ["pointerdown", "keydown", "touchstart"]) {
+for (const ev of ["pointerdown", "touchstart", "touchend", "click", "keydown"]) {
   document.addEventListener(ev, () => { syncWakeLock(); }, { passive: true });
 }
 
@@ -607,8 +634,7 @@ function renderHeader(p) {
   if (state.active !== p.id) return;
   $("ws-path").textContent = p.workspace;
   const sess = p.sessionName || (p.sessionId ? p.sessionId.slice(0, 8) : "new session");
-  const wake = wakeLabel();
-  $("sess-line").textContent = `${sess} · ${p.model || "?"} · ${p.reasoning || "?"}` + (wake ? ` · ${wake}` : "");
+  $("sess-line").textContent = `${sess} · ${p.model || "?"} · ${p.reasoning || "?"}`;
   $("ws-path").title = p.workspace;
 }
 
