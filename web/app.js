@@ -94,11 +94,22 @@ function syncViewport() {
   if (stick) scrollBottom();
 }
 
+// Focus changes start the keyboard animation before the final resize lands,
+// so re-measure once now and again when the animation settles.
+function syncViewportSoon() {
+  syncViewport();
+  setTimeout(syncViewport, 60);
+  setTimeout(syncViewport, 350);
+}
+
 if (window.visualViewport) {
   window.visualViewport.addEventListener("resize", syncViewport);
   window.visualViewport.addEventListener("scroll", syncViewport);
-  syncViewport();
 }
+window.addEventListener("resize", syncViewport);
+document.addEventListener("focusin", syncViewportSoon);
+document.addEventListener("focusout", syncViewportSoon);
+syncViewport();
 
 // ---------------------------------------------------------------------------
 // Pane state
