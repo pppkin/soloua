@@ -30,8 +30,12 @@ Options:
 
 The broker prints the listen URL and the access token on separate lines; the
 token is never part of the URL. Opening the page shows a password field that
-asks for the token and keeps it in the tab's `sessionStorage`, so a reload
-does not ask again but the token never reaches browser history or server logs.
+asks for the token and keeps it in the browser's `localStorage`, so later
+visits to the same origin do not ask again; the token never reaches browser
+history or server logs.
+The SSE stream is `Transfer-Encoding: chunked`, sends a `retry:` hint, and
+emits a `: ping` comment every 2 seconds, so reverse proxies and idle timers
+keep the connection open while a turn is thinking or a tool is running.
 All `/api` requests need the token in an `X-Soloua-Token` header (the SSE
 stream uses `?token=` because `EventSource` cannot set headers), and the broker
 rejects unknown `Host`/`Origin` headers.
@@ -147,7 +151,9 @@ the same item shapes.
 
 Panels: sidebar pane list (state dot, close), header (workspace, session,
 model, context usage, Sessions/Settings dialogs), chat, composer with Send
-and Stop. The Sessions dialog resumes a saved session or starts a new one
+and Stop. On narrow screens (phones) the sidebar becomes a slide-in drawer
+toggled from the header, dialogs dock to the bottom, and tap targets and
+16px inputs keep the layout usable on touch devices. The Sessions dialog resumes a saved session or starts a new one
 through `op resume` / `op clear`; Settings uses the existing `model`,
 `reasoning`, `stream`, `temperature`, `endpoint`, `api_key`, and `model_ids`
 ops.

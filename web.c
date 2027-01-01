@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -40,6 +41,7 @@
 #define MAX_REQUEST (4 * 1024 * 1024)
 #define MAX_OUTPUT (32 * 1024 * 1024)
 #define MAX_CONNS 128
+#define SSE_PING_SECONDS 2
 #define MAX_PANES 32
 
 typedef struct conn CONN;
@@ -82,6 +84,7 @@ struct conn {
   int dispatched;
   int close_after;
   int sse;
+  time_t pinged;
   int dead;
   PANE *pane;
   CONN *next;
@@ -196,9 +199,18 @@ static CONN *conn_find(int fd) {
 }
 
 static void conn_append(CONN *c, const char *s, size_t n) {
-  if(!c || c->dead) return;
-  if(c->out.n + n > MAX_OUTPUT) {
+  if(!c || c->dead || !n) return;
+  size_t extra = c->sse ? 20 : 0; /* chunk size line + CRLF */
+  if(c->out.n + n + extra > MAX_OUTPUT) {
     c->dead = 1; /* slow or broken reader */
+    return;
+  }
+  if(c->sse) {
+    char sz[16];
+    int sl = snprintf(sz, sizeof sz, "%zx\r\n", n);
+    ba(&c->out, sz, (size_t)sl);
+    ba(&c->out, s, n);
+    ba(&c->out, "\r\n", 2);
     return;
   }
   ba(&c->out, s, n);
@@ -905,11 +917,13 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
         "Content-Type: text/event-stream\r\n"
         "Cache-Control: no-cache\r\n"
         "Connection: keep-alive\r\n"
+        "Transfer-Encoding: chunked\r\n"
         "X-Accel-Buffering: no\r\n\r\n";
       conn_append(c, hdr, strlen(hdr));
-      conn_append(c, ": connected\n\n", 13);
       c->sse = 1;
+      conn_append(c, "retry: 2000\n\n", 14);
       c->pane = p;
+      c->pinged = time(0);
       return;
     }
     conn_error(c, 405, "method not allowed");
@@ -1216,6 +1230,13 @@ static void loop(int listen_fd) {
       }
     }
     poll(pf, (nfds_t)nw, 200);
+    time_t now = time(0);
+    for(CONN *c = CONNS; c; c = c->next) {
+      if(!c->sse || c->dead || now - c->pinged < SSE_PING_SECONDS) continue;
+      /* Comment line keeps proxies and idle timers from dropping the stream. */
+      conn_append(c, ": ping\n\n", 8);
+      c->pinged = now;
+    }
     for(size_t i = 0; i < nw; i++) {
       short re = pf[i].revents;
       if(!re) continue;

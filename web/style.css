@@ -68,6 +68,7 @@ button.x { border: none; background: none; font-size: 18px; padding: 0 6px; line
   background: var(--bg);
   color: var(--text);
 }
+#drawer-backdrop { display: none; }
 #sidebar {
   width: 230px;
   flex: none;
@@ -123,7 +124,9 @@ button.x { border: none; background: none; font-size: 18px; padding: 0 6px; line
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
-.head-left { min-width: 0; }
+.head-left { min-width: 0; display: flex; align-items: center; gap: 8px; }
+.head-info { min-width: 0; }
+.menu-btn { display: none; border: none; background: none; font-size: 20px; line-height: 1; padding: 4px 6px; }
 .ws-path { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sess-line { color: var(--muted); font-size: 12px; }
 .head-right { display: flex; align-items: center; gap: 8px; flex: none; }
@@ -242,3 +245,72 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
   color: var(--text);
 }
 .boot { padding: 20px; }
+
+@media (max-width: 720px) {
+  html, body { height: 100dvh; overflow: hidden; }
+  #app { height: 100dvh; }
+  #sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(300px, 85vw);
+    z-index: 30;
+    transform: translateX(-100%);
+    transition: transform 0.18s ease;
+    box-shadow: 0 0 24px rgba(0, 0, 0, 0.3);
+    padding: max(12px, env(safe-area-inset-top)) 12px
+      max(12px, env(safe-area-inset-bottom)) 12px;
+  }
+  body.drawer-open #sidebar { transform: translateX(0); }
+  body.drawer-open #drawer-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    background: rgba(0, 0, 0, 0.4);
+  }
+  body.no-pane #sidebar {
+    position: static;
+    width: 100%;
+    transform: none;
+    box-shadow: none;
+    border-right: none;
+  }
+  body.no-pane #main { display: none; }
+  #main { width: 100%; }
+  .menu-btn { display: inline-flex; }
+  button { min-height: 38px; }
+  #pane-head { flex-wrap: wrap; padding: 6px 10px; }
+  .head-left { flex: 1 1 auto; }
+  .head-right { flex-wrap: wrap; gap: 6px; }
+  .chat { padding: 10px; }
+  #composer {
+    gap: 6px;
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  }
+  #input { font-size: 16px; }
+  #send, #stop { padding: 8px 14px; min-height: 44px; }
+  .pane-x { padding: 4px 10px; }
+  .tool summary { white-space: normal; }
+  .tool-out { max-height: 50vh; }
+  dialog {
+    position: fixed;
+    inset: auto 0 0 0;
+    width: 100vw;
+    max-width: 100vw;
+    max-height: 90dvh;
+    overflow-y: auto;
+    margin: 0;
+    border-radius: 14px 14px 0 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding: 14px 14px calc(14px + env(safe-area-inset-bottom));
+  }
+  .dlg-foot { flex-wrap: wrap; }
+  .dlg-foot button { flex: 1 1 auto; }
+  .picker-actions button { flex: 1 1 auto; }
+  .picker-list, .sessions-list { max-height: 55dvh; }
+  .settings-grid input, .settings-grid select { font-size: 16px; min-height: 38px; }
+  .login-box input { font-size: 16px; min-height: 38px; }
+}
+

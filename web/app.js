@@ -2,7 +2,7 @@
 // JSON POSTs and one SSE stream per pane. No framework, no build step.
 
 let TOKEN = "";
-try { TOKEN = sessionStorage.getItem("soloua.token") || ""; } catch { TOKEN = ""; }
+try { TOKEN = localStorage.getItem("soloua.token") || ""; } catch { TOKEN = ""; }
 const $ = (id) => document.getElementById(id);
 
 const chatEl = $("chat");
@@ -30,8 +30,8 @@ async function api(path, body) {
 function setToken(token) {
   TOKEN = token || "";
   try {
-    if (TOKEN) sessionStorage.setItem("soloua.token", TOKEN);
-    else sessionStorage.removeItem("soloua.token");
+    if (TOKEN) localStorage.setItem("soloua.token", TOKEN);
+    else localStorage.removeItem("soloua.token");
   } catch { /* private mode: keep the token in memory only */ }
 }
 
@@ -500,6 +500,7 @@ function updateComposer(p) {
 }
 
 function selectPane(id) {
+  closeDrawer();
   state.active = id;
   const p = state.panes.get(id);
   if (!p) {
@@ -517,6 +518,16 @@ function selectPane(id) {
 function showEmpty(empty) {
   $("empty").hidden = !empty;
   $("pane-view").hidden = empty;
+  document.body.classList.toggle("no-pane", empty);
+  if (!empty) closeDrawer();
+}
+
+function openDrawer() {
+  document.body.classList.add("drawer-open");
+}
+
+function closeDrawer() {
+  document.body.classList.remove("drawer-open");
 }
 
 async function closePane(p) {
@@ -792,6 +803,11 @@ function wire() {
     btn.onclick = () => btn.closest("dialog").close();
   });
   $("new-ws").onclick = openPicker;
+  $("btn-menu").onclick = openDrawer;
+  $("drawer-backdrop").onclick = closeDrawer;
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeDrawer();
+  });
   $("btn-sessions").onclick = () => {
     const p = activePane();
     if (p) openSessionsDialog(p);
@@ -818,6 +834,14 @@ function wire() {
     if (p) applySettings(p);
   };
   $("login-form").addEventListener("submit", submitLogin);
+  const narrow = window.matchMedia("(max-width: 720px)");
+  const syncPlaceholder = () => {
+    $("input").placeholder = narrow.matches
+      ? "Message Soloua"
+      : "Message Soloua (Enter to send, Shift+Enter for newline)";
+  };
+  narrow.addEventListener("change", syncPlaceholder);
+  syncPlaceholder();
 }
 
 async function submitLogin(ev) {

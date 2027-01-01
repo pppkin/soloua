@@ -759,11 +759,43 @@ def test_pane_ops_used_by_ui():
         srv.close()
 
 
+
+def test_sse_keepalive():
+    ws = make_dir({})
+    srv = RuleServer({})
+    web = Web(os.path.dirname(ws), srv)
+    try:
+        st, created = web.create(ws)
+        base.check(st == 200, "pane created for keepalive test", str(created))
+        p = created["id"]
+        conn = http.client.HTTPConnection("127.0.0.1", web.port, timeout=20)
+        conn.request("GET", f"/api/panes/{p}/events?token={web.token}")
+        r = conn.getresponse()
+        base.check(r.status == 200, "SSE stream opens", str(r.status))
+        saw_retry = False
+        saw_ping = False
+        deadline = time.time() + 18
+        while time.time() < deadline and not saw_ping:
+            line = r.readline()
+            if not line:
+                break
+            text = line.decode(errors="replace").strip()
+            if text.startswith("retry:"):
+                saw_retry = True
+            if text == ": ping":
+                saw_ping = True
+        conn.close()
+        base.check(saw_retry, "SSE stream carries a retry hint")
+        base.check(saw_ping, "SSE stream sends idle keepalive pings")
+    finally:
+        web.close()
+
 def main():
     tests = [
         test_http_auth_fs_and_static,
         test_public_url_for_reverse_proxy,
         test_public_url_wildcards,
+        test_sse_keepalive,
         test_chat_tools_and_pinned_session,
         test_resume_new_and_attach_pane,
         test_parallel_panes,

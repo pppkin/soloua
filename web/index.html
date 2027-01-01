@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>soloua</title>
 <link rel="stylesheet" href="/style.css">
 </head>
@@ -17,6 +17,7 @@
   </form>
 </div>
 <div id="app">
+  <div id="drawer-backdrop"></div>
   <aside id="sidebar">
     <div class="brand">soloua</div>
     <button id="new-ws" class="primary wide">Open workspace</button>
@@ -27,8 +28,11 @@
     <section id="pane-view" hidden>
       <header id="pane-head">
         <div class="head-left">
-          <div id="ws-path" class="ws-path"></div>
-          <div id="sess-line" class="sess-line"></div>
+          <button id="btn-menu" class="menu-btn" aria-label="Toggle workspaces">&#9776;</button>
+          <div class="head-info">
+            <div id="ws-path" class="ws-path"></div>
+            <div id="sess-line" class="sess-line"></div>
+          </div>
         </div>
         <div class="head-right">
           <span id="ctx-bar" class="ctx"></span>
