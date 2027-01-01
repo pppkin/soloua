@@ -353,6 +353,8 @@ def test_http_auth_fs_and_static():
                    "app.js retries the wake lock on user interaction", js[:200])
         base.check("visualViewport" in js and "interactive-widget=resizes-content" in html,
                    "mobile layout follows the on-screen keyboard", html[:200])
+        base.check(js.count("p.alive = false") == 1,
+                   "a transient SSE failure never marks the pane dead", str(js.count("p.alive = false")))
         st, _ = web.get("/style.css", token=False)
         base.check(st == 200, "style.css served")
         st, _ = web.get("/nope.js", token=False)

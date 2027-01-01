@@ -507,17 +507,15 @@ function connectEvents(p) {
       p.es = null;
       return;
     }
+    // EventSource reconnects by itself; the API check only notices a pane that
+    // really went away. A transient network failure (screen lock, mobile data
+    // switch) must not close the stream or mark the pane dead, or the pane
+    // stays frozen until the page reloads.
     api("/api/panes").then((r) => {
+      if (p.es !== es) return;
       const row = (r.panes || []).find((x) => x.id === p.id);
       if (!row || row.alive === false) paneDead(p, row ? "engine exited" : "pane closed");
-    }).catch(() => {
-      // Broker is unreachable: stop reconnect storms but keep the transcript.
-      es.close();
-      p.es = null;
-      p.alive = false;
-      renderPaneList();
-      updateComposer(p);
-    });
+    }).catch(() => {});
   };
 }
 
@@ -612,10 +610,6 @@ async function openPane(p, pickSession) {
       updateComposer(p);
       renderPaneList();
     }
-    p.buffering = false;
-    const pending = p.pending;
-    p.pending = [];
-    for (const ev of pending) applyEvent(p, ev);
     await refreshContext(p);
     if (pickSession && p.items.length === 0) {
       const list = await op(p, "resume", {});
@@ -624,6 +618,11 @@ async function openPane(p, pickSession) {
   } catch (e) {
     pushItem(p, { kind: "error", text: String(e.message || e) });
   }
+  // Always start applying live events, even if the initial load failed.
+  p.buffering = false;
+  const pending = p.pending;
+  p.pending = [];
+  for (const ev of pending) applyEvent(p, ev);
 }
 
 // ---------------------------------------------------------------------------
