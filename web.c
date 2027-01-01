@@ -707,6 +707,22 @@ static void handle_fs(CONN *c, const char *query) {
 /* ------------------------------------------------------------------------- */
 /* HTTP routing                                                              */
 
+/* Matches a whitelist entry where '*' stands for any run of characters, so a
+   proxy with a dynamic hostname can be named with a host wildcard. */
+static int glob_match(const char *pat, const char *s) {
+  for(; *pat; pat++, s++) {
+    if(*pat == '*') {
+      while(pat[1] == '*') pat++;
+      if(!pat[1]) return 1;
+      for(; *s; s++)
+        if(glob_match(pat + 1, s)) return 1;
+      return 0;
+    }
+    if(*s != *pat) return 0;
+  }
+  return *s == 0;
+}
+
 static int host_ok(const char *host) {
   if(!host) return 0;
   char want[64];
@@ -715,7 +731,7 @@ static int host_ok(const char *host) {
   snprintf(want, sizeof want, "localhost:%d", PORT);
   if(!strcmp(host, want)) return 1;
   for(int i = 0; i < N_PUBLIC; i++)
-    if(!strcmp(host, PUBLIC_HOST[i])) return 1;
+    if(glob_match(PUBLIC_HOST[i], host)) return 1;
   return 0;
 }
 
@@ -727,12 +743,13 @@ static int origin_ok(const char *origin) {
   snprintf(want, sizeof want, "http://localhost:%d", PORT);
   if(!strcmp(origin, want)) return 1;
   for(int i = 0; i < N_PUBLIC; i++)
-    if(!strcmp(origin, PUBLIC_ORIGIN[i])) return 1;
+    if(glob_match(PUBLIC_ORIGIN[i], origin)) return 1;
   return 0;
 }
 
 /* Accepts "https://host[:port]" (trailing slash/path allowed) and whitelists
-   that host for Host and that scheme+host for Origin. */
+   that host for Host and that scheme+host for Origin. Ports and host labels may
+   contain '*' wildcards. */
 static int add_public_url(const char *url) {
   if(!url || !*url) return -1;
   const char *scheme_end = strstr(url, "://");
@@ -1269,7 +1286,8 @@ static void usage(void) {
   puts("  --config FILE  soloua config file passed to engine workers");
   puts("  --token T      access token (default: random, printed in the URL)");
   puts("  --public-url U reverse-proxy URL in front of us, e.g. https://me.example");
-  puts("                 (repeatable; whitelists its Host and Origin headers)");
+  puts("                 (repeatable; whitelists its Host and Origin headers;");
+  puts("                 host and port may use '*' wildcards, e.g. https://*.example:*");
   puts("");
   puts("Prints a http://127.0.0.1:PORT/#TOKEN URL; open it in a browser.");
 }

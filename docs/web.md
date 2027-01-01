@@ -47,7 +47,10 @@ soloua-web --root ~/Projects --token "$(cat ~/.soloua_token)" \
 `--public-url https://host[:port]` whitelists that host for the `Host` header
 and `https://host[:port]` for the `Origin` header; requests carrying any other
 `Host` or `Origin` are still 403, so a random web page cannot drive the agent
-even through the proxy. Repeat the flag for several names. The broker prints
+even through the proxy. Host and port may use `*` wildcards for proxies that
+hand out dynamic names, e.g. `--public-url 'https://*.app.example:*'` for a
+tunnel that maps each app to `<app>.app.example:<random port>`; the scheme is
+always matched literally. Repeat the flag for several names. The broker prints
 the matching `https://host/#TOKEN` URLs at startup; keep the token out of logs
 and proxy access logs. Your proxy must forward the `Host` header unchanged and
 must not buffer the SSE stream (`proxy_buffering off` in nginx, or use HTTP/2

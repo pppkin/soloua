@@ -350,6 +350,28 @@ def test_public_url_for_reverse_proxy():
         srv.close()
 
 
+def test_public_url_wildcards():
+    root = make_dir({})
+    srv = RuleServer({})
+    web = Web(root, srv, args=["--public-url", "https://*.app.example:*"])
+    try:
+        h = {"Host": "ws1.app.example:8443", "Origin": "https://ws1.app.example:8443"}
+        st, fs = web.get("/api/fs", headers=h)
+        base.check(st == 200 and fs.get("root") == os.path.realpath(root),
+                   "wildcard public url accepts a dynamic proxy host and port", str(fs))
+        st, page = web.get("/app.js", token=False, headers=h)
+        base.check(st == 200, "wildcard public url serves static assets", str(page)[:120])
+        st, _ = web.get("/api/fs", headers={"Host": "ws1.app.example:8443",
+                                            "Origin": "https://ws1.other.example:8443"})
+        base.check(st == 403, "wildcard does not widen the origin scheme or domain")
+        st, _ = web.get("/api/fs", headers={"Host": "ws1.app.example:8443",
+                                            "Origin": "http://ws1.app.example:8443"})
+        base.check(st == 403, "wildcard keeps requiring the declared scheme")
+    finally:
+        web.close()
+        srv.close()
+
+
 def test_chat_tools_and_pinned_session():
     ws = make_dir({"hello.txt": "hi there\n"})
     root = os.path.dirname(ws)
@@ -733,6 +755,7 @@ def main():
     tests = [
         test_http_auth_fs_and_static,
         test_public_url_for_reverse_proxy,
+        test_public_url_wildcards,
         test_chat_tools_and_pinned_session,
         test_resume_new_and_attach_pane,
         test_parallel_panes,
