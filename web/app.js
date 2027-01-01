@@ -69,6 +69,14 @@ function truncate(s, n) {
   return s.length > n ? s.slice(0, n) + "..." : s;
 }
 
+// Stick to the bottom only while the user is already there, so scrolling up to
+// read history is never yanked back by streaming output.
+const STICK_SLACK = 24;
+
+function atBottom() {
+  return chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight <= STICK_SLACK;
+}
+
 function scrollBottom() {
   chatEl.scrollTop = chatEl.scrollHeight;
 }
@@ -246,10 +254,11 @@ function renderItem(item) {
 
 function appendNode(p, item) {
   if (state.active !== p.id) return;
+  const stick = atBottom();
   const node = renderItem(item);
   item._node = node;
   chatEl.appendChild(node);
-  scrollBottom();
+  if (stick) scrollBottom();
 }
 
 function pushItem(p, item) {
@@ -269,10 +278,11 @@ function renderChat(p) {
 
 function paintAssistant(p, item) {
   if (state.active !== p.id || !item._node) return;
+  const stick = atBottom();
   item._body.textContent = item.text;
   item._reason.hidden = !item.reasoning;
   item._reasonText.textContent = item.reasoning;
-  scrollBottom();
+  if (stick) scrollBottom();
 }
 
 function lastAssistant(p) {
@@ -340,9 +350,10 @@ function applyEvent(p, ev) {
       if (!a.tools) a.tools = [];
       a.tools.push(tool);
       if (state.active === p.id && a._node && a._tools) {
+        const stick = atBottom();
         a._tools.hidden = false;
         a._tools.appendChild(toolNode(tool));
-        scrollBottom();
+        if (stick) scrollBottom();
       }
       break;
     }

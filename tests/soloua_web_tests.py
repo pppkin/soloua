@@ -335,8 +335,11 @@ def test_http_auth_fs_and_static():
         html = page.get("raw", "")
         base.check('id="token" type="password"' in html,
                    "index has a password input for the access token", html[:200])
-        st, _ = web.get("/app.js", token=False)
+        st, app = web.get("/app.js", token=False)
         base.check(st == 200, "app.js served")
+        js = app.get("raw", "")
+        base.check("if (stick) scrollBottom();" in js,
+                   "app.js only follows output while scrolled to the bottom", js[:200])
         st, _ = web.get("/style.css", token=False)
         base.check(st == 200, "style.css served")
         st, _ = web.get("/nope.js", token=False)

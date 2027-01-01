@@ -60,6 +60,13 @@ the lock while the tab is hidden; a `visibilitychange` handler re-acquires it if
 the turn is still running. The lock is simply skipped on unsupported browsers
 or when the request is denied.
 
+### Auto-scroll
+
+The transcript follows new output (text, reasoning, tool calls) only while the
+chat is already scrolled to the bottom (within a small slack in pixels).
+Scrolling up to read history stops the follow; returning to the bottom resumes
+it. Switching panes raises a transcript to its newest item.
+
 ### Behind a reverse proxy
 
 The broker still binds 127.0.0.1 and still requires the token; put an
