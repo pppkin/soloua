@@ -27,11 +27,6 @@ Options:
 | `--config FILE` | soloua config file passed to every engine worker |
 | `--token T` | access token (default: random 16 bytes, printed at startup) |
 | `--public-url URL` | reverse-proxy URL in front of the broker (repeatable), e.g. `https://me.example` |
-| `--notify-raemote` | turn-end push via the Raemote webhook (default: auto when `~/.raemote/config.toml` has a `[webhook]` token) |
-| `--no-notify-raemote` | disable turn-end notifications |
-| `--notify-device D` | send only to one Raemote device (default: all push devices) |
-| `--notify-app A` | Raemote catalog app opened on tap (default `soloua`) |
-| `--notify-min S` | skip turns shorter than `S` seconds (default 8) |
 
 The broker prints the listen URL and the access token on separate lines; the
 token is never part of the URL. Opening the page shows a password field that
@@ -45,18 +40,16 @@ All `/api` requests need the token in an `X-Soloua-Token` header (the SSE
 stream uses `?token=` because `EventSource` cannot set headers), and the broker
 rejects unknown `Host`/`Origin` headers.
 
-### Turn-end notifications
+### Session deep links
 
-When a turn ends, `soloua-web` can POST to the Raemote local webhook
-(`http://127.0.0.1:7789/v1/notify` by default) so your phone learns that the
-agent is waiting. The bearer token and bind address are read from the
-`[webhook]` section of `~/.raemote/config.toml` (override the file with
-`SOLOUA_RAEMOTE_CONFIG`); if it exists, notifications are enabled
-automatically. The request carries `app` and `path` so tapping the
-notification opens the soloua-web catalog app in the Raemote app; the title
-names the workspace, status, and duration, and the body clips the reply.
-Turns shorter than `--notify-min` seconds are skipped. The POST runs in a
-short-lived fork so the broker loop never blocks on it.
+`soloua-web` accepts a deep link of the form
+`/?workspace=<abs-path>&session=<session-id>` (also in the hash). On load it
+focuses an already-open pane matching the workspace and session, or creates a
+pinned pane for that workspace/session. Both parameters are optional; without
+`workspace` the link only selects an existing pane. This is the hook external
+notifiers (for example [`examples/raemote-notify`](../examples/raemote-notify/))
+use to return from a notification tap to the right session. The broker does
+not send notifications itself.
 
 ### Behind a reverse proxy
 
@@ -142,8 +135,8 @@ Every response is `Connection: close` except the SSE stream. Errors are JSON
 | `GET /`, `/app.js`, `/style.css` | | static assets (no auth) |
 | `GET /api/info` | | `root`, `version` |
 | `GET /api/fs?path=` | | `root`, `path`, `parent`, `dirs` (`name`, `git`, `sessions`) |
-| `GET /api/panes` | | `panes` (`id`, `workspace`, `alive`, `busy`) |
-| `POST /api/panes` | `path`, `session_id`? | `id`, `workspace` (waits for worker ready) |
+| `GET /api/panes` | | `panes` (`id`, `workspace`, `session_id`, `alive`, `busy`) |
+| `POST /api/panes` | `path`, `session_id`? | `id`, `workspace`, `session_id` (waits for worker ready) |
 | `POST /api/panes/<id>/op` | `op`, `args`? | the engine op result |
 | `POST /api/panes/<id>/send` | `text` | `queued` (returns at once; outcome streams as `turn_end`) |
 | `POST /api/panes/<id>/cancel` | | `ok` (`SIGUSR1` to the worker) |
@@ -186,7 +179,13 @@ ops.
 
 Reloading the page reconnects to the panes the broker still has open and
 reloads their transcripts; turns keep running in their worker regardless of
-the browser. Events emitted while a tab was disconnected are not replayed.
+the browser. While a turn is running the worker is blocked in `soloua_send()`,
+so the broker answers `status`, `transcript`, and `context` from its cached
+status/context and a snapshot of the pinned session file plus the streamed
+partial reply; on `turn_end` the client resyncs the saved transcript. Events
+emitted while a tab was disconnected are not replayed.
+A `?workspace=...&session=...` deep link is applied once after login: it
+focuses the matching pane or opens one pinned to that session.
 
 ## Constraints
 
@@ -207,6 +206,7 @@ the browser. Events emitted while a tab was disconnected are not replayed.
 `python3 tests/soloua_web_tests.py ./soloua-web` (also part of `make test` and
 `make sanitize`) covers auth/host/origin checks, path traversal, streaming
 events, tool execution inside the workspace, transcript and pinned-session
-semantics, resuming and clearing sessions, parallel panes across workspaces
-and within one workspace, cancel, and the UI-facing ops. It uses the same
+semantics, loading transcripts during a running turn, resuming and clearing
+sessions, parallel panes across workspaces and within one workspace, cancel,
+and the UI-facing ops. It uses the same
 scripted mock provider as `tests/soloua_tests.py`; no network is needed.

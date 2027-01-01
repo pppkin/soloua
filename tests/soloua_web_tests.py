@@ -147,6 +147,45 @@ class SlowServer(RuleServer):
         self.thread.start()
 
 
+class GatedStreamHandler(base.Handler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n) if n else b""
+        self.server.requests.append(json.loads(raw))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+        def chunk(delta, finish=None):
+            o = {"id": "mock-stream", "object": "chat.completion.chunk",
+                 "model": "mock/model",
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            self.wfile.write(("data: " + json.dumps(o) + "\n\n").encode())
+            self.wfile.flush()
+
+        chunk({"role": "assistant"})
+        chunk({"content": "partial "})
+        self.server.partial_sent.set()
+        self.server.release.wait(5)
+        try:
+            chunk({"content": "answer"}, finish="stop")
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class GatedStreamServer(RuleServer):
+    def __init__(self):
+        self.httpd = start_httpd(GatedStreamHandler)
+        self.httpd.partial_sent = threading.Event()
+        self.httpd.release = threading.Event()
+        self.thread = threading.Thread(
+            target=lambda: self.httpd.serve_forever(poll_interval=0.02), daemon=True)
+        self.thread.start()
+
+
 # ---------------------------------------------------------------------------
 # Broker client
 
@@ -413,6 +452,10 @@ def test_chat_tools_and_pinned_session():
                    "status reports the workspace", str(status))
         sid = status.get("session_id", "")
         base.check(bool(sid), "pinned session has an id", str(status))
+        st, listing = web.get("/api/panes")
+        row = next((r for r in listing.get("panes", []) if r.get("id") == p), {})
+        base.check(row.get("session_id") == sid,
+                   "pane list carries the session id for deep links", str(listing))
         st, tr = web.op(p, "transcript")
         base.check(st == 200 and tr.get("messages") == [], "fresh pane has an empty transcript", str(tr))
 
@@ -810,72 +853,87 @@ def test_sse_keepalive():
         web.close()
 
 
-class HookHandler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        n = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(n) if n else b""
-        try:
-            body = json.loads(raw)
-        except Exception:
-            body = {"raw": raw.decode(errors="replace")}
-        self.server.hooks.append({
-            "path": self.path,
-            "auth": self.headers.get("Authorization", ""),
-            "ctype": self.headers.get("Content-Type", ""),
-            "body": body,
-        })
-        out = b'{"ok":true}'
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(out)))
-        self.end_headers()
-        self.wfile.write(out)
-
-    def log_message(self, *args):
-        pass
-
-
-def test_turn_end_notification():
-    hook = HTTPServer(("127.0.0.1", 0), HookHandler)
-    hook.hooks = []
-    threading.Thread(target=lambda: hook.serve_forever(poll_interval=0.02), daemon=True).start()
-    hook_port = hook.server_address[1]
-    cfgdir = tempfile.mkdtemp(prefix="soloua-raemote-")
-    TMP_ROOTS.append(cfgdir)
-    cfgpath = os.path.join(cfgdir, "config.toml")
-    with open(cfgpath, "w") as f:
-        f.write('[webhook]\nenabled = true\nbind = "127.0.0.1:%d"\ntoken = "hook-secret"\n' % hook_port)
+def test_transcript_during_running_turn():
     ws = make_dir({})
-    srv = RuleServer({"notify me": [{"role": "assistant", "content": "all done here"}]})
-    web = Web(os.path.dirname(ws), srv,
-              extra_env={"SOLOUA_RAEMOTE_CONFIG": cfgpath},
-              args=["--notify-min", "0"])
+    root = os.path.dirname(ws)
+    srv = GatedStreamServer()
+    web = Web(root, srv)
     try:
         st, created = web.create(ws)
-        base.check(st == 200, "pane created for notify test", str(created))
+        base.check(st == 200 and created.get("id"), "pane created for running-turn test", str(created))
         p = created["id"]
-        st, sent = web.send(p, "notify me")
-        base.check(st == 200 and sent.get("queued") is True, "notify turn queued", str(sent))
+        st, status = web.op(p, "status")
+        sid = status.get("session_id", "")
+        base.check(st == 200 and bool(sid), "initial status exposes the session id", str(status))
+        web.op(p, "context")
+
+        events = []
+
+        def read_delta():
+            events.extend(web.events_until(p, {"text_delta"}, timeout=5))
+
+        reader = threading.Thread(target=read_delta)
+        reader.start()
+        time.sleep(0.12)
+        st, sent = web.send(p, "stream me")
+        reader.join(5)
+        base.check(st == 200 and sent.get("queued") is True, "streaming turn queued", str(sent))
+        base.check(any(e.get("type") == "text_delta" for e in events),
+                   "streaming turn emits a text delta", str(events))
+        base.check(srv.httpd.partial_sent.is_set(), "mock provider is mid-stream")
+
+        snap = {}
+
+        def fetch_snapshot():
+            t0 = time.time()
+            snap["status"] = web.op(p, "status")
+            snap["transcript"] = web.op(p, "transcript")
+            snap["context"] = web.op(p, "context")
+            snap["elapsed"] = time.time() - t0
+
+        ft = threading.Thread(target=fetch_snapshot)
+        ft.start()
+        ft.join(1.0)
+        early = not ft.is_alive()
+        srv.httpd.release.set()
+        ft.join(5)
+        base.check(early, "status/transcript/context return while the turn is running",
+                   f"elapsed={snap.get('elapsed')} alive={ft.is_alive()}")
+        st, stj = snap.get("status", (0, {}))
+        base.check(st == 200 and stj.get("workspace") == os.path.realpath(ws) and
+                   stj.get("session_id") == sid,
+                   "busy status snapshot carries workspace and session", str(stj))
+        st, tr = snap.get("transcript", (0, {}))
+        msgs = tr.get("messages", [])
+        base.check(st == 200 and tr.get("live") == "text",
+                   "busy transcript snapshot reports live streaming", str(tr)[:300])
+        base.check(any(m.get("role") == "user" and m.get("content") == "stream me" for m in msgs),
+                   "busy transcript includes the in-flight user turn", str(msgs))
+        base.check(any(m.get("role") == "assistant" and "partial " in (m.get("content") or "")
+                       for m in msgs),
+                   "busy transcript includes streamed partial reply", str(msgs))
+        st, ctx = snap.get("context", (0, {}))
+        base.check(st == 200 and isinstance(ctx, dict), "busy context snapshot returns JSON", str(ctx))
+
         deadline = time.time() + 5
-        while time.time() < deadline and not hook.hooks:
+        final = None
+        while time.time() < deadline:
+            st, final = web.op(p, "transcript")
+            msgs = final.get("messages", []) if isinstance(final, dict) else []
+            if final.get("live") is None and any(
+                    m.get("role") == "assistant" and m.get("content") == "partial answer"
+                    for m in msgs):
+                break
             time.sleep(0.05)
-        base.check(len(hook.hooks) == 1, "turn end posts one notification", str(hook.hooks))
-        if hook.hooks:
-            hit = hook.hooks[0]
-            base.check(hit["path"] == "/v1/notify", "notification uses webhook path", str(hit))
-            base.check(hit["auth"] == "Bearer hook-secret", "notification sends bearer token", str(hit))
-            body = hit["body"]
-            base.check(body.get("app") == "soloua" and body.get("path") == "/",
-                       "tap target opens soloua app", str(body))
-            base.check("all done here" in body.get("content", ""),
-                       "notification content carries the reply", str(body))
-            base.check(os.path.basename(ws) in body.get("title", ""),
-                       "notification title names the workspace", str(body))
+        base.check(isinstance(final, dict) and final.get("live") is None and
+                   any(m.get("role") == "assistant" and m.get("content") == "partial answer"
+                       for m in final.get("messages", [])),
+                   "finished turn transcript comes from the worker", str(final)[:400])
     finally:
+        srv.httpd.release.set()
         web.close()
         srv.close()
-        hook.shutdown()
-        hook.server_close()
+
 
 def main():
     tests = [
@@ -883,11 +941,11 @@ def main():
         test_public_url_for_reverse_proxy,
         test_public_url_wildcards,
         test_sse_keepalive,
-        test_turn_end_notification,
         test_chat_tools_and_pinned_session,
         test_resume_new_and_attach_pane,
         test_parallel_panes,
         test_cancel_running_turn,
+        test_transcript_during_running_turn,
         test_dead_pane_request_fails_fast,
         test_pane_ops_used_by_ui,
         test_plugin_worker_route,

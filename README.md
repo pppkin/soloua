@@ -90,8 +90,10 @@ new one. Each open workspace is a pane that keeps
 working in parallel. To reach it from elsewhere, keep it on loopback and put an
 authenticated reverse proxy in front, naming the proxy URL with
 `--public-url https://agent.example`; see [`docs/web.md`](docs/web.md).
-When Raemote's local webhook is configured, `soloua-web` also pushes a
-Raemote notification at turn end whose tap opens soloua-web in the Raemote app.
+`soloua-web` accepts session deep links (`/?workspace=...&session=...`) to
+focus or open a specific session; the optional
+[`examples/raemote-notify/`](examples/raemote-notify/) plugin pushes a Raemote
+notification at turn end whose tap opens that link in the Raemote app.
 
 Non-interactive exit codes: `0` success, `1` request/model failure, `130` Ctrl-C; `!cmd` returns the command's own exit code. Other CLI options: `-c/--config <file>` selects the config file, `-C/--config-info <path|schema|show|init>` inspects configuration, `-h/--help` prints usage and the command list, `-V/--version` prints the version. Positional arguments and unknown flags are errors.
 
@@ -175,15 +177,18 @@ Servers are connected at startup and on `/refresh mcp`; each tool is exposed as 
 Hook plugins are local shared libraries loaded from config dir `plugins/`, git root `.soloua/plugins/`, and cwd `.soloua/plugins/`; later directories override same-named plugins. The fixed C ABI in [`soloua_plugin.h`](soloua_plugin.h) defines four hooks: `user_prompt`, `pre_tool`, `post_tool`, and `turn_end`. Each hook runs in an isolated worker process with a hard timeout; plugins may call Soloua tools synchronously through the `soloua_api` vtable without re-triggering hooks. Failures are reported and ignored by default, or deny `pre_tool` when the plugin advertises `SOLOUA_PLUGIN_FAIL_CLOSED`. `/plugins` lists loaded plugins, hooks, paths, and load errors; `/plugins disable <name>` and `/plugins enable <name>` toggle a plugin at runtime, and `/refresh plugins` rescans and re-probes plugin files (a replaced `.so` takes effect on the next hook call).
 
 ```sh
-# build and install the turn-end notification example
+# build and install the turn-end notification examples
 cc -shared -fPIC -I. $(pkg-config --cflags json-c) \
    -o bark-notify.so examples/bark-notify/bark-notify.c \
    $(pkg-config --libs json-c) -lcurl
+cc -shared -fPIC -I. $(pkg-config --cflags json-c) \
+   -o raemote-notify.so examples/raemote-notify/raemote-notify.c \
+   $(pkg-config --libs json-c) -lcurl
 mkdir -p ~/.config/soloua/plugins
-cp bark-notify.so ~/.config/soloua/plugins/
+cp bark-notify.so raemote-notify.so ~/.config/soloua/plugins/
 ```
 
-Implementation: [`plugin.c`](plugin.c) and [`soloua_plugin.h`](soloua_plugin.h); ABI, event schemas, and failure rules: [`docs/plugins.md`](docs/plugins.md); example: [`examples/bark-notify/`](examples/bark-notify/).
+Implementation: [`plugin.c`](plugin.c) and [`soloua_plugin.h`](soloua_plugin.h); ABI, event schemas, and failure rules: [`docs/plugins.md`](docs/plugins.md); examples: [`examples/bark-notify/`](examples/bark-notify/) and [`examples/raemote-notify/`](examples/raemote-notify/).
 
 ## Tools and Codemode
 

@@ -71,8 +71,10 @@ cc -shared -fPIC -I/path/to/soloua -o .soloua/plugins/guard.so guard.c
 On macOS use `-dynamiclib -fPIC` (the output may also use `.dylib`). Plugins do
 not link against Soloua; the `soloua_api` vtable is passed in.
 
-A complete turn-end Bark push notifier (using libcurl and json-c) lives in
-[`examples/bark-notify`](../examples/bark-notify/).
+Complete turn-end push notifiers (using libcurl and json-c) live in
+[`examples/bark-notify`](../examples/bark-notify/) and
+[`examples/raemote-notify`](../examples/raemote-notify/); the Raemote example
+also deep-links the active workspace and session back into `soloua-web`.
 
 ## ABI
 

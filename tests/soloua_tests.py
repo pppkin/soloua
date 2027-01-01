@@ -3471,6 +3471,94 @@ def test_bark_notify_example():
     check(len(posts) == 1, "bark minRunSeconds skips quick turns", str(posts))
 
 
+def test_raemote_notify_example():
+    src = os.path.join(REPO, "examples", "raemote-notify", "raemote-notify.c")
+    d = make_workdir()
+    out = os.path.join(d, ".soloua", "plugins", "raemote-notify.so")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    cc = os.environ.get("CC", "cc")
+    try:
+        cflags = subprocess.check_output(["pkg-config", "--cflags", "json-c"], text=True).split()
+        libs = subprocess.check_output(["pkg-config", "--libs", "json-c"], text=True).split()
+    except Exception as ex:
+        check(False, "pkg-config json-c available for raemote plugin", str(ex))
+        return
+    flags = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared"]
+    cmd = [cc] + flags + ["-fPIC", "-I", REPO] + cflags + ["-o", out, src] + libs + ["-lcurl"]
+    comp = subprocess.run(cmd, capture_output=True, text=True)
+    check(comp.returncode == 0, "raemote-notify example compiles", comp.stdout + comp.stderr)
+    if comp.returncode != 0:
+        return
+
+    posts = []
+    class Webhook(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n).decode()
+            posts.append((self.path, self.headers.get("Authorization", ""),
+                          self.headers.get("Content-Type", ""), json.loads(raw)))
+            data = b'{"delivered":1}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    hook = HTTPServer(("127.0.0.1", 0), Webhook)
+    threading.Thread(target=hook.serve_forever, daemon=True).start()
+    cfgdir = os.path.join(d, "config")
+    os.makedirs(cfgdir, exist_ok=True)
+    raemote_cfg = os.path.join(d, "raemote.toml")
+    with open(raemote_cfg, "w") as f:
+        f.write('[webhook]\nenabled = true\nbind = "127.0.0.1:%d"\ntoken = "raemote-secret"\n'
+                % hook.server_port)
+    plugin_cfg = os.path.join(d, "raemote-notify.json")
+    def write_cfg(min_run):
+        with open(plugin_cfg, "w") as f:
+            json.dump({"enabled": True, "minRunSeconds": min_run, "app": "soloua",
+                       "showProject": True}, f)
+    write_cfg(0)
+    srv = Server([{"role": "assistant", "content": "all \x1b[31mdone\x1b[0m here\n\nread it"}])
+    r = run(None, args=["-p", "go"], server=srv, workdir=d,
+            env={"SOLOUA_RAEMOTE_CONFIG": raemote_cfg,
+                 "SOLOUA_RAEMOTE_NOTIFY_CONFIG": plugin_cfg,
+                 "SOLOUA_CONFIG": os.path.join(cfgdir, "config")})
+    srv.close()
+    check(r["rc"] == 0, "raemote notify plugin run exits 0", r)
+    check(len(posts) == 1, "raemote notify sends one notification on turn_end", str(posts))
+    if posts:
+        path, auth, ctype, payload = posts[0]
+        check(path == "/v1/notify", "raemote notify uses webhook path", path)
+        check(auth == "Bearer raemote-secret", "raemote notify sends bearer token", auth)
+        contains(ctype, "application/json", "raemote notify uses JSON content type")
+        check(payload.get("app") == "soloua", "raemote notify targets soloua app", str(payload))
+        link = payload.get("path", "")
+        check(link.startswith("/?workspace=") and "&session=" in link,
+              "raemote notify tap target links workspace and session", link)
+        check("%2f" not in link.lower() and ".." not in link,
+              "raemote notify path stays inside the app", link)
+        d_real = os.path.realpath(d)
+        check(("workspace=" + d_real) in link,
+              "raemote notify path carries the workspace", link)
+        check(payload.get("title", "").startswith(os.path.basename(d) + " · soloua 任务结束"),
+              "raemote notify title announces turn end", str(payload))
+        check(payload.get("content") == "all done here read it",
+              "raemote notify content is cleaned reply summary", str(payload))
+    write_cfg(3600)
+    srv2 = Server([{"role": "assistant", "content": "too quick"}])
+    r2 = run(None, args=["-p", "go"], server=srv2, workdir=d,
+             env={"SOLOUA_RAEMOTE_CONFIG": raemote_cfg,
+                  "SOLOUA_RAEMOTE_NOTIFY_CONFIG": plugin_cfg,
+                  "SOLOUA_CONFIG": os.path.join(cfgdir, "config")})
+    srv2.close()
+    hook.shutdown()
+    hook.server_close()
+    check(r2["rc"] == 0, "raemote notify filtered run exits 0", r2)
+    check(len(posts) == 1, "raemote notify minRunSeconds skips quick turns", str(posts))
+
+
 def test_tool_catalog_and_custom_edges():
     responses = [
         tool_call("define_tool", {"name": "noparams", "description": "No params.", "code": "return 1"}, "d1"),
@@ -4285,6 +4373,7 @@ def main():
         test_plugin_failures_and_timeout,
         test_plugin_reload_and_toggle,
         test_bark_notify_example,
+        test_raemote_notify_example,
         test_mcp_stdio_tools,
         test_refresh_registries,
         test_mcp_http_tools,

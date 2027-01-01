@@ -6,7 +6,7 @@ try { TOKEN = localStorage.getItem("soloua.token") || ""; } catch { TOKEN = ""; 
 const $ = (id) => document.getElementById(id);
 
 const chatEl = $("chat");
-const state = { panes: new Map(), order: [], active: null };
+const state = { panes: new Map(), order: [], active: null, deepLinkDone: false };
 
 async function api(path, body) {
   const opts = { headers: { "X-Soloua-Token": TOKEN } };
@@ -80,16 +80,16 @@ function makePane(info) {
   const p = {
     id: info.id,
     workspace: info.workspace || "",
+    sessionId: info.session_id || "",
     alive: info.alive !== false,
     items: [],
     es: null,
     buffering: true,
     pending: [],
-    running: false,
+    running: !!info.busy,
     cur: null,
     status: null,
     ctx: null,
-    sessionId: "",
     sessionName: "",
     model: "",
     reasoning: "",
@@ -478,6 +478,15 @@ async function reloadTranscript(p) {
   const tr = await op(p, "transcript");
   p.items = transcriptToItems(tr.messages || []);
   p.cur = null;
+  if (tr.live) {
+    p.needsResync = true;
+    if (tr.live === "text" || tr.live === "tool") p.cur = lastAssistant(p);
+  }
+  const last = lastAssistant(p);
+  if (p.running && last && last.tools && last.tools.length) {
+    const tool = last.tools[last.tools.length - 1];
+    if (tool.output === null) tool.running = true;
+  }
   if (state.active === p.id) renderChat(p);
 }
 
@@ -486,6 +495,10 @@ async function openPane(p, pickSession) {
   try {
     applyStatus(p, await op(p, "status"));
     await reloadTranscript(p);
+    if (p.running) {
+      updateComposer(p);
+      renderPaneList();
+    }
     p.buffering = false;
     const pending = p.pending;
     p.pending = [];
@@ -921,6 +934,52 @@ async function submitLogin(ev) {
   await loadPanes();
 }
 
+function deepLinkTarget() {
+  for (const raw of [location.search, location.hash.replace(/^#/, "")]) {
+    if (!raw) continue;
+    const q = new URLSearchParams(raw);
+    const workspace = q.get("workspace") || "";
+    const session = q.get("session") || "";
+    if (workspace || session) return { workspace, session };
+  }
+  return null;
+}
+
+// Open a session link from a Raemote notification: focus an already-open pane
+// or create one pinned to the linked session.
+async function openDeepLink() {
+  if (state.deepLinkDone) return false;
+  const target = deepLinkTarget();
+  if (!target) return false;
+  state.deepLinkDone = true;
+  for (const id of state.order) {
+    const p = state.panes.get(id);
+    if (!p || !p.alive) continue;
+    if (target.workspace && p.workspace !== target.workspace) continue;
+    if (target.session) {
+      try { applyStatus(p, await op(p, "status")); } catch { continue; }
+      if (p.sessionId !== target.session) continue;
+    }
+    selectPane(p.id);
+    return true;
+  }
+  if (!target.workspace) return true;
+  try {
+    const body = { path: target.workspace };
+    if (target.session) body.session_id = target.session;
+    const r = await api("/api/panes", body);
+    const p = makePane({ id: r.id, workspace: r.workspace, session_id: r.session_id || target.session });
+    state.order.push(p.id);
+    renderPaneList();
+    selectPane(p.id);
+    await openPane(p, false);
+  } catch (e) {
+    showEmpty(true);
+    $("empty").textContent = `cannot open link: ${e.message || e}`;
+  }
+  return true;
+}
+
 async function loadPanes() {
   let r;
   try {
@@ -942,6 +1001,7 @@ async function loadPanes() {
     state.order.push(p.id);
   }
   renderPaneList();
+  if (await openDeepLink()) return;
   if (state.order.length) {
     const p = state.panes.get(state.order[0]);
     selectPane(p.id);
