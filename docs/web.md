@@ -51,6 +51,15 @@ notifiers (for example [`examples/raemote-notify`](../examples/raemote-notify/))
 use to return from a notification tap to the right session. The broker does
 not send notifications itself.
 
+### Screen wake lock
+
+The page requests a screen wake lock (`navigator.wakeLock.request("screen")`,
+the standard Screen Wake Lock API) while the active pane is running a turn, and
+releases it on `turn_end` or when switching to an idle pane. The browser drops
+the lock while the tab is hidden; a `visibilitychange` handler re-acquires it if
+the turn is still running. The lock is simply skipped on unsupported browsers
+or when the request is denied.
+
 ### Behind a reverse proxy
 
 The broker still binds 127.0.0.1 and still requires the token; put an

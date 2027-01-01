@@ -117,6 +117,37 @@ function paneDead(p, reason) {
 }
 
 // ---------------------------------------------------------------------------
+// Screen wake lock: keep a phone awake while the active pane runs a turn.
+// navigator.wakeLock is the standard Screen Wake Lock API; it holds a promise
+// only while the page is visible, so re-acquire on visibilitychange.
+
+let wakeLock = null;
+let wantWakeLock = false;
+
+async function syncWakeLock() {
+  const p = activePane();
+  wantWakeLock = !!(p && p.alive && p.running);
+  if (!wantWakeLock) {
+    if (!wakeLock) return;
+    const lock = wakeLock;
+    wakeLock = null;
+    try { await lock.release(); } catch { /* already released */ }
+    return;
+  }
+  if (wakeLock || !navigator.wakeLock || document.visibilityState !== "visible") return;
+  try {
+    const lock = await navigator.wakeLock.request("screen");
+    if (!wantWakeLock) { lock.release().catch(() => {}); return; }
+    wakeLock = lock;
+    lock.addEventListener("release", () => { if (wakeLock === lock) wakeLock = null; });
+  } catch { /* unsupported or denied: run without it */ }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") syncWakeLock();
+});
+
+// ---------------------------------------------------------------------------
 // Item model and rendering
 
 function transcriptToItems(messages) {
@@ -568,6 +599,7 @@ function updateComposer(p) {
   $("input").disabled = !alive;
   $("btn-sessions").disabled = !alive;
   $("btn-settings").disabled = !alive;
+  syncWakeLock();
 }
 
 function selectPane(id) {
@@ -608,6 +640,7 @@ async function closePane(p) {
   state.order = state.order.filter((id) => id !== p.id);
   if (state.active === p.id) {
     state.active = null;
+    syncWakeLock();
     if (state.order.length) selectPane(state.order[0]);
     else {
       showEmpty(true);
