@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -790,12 +790,81 @@ def test_sse_keepalive():
     finally:
         web.close()
 
+
+class HookHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n) if n else b""
+        try:
+            body = json.loads(raw)
+        except Exception:
+            body = {"raw": raw.decode(errors="replace")}
+        self.server.hooks.append({
+            "path": self.path,
+            "auth": self.headers.get("Authorization", ""),
+            "ctype": self.headers.get("Content-Type", ""),
+            "body": body,
+        })
+        out = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *args):
+        pass
+
+
+def test_turn_end_notification():
+    hook = HTTPServer(("127.0.0.1", 0), HookHandler)
+    hook.hooks = []
+    threading.Thread(target=lambda: hook.serve_forever(poll_interval=0.02), daemon=True).start()
+    hook_port = hook.server_address[1]
+    cfgdir = tempfile.mkdtemp(prefix="soloua-raemote-")
+    TMP_ROOTS.append(cfgdir)
+    cfgpath = os.path.join(cfgdir, "config.toml")
+    with open(cfgpath, "w") as f:
+        f.write('[webhook]\nenabled = true\nbind = "127.0.0.1:%d"\ntoken = "hook-secret"\n' % hook_port)
+    ws = make_dir({})
+    srv = RuleServer({"notify me": [{"role": "assistant", "content": "all done here"}]})
+    web = Web(os.path.dirname(ws), srv,
+              extra_env={"SOLOUA_RAEMOTE_CONFIG": cfgpath},
+              args=["--notify-min", "0"])
+    try:
+        st, created = web.create(ws)
+        base.check(st == 200, "pane created for notify test", str(created))
+        p = created["id"]
+        st, sent = web.send(p, "notify me")
+        base.check(st == 200 and sent.get("rc") == 0, "notify turn finishes", str(sent))
+        deadline = time.time() + 5
+        while time.time() < deadline and not hook.hooks:
+            time.sleep(0.05)
+        base.check(len(hook.hooks) == 1, "turn end posts one notification", str(hook.hooks))
+        if hook.hooks:
+            hit = hook.hooks[0]
+            base.check(hit["path"] == "/v1/notify", "notification uses webhook path", str(hit))
+            base.check(hit["auth"] == "Bearer hook-secret", "notification sends bearer token", str(hit))
+            body = hit["body"]
+            base.check(body.get("app") == "soloua" and body.get("path") == "/",
+                       "tap target opens soloua app", str(body))
+            base.check("all done here" in body.get("content", ""),
+                       "notification content carries the reply", str(body))
+            base.check(os.path.basename(ws) in body.get("title", ""),
+                       "notification title names the workspace", str(body))
+    finally:
+        web.close()
+        srv.close()
+        hook.shutdown()
+        hook.server_close()
+
 def main():
     tests = [
         test_http_auth_fs_and_static,
         test_public_url_for_reverse_proxy,
         test_public_url_wildcards,
         test_sse_keepalive,
+        test_turn_end_notification,
         test_chat_tools_and_pinned_session,
         test_resume_new_and_attach_pane,
         test_parallel_panes,

@@ -87,7 +87,8 @@ soloua -r -p "continue"  # 先恢复当前 .soloua_sess.json
 `http://127.0.0.1:8787/` 链接和访问令牌；打开链接后在密码框中输入令牌，再选择工作区、恢复已有会话或开始
 新会话。每个打开的工作区都是一个 pane，可并行工作。要在别处访问它，让它继续监听回环地址，
 并在前面放一个带认证的反向代理，用 `--public-url https://agent.example` 声明该代理地址；
-详见 [`docs/web.md`](docs/web.md)。
+详见 [`docs/web.md`](docs/web.md)。配置了 Raemote 本地 webhook 时，`soloua-web` 还会在每轮结束时
+发送 Raemote 通知，点击通知会在 Raemote app 中打开 soloua-web。
 
 非交互退出码：`0` 成功，`1` 请求或模型失败，`130` Ctrl-C；`!cmd` 返回命令自身的退出码。其他 CLI 选项：`-c/--config <file>` 指定配置文件，`-C/--config-info <path|schema|show|init>` 探查配置，`-h/--help` 打印用法与命令列表，`-V/--version` 打印版本。位置参数与未知选项均视为错误。
 

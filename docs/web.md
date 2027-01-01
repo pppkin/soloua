@@ -27,6 +27,11 @@ Options:
 | `--config FILE` | soloua config file passed to every engine worker |
 | `--token T` | access token (default: random 16 bytes, printed at startup) |
 | `--public-url URL` | reverse-proxy URL in front of the broker (repeatable), e.g. `https://me.example` |
+| `--notify-raemote` | turn-end push via the Raemote webhook (default: auto when `~/.raemote/config.toml` has a `[webhook]` token) |
+| `--no-notify-raemote` | disable turn-end notifications |
+| `--notify-device D` | send only to one Raemote device (default: all push devices) |
+| `--notify-app A` | Raemote catalog app opened on tap (default `soloua`) |
+| `--notify-min S` | skip turns shorter than `S` seconds (default 8) |
 
 The broker prints the listen URL and the access token on separate lines; the
 token is never part of the URL. Opening the page shows a password field that
@@ -39,6 +44,19 @@ keep the connection open while a turn is thinking or a tool is running.
 All `/api` requests need the token in an `X-Soloua-Token` header (the SSE
 stream uses `?token=` because `EventSource` cannot set headers), and the broker
 rejects unknown `Host`/`Origin` headers.
+
+### Turn-end notifications
+
+When a turn ends, `soloua-web` can POST to the Raemote local webhook
+(`http://127.0.0.1:7789/v1/notify` by default) so your phone learns that the
+agent is waiting. The bearer token and bind address are read from the
+`[webhook]` section of `~/.raemote/config.toml` (override the file with
+`SOLOUA_RAEMOTE_CONFIG`); if it exists, notifications are enabled
+automatically. The request carries `app` and `path` so tapping the
+notification opens the soloua-web catalog app in the Raemote app; the title
+names the workspace, status, and duration, and the body clips the reply.
+Turns shorter than `--notify-min` seconds are skipped. The POST runs in a
+short-lived fork so the broker loop never blocks on it.
 
 ### Behind a reverse proxy
 

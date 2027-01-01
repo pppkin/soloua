@@ -17,6 +17,7 @@
 #include "util.h"
 #include "web.h"
 #include <ctype.h>
+#include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -101,6 +102,14 @@ static char *WEB_ROOT;
 static char *TOKEN;
 static char *CONFIG_FILE;
 static int PORT;
+
+/* Turn-end push notifications go through the Raemote local webhook. */
+static int NOTIFY = -1; /* -1: auto when Raemote webhook is configured */
+static const char *NOTIFY_DEVICE = 0;
+static const char *NOTIFY_APP = "soloua";
+static double NOTIFY_MIN = 8.0;
+static char *NOTIFY_URL, *NOTIFY_TOKEN;
+static void notify_turn_end(PANE *p, json_object *ev);
 
 /* Extra Host / Origin values accepted for a reverse proxy in front of us. */
 #define MAX_PUBLIC 8
@@ -491,6 +500,8 @@ static void pane_line(PANE *p, const char *line) {
     json_object_put(o);
     return;
   }
+  const char *evtype = GS(o, "type");
+  if(evtype && !strcmp(evtype, "turn_end")) notify_turn_end(p, o);
   /* Anything else is an engine event: stream it to pane subscribers. */
   BUF b; bg(&b);
   bf(&b, "data: %s\n\n", line);
@@ -582,6 +593,215 @@ static void pane_kill(PANE *p, const char *why) {
   if(*pp) *pp = p->next;
   pane_died(p, why);
   pane_free(p);
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Raemote turn-end notifications                                            */
+
+static char *trim_ws(char *s) {
+  while(*s == ' ' || *s == '\t') s++;
+  char *e = s + strlen(s);
+  while(e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
+  return s;
+}
+
+static void strip_toml_value(char *v) {
+  if(*v == '"' || *v == '\'') {
+    char q = *v;
+    char *end = strchr(v + 1, q);
+    if(end) *end = 0;
+    memmove(v, v + 1, strlen(v + 1) + 1);
+    return;
+  }
+  char *hash = strchr(v, '#');
+  if(hash) *hash = 0;
+  char *e = v + strlen(v);
+  while(e > v && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+}
+
+static char *read_text_file(const char *path) {
+  FILE *f = path && *path ? fopen(path, "rb") : 0;
+  if(!f) return 0;
+  BUF b; bg(&b);
+  char tmp[4096];
+  for(;;) {
+    size_t n = fread(tmp, 1, sizeof tmp, f);
+    if(!n) break;
+    ba(&b, tmp, n);
+  }
+  fclose(f);
+  if(!b.p) b.p = xstrdup("");
+  return b.p;
+}
+
+/* Reads [webhook] token/bind (and enabled) from the Raemote config. */
+static void load_raemote_notify(void) {
+  if(NOTIFY == 0) return;
+  char *pathbuf = 0;
+  const char *path = getenv("SOLOUA_RAEMOTE_CONFIG");
+  if(!path || !*path) {
+    const char *home = getenv("HOME");
+    if(home && *home) {
+      BUF b; bg(&b);
+      bf(&b, "%s/.raemote/config.toml", home);
+      pathbuf = b.p;
+      path = pathbuf;
+    }
+  }
+  char *data = (path && *path) ? read_text_file(path) : 0;
+  if(data) {
+    int in_webhook = 0, enabled = 1;
+    char *token = 0, *bind = 0;
+    char *save = 0;
+    for(char *line = strtok_r(data, "\n", &save); line; line = strtok_r(0, "\n", &save)) {
+      char *s = trim_ws(line);
+      if(!*s || *s == '#') continue;
+      if(*s == '[') {
+        in_webhook = !strcmp(s, "[webhook]");
+        continue;
+      }
+      if(!in_webhook) continue;
+      char *eq = strchr(s, '=');
+      if(!eq) continue;
+      *eq = 0;
+      char *k = trim_ws(s);
+      char *v = trim_ws(eq + 1);
+      strip_toml_value(v);
+      if(!strcmp(k, "token")) { free(token); token = xstrdup(v); }
+      else if(!strcmp(k, "bind")) { free(bind); bind = xstrdup(v); }
+      else if(!strcmp(k, "enabled")) enabled = strcmp(v, "false") != 0 && strcmp(v, "0") != 0;
+    }
+    if(enabled && token && *token) {
+      const char *hp = (bind && *bind) ? bind : "127.0.0.1:7789";
+      BUF u; bg(&u);
+      if(!strncmp(hp, "0.0.0.0:", 8)) bf(&u, "http://127.0.0.1:%s/v1/notify", hp + 8);
+      else if(!strncmp(hp, "[::]:", 5)) bf(&u, "http://127.0.0.1:%s/v1/notify", hp + 5);
+      else bf(&u, "http://%s/v1/notify", hp);
+      NOTIFY_URL = u.p;
+      NOTIFY_TOKEN = token;
+      token = 0;
+    }
+    free(token);
+    free(bind);
+    free(data);
+  }
+  free(pathbuf);
+  if(NOTIFY_TOKEN) {
+    fprintf(stderr, "soloua-web: turn-end notifications via %s (app %s)\n",
+            NOTIFY_URL, NOTIFY_APP);
+  } else if(NOTIFY == 1) {
+    fprintf(stderr, "soloua-web: no Raemote webhook token found; notifications off\n");
+  }
+}
+
+static void clean_clip(const char *in, char *out, size_t cap, size_t max) {
+  size_t o = 0;
+  int prev_space = 1, cut = 0;
+  for(const unsigned char *s = (const unsigned char *)(in ? in : ""); *s; s++) {
+    unsigned char c = *s;
+    if(c < 32 || c == 127) c = ' ';
+    if(c == ' ') {
+      if(prev_space) continue;
+      prev_space = 1;
+    } else prev_space = 0;
+    if(o + 4 >= cap || o >= max) { cut = 1; break; }
+    out[o++] = (char)c;
+  }
+  while(o > 0 && out[o - 1] == ' ') o--;
+  if(cut && o + 3 < cap) { out[o++] = '.'; out[o++] = '.'; out[o++] = '.'; }
+  out[o] = 0;
+}
+
+static char *pane_basename(const char *path) {
+  if(!path) return xstrdup("soloua");
+  size_t n = strlen(path);
+  while(n > 1 && path[n - 1] == '/') n--;
+  size_t start = n;
+  while(start > 0 && path[start - 1] != '/') start--;
+  char *tmp = malloc(n - start + 1);
+  if(!tmp) return xstrdup("soloua");
+  memcpy(tmp, path + start, n - start);
+  tmp[n - start] = 0;
+  size_t cap = strlen(tmp) + 8;
+  char *clean = malloc(cap);
+  if(clean) clean_clip(tmp, clean, cap, 64);
+  free(tmp);
+  if(!clean || !*clean) {
+    free(clean);
+    return xstrdup("soloua");
+  }
+  return clean;
+}
+
+static size_t discard_response(char *ptr, size_t size, size_t nmemb, void *ud) {
+  (void)ptr;
+  (void)ud;
+  return size * nmemb;
+}
+
+/* Runs in the fork child: local webhook POST, result ignored. */
+static void post_webhook(const char *url, const char *token, const char *body) {
+  curl_global_init(CURL_GLOBAL_DEFAULT);
+  CURL *curl = curl_easy_init();
+  if(!curl) return;
+  struct curl_slist *headers = 0;
+  BUF auth; bg(&auth);
+  bf(&auth, "Authorization: Bearer %s", token);
+  headers = curl_slist_append(headers, "Content-Type: application/json");
+  headers = curl_slist_append(headers, auth.p);
+  curl_easy_setopt(curl, CURLOPT_URL, url);
+  curl_easy_setopt(curl, CURLOPT_POST, 1L);
+  curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+  curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_response);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1500L);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 4000L);
+  curl_easy_perform(curl);
+  bfree(&auth);
+  curl_slist_free_all(headers);
+  curl_easy_cleanup(curl);
+  curl_global_cleanup();
+}
+
+static void notify_turn_end(PANE *p, json_object *ev) {
+  if(!NOTIFY_URL || !NOTIFY_TOKEN) return;
+  double dur = GD(ev, "duration", 0.0);
+  if(NOTIFY_MIN > 0 && dur < NOTIFY_MIN) return;
+  const char *status = GS(ev, "status");
+  const char *kind = "任务结束";
+  if(status && !strcmp(status, "error")) kind = "任务出错";
+  else if(status && !strcmp(status, "interrupted")) kind = "任务中断";
+  char durstr[32];
+  if(dur >= 60.0) snprintf(durstr, sizeof durstr, "%.1fm", dur / 60.0);
+  else snprintf(durstr, sizeof durstr, "%.0fs", dur);
+  char *project = pane_basename(p->workspace);
+  char title[256];
+  snprintf(title, sizeof title, "%s · soloua %s · %s", project, kind, durstr);
+  free(project);
+  char content[192];
+  clean_clip(GS(ev, "reply"), content, sizeof content, 140);
+  if(!content[0]) snprintf(content, sizeof content, "session ready");
+  json_object *o = json_object_new_object();
+  A(o, "title", S(title));
+  A(o, "content", S(content));
+  A(o, "app", S(NOTIFY_APP));
+  A(o, "path", S("/"));
+  if(NOTIFY_DEVICE && *NOTIFY_DEVICE) A(o, "device", S(NOTIFY_DEVICE));
+  const char *body = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN);
+  if(fork() == 0) {
+    int fd = open("/dev/null", O_WRONLY);
+    if(fd >= 0) {
+      dup2(fd, 1);
+      dup2(fd, 2);
+      if(fd > 2) close(fd);
+    }
+    post_webhook(NOTIFY_URL, NOTIFY_TOKEN, body ? body : "{}");
+    _exit(0);
+  }
+  json_object_put(o);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1309,6 +1529,13 @@ static void usage(void) {
   puts("  --public-url U reverse-proxy URL in front of us, e.g. https://me.example");
   puts("                 (repeatable; whitelists its Host and Origin headers;");
   puts("                 host and port may use '*' wildcards, e.g. https://*.example:*");
+  puts("  --notify-raemote   push a Raemote notification on turn end (default: auto");
+  puts("                     when ~/.raemote/config.toml has a webhook token);");
+  puts("                     tap opens the catalog app, default 'soloua', path '/'");
+  puts("  --no-notify-raemote  disable turn-end notifications");
+  puts("  --notify-device D  send only to one Raemote device (default: all)");
+  puts("  --notify-app A     Raemote catalog app opened on tap (default: soloua)");
+  puts("  --notify-min S     skip turns shorter than S seconds (default: 8)");
   puts("");
   puts("Prints the http://127.0.0.1:PORT/ URL and the access token; open the URL");
   puts("in a browser and enter the token when prompted.");
@@ -1401,6 +1628,11 @@ int web_broker_main(int argc, char **argv) {
         return 2;
       }
     }
+    else if(!strcmp(argv[i], "--notify-raemote")) NOTIFY = 1;
+    else if(!strcmp(argv[i], "--no-notify-raemote")) NOTIFY = 0;
+    else if(!strcmp(argv[i], "--notify-device") && i + 1 < argc) NOTIFY_DEVICE = argv[++i];
+    else if(!strcmp(argv[i], "--notify-app") && i + 1 < argc) NOTIFY_APP = argv[++i];
+    else if(!strcmp(argv[i], "--notify-min") && i + 1 < argc) NOTIFY_MIN = atof(argv[++i]);
     else if(!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
       usage();
       return 0;
@@ -1414,6 +1646,7 @@ int web_broker_main(int argc, char **argv) {
   if(resolve_dirs(root, webroot) != 0) return 2;
   TOKEN = token_arg && *token_arg ? xstrdup(token_arg) : random_token();
   if(!TOKEN) return 2;
+  load_raemote_notify();
 
   signal(SIGPIPE, SIG_IGN);
   struct sigaction sa;

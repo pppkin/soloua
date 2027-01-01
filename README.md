@@ -90,6 +90,8 @@ new one. Each open workspace is a pane that keeps
 working in parallel. To reach it from elsewhere, keep it on loopback and put an
 authenticated reverse proxy in front, naming the proxy URL with
 `--public-url https://agent.example`; see [`docs/web.md`](docs/web.md).
+When Raemote's local webhook is configured, `soloua-web` also pushes a
+Raemote notification at turn end whose tap opens soloua-web in the Raemote app.
 
 Non-interactive exit codes: `0` success, `1` request/model failure, `130` Ctrl-C; `!cmd` returns the command's own exit code. Other CLI options: `-c/--config <file>` selects the config file, `-C/--config-info <path|schema|show|init>` inspects configuration, `-h/--help` prints usage and the command list, `-V/--version` prints the version. Positional arguments and unknown flags are errors.
 
