@@ -13,7 +13,7 @@ Like the CLI, it is a thin front end: it links `libsoloua` and uses only
 
 ```sh
 make                      # builds ./soloua, libsoloua, and ./soloua-web
-./soloua-web              # prints http://127.0.0.1:8787/#TOKEN; open it
+./soloua-web              # prints http://127.0.0.1:8787/ and the access token
 ./soloua-web --port 0 --root ~/Projects --config ~/.config/soloua/config
 ```
 
@@ -25,12 +25,15 @@ Options:
 | `--root DIR` | filesystem picker root (default `$HOME`) |
 | `--web-root DIR` | directory with `index.html`, `app.js`, `style.css` |
 | `--config FILE` | soloua config file passed to every engine worker |
-| `--token T` | access token (default: random 16 bytes, printed in the URL) |
+| `--token T` | access token (default: random 16 bytes, printed at startup) |
 | `--public-url URL` | reverse-proxy URL in front of the broker (repeatable), e.g. `https://me.example` |
 
-The printed URL carries the access token in the fragment (`#TOKEN`), so it
-never reaches server logs. All `/api` requests need the token in an
-`X-Soloua-Token` header (or `?token=` for the SSE stream), and the broker
+The broker prints the listen URL and the access token on separate lines; the
+token is never part of the URL. Opening the page shows a password field that
+asks for the token and keeps it in the tab's `sessionStorage`, so a reload
+does not ask again but the token never reaches browser history or server logs.
+All `/api` requests need the token in an `X-Soloua-Token` header (the SSE
+stream uses `?token=` because `EventSource` cannot set headers), and the broker
 rejects unknown `Host`/`Origin` headers.
 
 ### Behind a reverse proxy
@@ -51,8 +54,8 @@ even through the proxy. Host and port may use `*` wildcards for proxies that
 hand out dynamic names, e.g. `--public-url 'https://*.app.example:*'` for a
 tunnel that maps each app to `<app>.app.example:<random port>`; the scheme is
 always matched literally. Repeat the flag for several names. The broker prints
-the matching `https://host/#TOKEN` URLs at startup; keep the token out of logs
-and proxy access logs. Your proxy must forward the `Host` header unchanged and
+the matching `https://host/` URLs and the token at startup; keep the token out
+of logs and proxy access logs. Your proxy must forward the `Host` header unchanged and
 must not buffer the SSE stream (`proxy_buffering off` in nginx, or use HTTP/2
 without buffering); the page uses root-relative asset URLs, so mount it at a
 host root rather than under a path prefix.

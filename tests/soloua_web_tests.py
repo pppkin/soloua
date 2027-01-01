@@ -169,12 +169,15 @@ class Web:
             [WEB, "--port", "0", "--root", root] + list(args or []),
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         line = self.proc.stdout.readline()
-        m = re.search(r"http://127\.0\.0\.1:(\d+)/#([0-9a-f]+)", line)
-        if not m:
+        self.startup_line = line
+        m = re.search(r"http://127\.0\.0\.1:(\d+)/\s*$", line)
+        tline = self.proc.stdout.readline()
+        tm = re.search(r"access token:\s*([0-9a-f]+)", tline)
+        if not m or not tm:
             err = self.proc.stderr.read() if self.proc.poll() is not None else ""
-            raise RuntimeError(f"soloua-web did not print a URL: {line!r} {err}")
+            raise RuntimeError(f"soloua-web did not print a URL and token: {line!r} {tline!r} {err}")
         self.port = int(m.group(1))
-        self.token = m.group(2)
+        self.token = tm.group(1)
 
     def request(self, method, path, body=None, token=True, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
@@ -273,8 +276,13 @@ def test_http_auth_fs_and_static():
     srv = RuleServer({})
     web = Web(root, srv)
     try:
+        base.check("#" not in web.startup_line and web.token not in web.startup_line,
+                   "startup URL does not carry the token", web.startup_line)
         st, page = web.get("/", token=False)
         base.check(st == 200, "index served", str(page))
+        html = page.get("raw", "")
+        base.check('id="token" type="password"' in html,
+                   "index has a password input for the access token", html[:200])
         st, _ = web.get("/app.js", token=False)
         base.check(st == 200, "app.js served")
         st, _ = web.get("/style.css", token=False)

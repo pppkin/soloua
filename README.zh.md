@@ -84,7 +84,7 @@ soloua -r -p "continue"  # 先恢复当前 .soloua_sess.json
 ```
 
 也可以使用浏览器界面：`./soloua-web --root ~/Projects` 会打印
-`http://127.0.0.1:8787/#TOKEN` 链接；打开后选择工作区，再恢复已有会话或开始
+`http://127.0.0.1:8787/` 链接和访问令牌；打开链接后在密码框中输入令牌，再选择工作区、恢复已有会话或开始
 新会话。每个打开的工作区都是一个 pane，可并行工作。要在别处访问它，让它继续监听回环地址，
 并在前面放一个带认证的反向代理，用 `--public-url https://agent.example` 声明该代理地址；
 详见 [`docs/web.md`](docs/web.md)。

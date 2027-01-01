@@ -7,6 +7,15 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<div id="login" class="login" hidden>
+  <form id="login-form" class="login-box">
+    <div class="brand">soloua</div>
+    <p class="dlg-hint">Enter the access token printed by soloua-web.</p>
+    <input id="token" type="password" autocomplete="current-password" spellcheck="false" placeholder="access token">
+    <button type="submit" class="primary wide">Unlock</button>
+    <div id="login-error" class="picker-error"></div>
+  </form>
+</div>
 <div id="app">
   <aside id="sidebar">
     <div class="brand">soloua</div>

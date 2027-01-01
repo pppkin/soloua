@@ -1,7 +1,8 @@
 // soloua-web browser UI: panes (one per workspace) talk to the broker over
 // JSON POSTs and one SSE stream per pane. No framework, no build step.
 
-const TOKEN = location.hash.slice(1);
+let TOKEN = "";
+try { TOKEN = sessionStorage.getItem("soloua.token") || ""; } catch { TOKEN = ""; }
 const $ = (id) => document.getElementById(id);
 
 const chatEl = $("chat");
@@ -18,8 +19,32 @@ async function api(path, body) {
   const text = await res.text();
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text || "bad response" }; }
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
+}
+
+function setToken(token) {
+  TOKEN = token || "";
+  try {
+    if (TOKEN) sessionStorage.setItem("soloua.token", TOKEN);
+    else sessionStorage.removeItem("soloua.token");
+  } catch { /* private mode: keep the token in memory only */ }
+}
+
+function showLogin(message) {
+  $("app").hidden = true;
+  $("login").hidden = false;
+  $("login-error").textContent = message || "";
+  $("token").focus();
+}
+
+function showMain() {
+  $("login").hidden = true;
+  $("app").hidden = false;
 }
 
 function el(tag, cls, text) {
@@ -792,25 +817,49 @@ function wire() {
     const p = activePane();
     if (p) applySettings(p);
   };
+  $("login-form").addEventListener("submit", submitLogin);
 }
 
-async function init() {
-  if (!TOKEN) {
-    document.body.replaceChildren(el("p", "boot",
-      "Missing access token. Open the http://127.0.0.1:PORT/#TOKEN URL printed by soloua-web."));
+async function submitLogin(ev) {
+  ev.preventDefault();
+  const token = $("token").value.trim();
+  if (!token) return;
+  $("login-error").textContent = "";
+  TOKEN = token;
+  try {
+    await api("/api/info");
+  } catch (e) {
+    TOKEN = "";
+    $("login-error").textContent = e.status === 401
+      ? "Invalid access token."
+      : `cannot reach soloua-web: ${e.message || e}`;
     return;
   }
-  wire();
+  setToken(token);
+  $("token").value = "";
+  showMain();
+  await loadPanes();
+}
+
+async function loadPanes() {
+  let r;
   try {
-    const r = await api("/api/panes");
-    for (const row of r.panes || []) {
-      const p = makePane(row);
-      state.order.push(p.id);
-    }
+    r = await api("/api/panes");
   } catch (e) {
+    if (e.status === 401) {
+      setToken("");
+      showLogin("Invalid access token.");
+      return;
+    }
+    showMain();
     showEmpty(true);
     $("empty").textContent = `cannot reach soloua-web: ${e.message || e}`;
     return;
+  }
+  showMain();
+  for (const row of r.panes || []) {
+    const p = makePane(row);
+    state.order.push(p.id);
   }
   renderPaneList();
   if (state.order.length) {
@@ -820,6 +869,12 @@ async function init() {
   } else {
     showEmpty(true);
   }
+}
+
+async function init() {
+  wire();
+  if (TOKEN) await loadPanes();
+  else showLogin("");
 }
 
 init();

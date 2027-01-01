@@ -1284,12 +1284,13 @@ static void usage(void) {
   puts("  --root DIR     filesystem picker root (default $HOME)");
   puts("  --web-root DIR directory holding index.html/app.js/style.css");
   puts("  --config FILE  soloua config file passed to engine workers");
-  puts("  --token T      access token (default: random, printed in the URL)");
+  puts("  --token T      access token (default: random, printed at startup)");
   puts("  --public-url U reverse-proxy URL in front of us, e.g. https://me.example");
   puts("                 (repeatable; whitelists its Host and Origin headers;");
   puts("                 host and port may use '*' wildcards, e.g. https://*.example:*");
   puts("");
-  puts("Prints a http://127.0.0.1:PORT/#TOKEN URL; open it in a browser.");
+  puts("Prints the http://127.0.0.1:PORT/ URL and the access token; open the URL");
+  puts("in a browser and enter the token when prompted.");
 }
 
 static char *random_token(void) {
@@ -1427,12 +1428,14 @@ int web_broker_main(int argc, char **argv) {
   PORT = ntohs(addr.sin_port);
   set_nonblock(fd);
   char line[256];
-  snprintf(line, sizeof line, "soloua-web %s: listening on http://127.0.0.1:%d/#%s\n",
-           SOLOUA_VERSION, PORT, TOKEN);
+  snprintf(line, sizeof line, "soloua-web %s: listening on http://127.0.0.1:%d/\n",
+           SOLOUA_VERSION, PORT);
+  fd_write_all(1, line, strlen(line));
+  snprintf(line, sizeof line, "soloua-web: access token: %s\n", TOKEN);
   fd_write_all(1, line, strlen(line));
   for(int i = 0; i < N_PUBLIC; i++) {
-    snprintf(line, sizeof line, "soloua-web: public URL %s/#%s\n",
-             PUBLIC_ORIGIN[i], TOKEN);
+    snprintf(line, sizeof line, "soloua-web: public URL %s/\n",
+             PUBLIC_ORIGIN[i]);
     fd_write_all(1, line, strlen(line));
   }
   loop(fd);
