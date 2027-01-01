@@ -59,10 +59,8 @@ releases it on `turn_end` or when switching to an idle pane. The browser drops
 the lock while the tab is hidden and iOS Safari also requires a fresh user
 gesture for every acquisition, so the page retries on `visibilitychange` and on
 any pointer/key/touch interaction, and again if the browser releases a held
-lock mid-turn. While a turn runs a header badge shows `awake` once the lock is
-held, or `awake off: <reason>` (`unsupported`, `hidden`, or the request error
-name) so a missing HTTPS context or blocked browser is visible instead of
-silent.
+lock mid-turn. Requests are skipped silently when the API is
+missing or denied; the page neither warns nor draws a lock indicator.
 
 ### Auto-scroll
 
@@ -193,9 +191,11 @@ model, context usage, Sessions/Settings dialogs), chat, composer with Send
 and Stop. On narrow screens (phones) the sidebar becomes a slide-in drawer
 toggled from the header, dialogs dock to the bottom, and tap targets and
 16px inputs keep the layout usable on touch devices. The page mirrors
-`visualViewport.height` into a `--vvh` CSS variable (and asks for
-`interactive-widget=resizes-content`), so the layout follows the on-screen
-keyboard and the composer stays visible above it instead of being covered. The Sessions dialog resumes a saved session or starts a new one
+`visualViewport.height` and `visualViewport.offsetTop` into `--vvh`/`--vvt`
+(and asks for `interactive-widget=resizes-content`), so the layout follows the
+on-screen keyboard, undoes Safari's pan while typing, drops the safe-area
+padding while the keyboard is up, and keeps the composer right above the
+keyboard instead of being covered or floating above it. The Sessions dialog resumes a saved session or starts a new one
 through `op resume` / `op clear`; Settings uses the existing `model`,
 `reasoning`, `stream`, `temperature`, `endpoint`, `api_key`, and `model_ids`
 ops.

@@ -91,6 +91,8 @@ function syncViewport() {
   if (!vv) return;
   const stick = atBottom();
   document.documentElement.style.setProperty("--vvh", `${vv.height}px`);
+  document.documentElement.style.setProperty("--vvt", `${vv.offsetTop}px`);
+  document.body.classList.toggle("keyboard", window.innerHeight - vv.height > 120);
   if (stick) scrollBottom();
 }
 
@@ -163,45 +165,20 @@ function paneDead(p, reason) {
 let wakeLock = null;
 let wakeLockPending = false;
 let wantWakeLock = false;
-let wakeStatus = "";
-
-function wakeLabel() {
-  if (!wantWakeLock) return "";
-  if (wakeLock) return "awake";
-  if (!navigator.wakeLock) return "awake off: unsupported";
-  if (wakeStatus) return `awake off: ${wakeStatus}`;
-  return "awake ...";
-}
-
-function paintWake() {
-  const e = $("awake");
-  const label = wakeLabel();
-  e.hidden = !label;
-  e.textContent = label;
-  e.classList.toggle("off", !!label && label !== "awake");
-}
-
-function setWakeStatus(s) {
-  wakeStatus = s;
-  paintWake();
-}
 
 async function syncWakeLock() {
   const p = activePane();
   wantWakeLock = !!(p && p.alive && p.running);
-  paintWake();
   if (!wantWakeLock) {
     if (wakeLock) {
       const lock = wakeLock;
       wakeLock = null;
       try { await lock.release(); } catch { /* already released */ }
     }
-    setWakeStatus("");
     return;
   }
   if (wakeLock || wakeLockPending) return;
-  if (!navigator.wakeLock) { setWakeStatus("unsupported"); return; }
-  if (document.visibilityState !== "visible") { setWakeStatus("hidden"); return; }
+  if (!navigator.wakeLock || document.visibilityState !== "visible") return;
   wakeLockPending = true;
   try {
     const lock = await navigator.wakeLock.request("screen");
@@ -214,22 +191,18 @@ async function syncWakeLock() {
     lock.addEventListener("release", () => {
       if (wakeLock !== lock) return;
       wakeLock = null;
-      setWakeStatus("released");
       // The browser can drop the lock mid-turn; try again shortly.
       if (wantWakeLock && document.visibilityState === "visible") {
         setTimeout(syncWakeLock, 1000);
       }
     });
-    setWakeStatus("");
-  } catch (e) {
+  } catch {
     wakeLockPending = false;
-    setWakeStatus((e && e.name) || "failed");
   }
 }
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") syncWakeLock();
-  else if (wakeLock) setWakeStatus("hidden");
 });
 for (const ev of ["pointerdown", "touchstart", "touchend", "click", "keydown"]) {
   document.addEventListener(ev, () => { syncWakeLock(); }, { passive: true });

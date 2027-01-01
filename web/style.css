@@ -131,8 +131,6 @@ button.x { border: none; background: none; font-size: 18px; padding: 0 6px; line
 .sess-line { color: var(--muted); font-size: 12px; }
 .head-right { display: flex; align-items: center; gap: 8px; flex: none; }
 .ctx { color: var(--muted); font-size: 12px; }
-.awake { color: var(--accent); font-size: 11px; white-space: nowrap; }
-.awake.off { color: var(--muted); }
 
 .chat { flex: 1; min-height: 0; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .msg { max-width: 920px; width: 100%; margin: 0 auto; }
@@ -252,9 +250,11 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
 
 @media (max-width: 720px) {
   html { height: 100%; overflow: hidden; }
-  /* Follow the visual viewport so the on-screen keyboard never covers the composer. */
+  /* Follow the visual viewport so the on-screen keyboard never covers the
+     composer, and undo Safari's scroll offset when it pans to the input. */
   body, #app { height: var(--vvh, 100dvh); }
-  body { overflow: hidden; }
+  body { overflow: hidden; transform: translateY(var(--vvt, 0px)); }
+  body.keyboard #composer { padding-bottom: 8px; }
   #sidebar {
     position: fixed;
     inset: 0 auto 0 0;
