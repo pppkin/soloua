@@ -111,6 +111,7 @@ int session_json_name(const char *name, size_t *stem_len);
 void session_load(void);
 void session_tails(const char **last_user, const char **last_assistant);
 json_object *sessions_list(void);
+json_object *sessions_list_at(const char *dir);
 void sync_globals_from_session(void);
 void sync_session_defaults(void);
 

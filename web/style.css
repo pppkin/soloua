@@ -232,6 +232,8 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
 .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
 .sessions-list li { flex-direction: column; align-items: flex-start; gap: 2px; }
 .sessions-list li.current { outline: 1px solid var(--accent); }
+.sessions-list li.busy { opacity: 0.55; cursor: default; }
+.sessions-list li.busy:hover { background: none; }
 .s-title { font-weight: 600; }
 .s-meta { color: var(--muted); font-size: 12px; }
 .settings-grid { display: flex; flex-direction: column; gap: 8px; }

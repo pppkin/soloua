@@ -860,7 +860,10 @@ def test_sse_keepalive():
 
 
 def test_transcript_during_running_turn():
-    ws = make_dir({})
+    old_session = json.dumps({"session_id": "s1", "name": "old",
+                              "messages": [{"role": "user", "content": "hi"},
+                                           {"role": "assistant", "content": "yo"}]})
+    ws = make_dir({".soloua_sessions/s1.json": old_session})
     root = os.path.dirname(ws)
     srv = GatedStreamServer()
     web = Web(root, srv)
@@ -895,6 +898,7 @@ def test_transcript_during_running_turn():
             snap["status"] = web.op(p, "status")
             snap["transcript"] = web.op(p, "transcript")
             snap["context"] = web.op(p, "context")
+            snap["sessions"] = web.op(p, "resume")
             snap["elapsed"] = time.time() - t0
 
         ft = threading.Thread(target=fetch_snapshot)
@@ -903,7 +907,7 @@ def test_transcript_during_running_turn():
         early = not ft.is_alive()
         srv.httpd.release.set()
         ft.join(5)
-        base.check(early, "status/transcript/context return while the turn is running",
+        base.check(early, "status/transcript/context/sessions return while the turn is running",
                    f"elapsed={snap.get('elapsed')} alive={ft.is_alive()}")
         st, stj = snap.get("status", (0, {}))
         base.check(st == 200 and stj.get("workspace") == os.path.realpath(ws) and
@@ -920,6 +924,10 @@ def test_transcript_during_running_turn():
                    "busy transcript includes streamed partial reply", str(msgs))
         st, ctx = snap.get("context", (0, {}))
         base.check(st == 200 and isinstance(ctx, dict), "busy context snapshot returns JSON", str(ctx))
+        st, sess = snap.get("sessions", (0, {}))
+        ids = [r.get("id") for r in sess.get("sessions", [])] if isinstance(sess, dict) else []
+        base.check(st == 200 and "s1" in ids,
+                   "session list is served while the turn is running", str(sess))
 
         deadline = time.time() + 5
         final = None

@@ -202,8 +202,12 @@ reloads their transcripts; turns keep running in their worker regardless of
 the browser. While a turn is running the worker is blocked in `soloua_send()`,
 so the broker answers `status`, `transcript`, and `context` from its cached
 status/context and a snapshot of the pinned session file plus the streamed
-partial reply; on `turn_end` the client resyncs the saved transcript. Events
-emitted while a tab was disconnected are not replayed.
+partial reply, and the session list (`op resume` without an `id`) from the
+workspace session directory through `soloua_sessions()`; on `turn_end` the
+client resyncs the saved transcript. The Sessions dialog stays browsable during
+a turn but disables resume and "Start new session" until it ends, since
+switching sessions needs the busy worker. Events emitted while a tab was
+disconnected are not replayed.
 A `?workspace=...&session=...` deep link is applied once after login: it
 focuses the matching pane or opens one pinned to that session.
 

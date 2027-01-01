@@ -76,6 +76,13 @@ SOLOUA_API void soloua_cancel(soloua_ctx *ctx);
 /* Runs one operation. args_json is a JSON object string or NULL. Returns a
    malloc'd JSON object string; free with soloua_free(). Never prints. */
 SOLOUA_API char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json);
+
+/* Lists the conversation sessions stored under <workspace>/.soloua_sessions
+   as {"sessions":[...]}, the same rows as soloua_op(ctx, "resume", NULL).
+   Needs no context, so a front end can list sessions while its engine is
+   busy with a turn. Returns a malloc'd JSON string; free with soloua_free().
+   Never prints. */
+SOLOUA_API char *soloua_sessions(const char *workspace);
 SOLOUA_API void soloua_free(void *p);
 
 /* Plugin hooks run in a worker process spawned by re-executing the front

@@ -415,10 +415,10 @@ static void session_first_prompt(json_object *o, char *out, size_t n) {
   if(len > take && max) strcat(out, "...");
 }
 
-json_object *sessions_list(void) {
+json_object *sessions_list_at(const char *dir) {
   json_object *arr = json_object_new_array();
-  if(!SDIR) return arr;
-  DIR *d = opendir(SDIR);
+  if(!dir || !*dir) return arr;
+  DIR *d = opendir(dir);
   if(!d) return arr;
   SESS_ROW *rows = 0;
   int n = 0, c = 0;
@@ -426,7 +426,7 @@ json_object *sessions_list(void) {
   while((e = readdir(d))) {
     if(!session_json_name(e->d_name, 0)) continue;
     if(n == c) { c = c ? c * 2 : 16; rows = xrealloc(rows, (size_t)c * sizeof *rows); }
-    char *path = path_join(SDIR, e->d_name);
+    char *path = path_join(dir, e->d_name);
     struct stat st;
     time_t mt = path && stat(path, &st) == 0 ? st.st_mtime : 0;
     free(path);
@@ -437,7 +437,7 @@ json_object *sessions_list(void) {
   closedir(d);
   if(n > 1) qsort(rows, (size_t)n, sizeof *rows, sess_row_cmp);
   for(int i = 0; i < n; i++) {
-    char *path = path_join(SDIR, rows[i].file);
+    char *path = path_join(dir, rows[i].file);
     json_object *o = read_json_object_file(path);
     if(o) {
       json_object *ms = G(o, "messages");
@@ -473,6 +473,8 @@ json_object *sessions_list(void) {
   free(rows);
   return arr;
 }
+
+json_object *sessions_list(void) { return sessions_list_at(SDIR); }
 
 static char *find_session_file(const char *arg) {
   if(!SDIR || !arg || !*arg) return 0;

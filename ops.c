@@ -187,6 +187,14 @@ static char *op_expand(json_object *a) {
   return ret_json(out);
 }
 
+char *soloua_sessions(const char *workspace) {
+  char *dir = workspace && *workspace ? path_join(workspace, ".soloua_sessions") : 0;
+  json_object *out = json_object_new_object();
+  A(out, "sessions", sessions_list_at(dir));
+  free(dir);
+  return ret_json(out);
+}
+
 char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
   if(!ctx || !op) return 0;
   SOLOUA_CUR = ctx;

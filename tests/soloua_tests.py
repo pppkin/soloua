@@ -4237,7 +4237,8 @@ def test_library_public_boundary():
         if darwin:
             exported = {n[1:] if n.startswith("_") else n for n in exported}
         public = {"soloua_open", "soloua_start", "soloua_attach", "soloua_close", "soloua_send",
-                  "soloua_cancel", "soloua_op", "soloua_free", "soloua_plugin_worker"}
+                  "soloua_cancel", "soloua_op", "soloua_sessions", "soloua_free",
+                  "soloua_plugin_worker"}
         check(all(name in exported for name in public),
               "shared library exports the public API", str(sorted(exported)))
         # mangle_path is a gcov runtime symbol present only in --coverage builds.

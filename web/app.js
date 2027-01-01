@@ -439,6 +439,9 @@ function applyEvent(p, ev) {
       p.cur = null;
       updateComposer(p);
       renderPaneList();
+      if ($("sessions").open && state.active === p.id) {
+        openSessionsDialog(p).catch(() => {});
+      }
       if (p.needsResync) {
         p.needsResync = false;
         reloadTranscript(p).catch(() => {}).then(() => refreshContext(p));
@@ -829,6 +832,10 @@ async function choosePickerPath() {
 async function openSessionsDialog(p) {
   const dlg = $("sessions");
   const list = $("sessions-list");
+  const busy = p.running;
+  dlg.querySelector(".dlg-hint").textContent = busy
+    ? "A turn is running. Resume or start a session once it ends."
+    : "Resume a saved session in this workspace, or start a new one.";
   list.replaceChildren();
   let sessions = [];
   try {
@@ -837,28 +844,31 @@ async function openSessionsDialog(p) {
     list.appendChild(el("li", "error", String(e.message || e)));
   }
   for (const s of sessions) {
-    const li = el("li", s.id === p.sessionId ? "current" : "");
-    li.tabIndex = 0;
+    const li = el("li", (s.id === p.sessionId ? "current" : "") + (busy ? " busy" : ""));
     const title = (s.name && s.name !== "-" ? s.name : String(s.id).slice(0, 8)) + ` · ${s.messages} msgs`;
     li.appendChild(el("div", "s-title", title));
     li.appendChild(el("div", "s-meta", `${s.date} · ${s.summary}`));
-    const resume = async () => {
-      try {
-        await op(p, "resume", { id: s.id });
-        dlg.close();
-        await reloadTranscript(p);
-        applyStatus(p, await op(p, "status"));
-        await refreshContext(p);
-      } catch (e) {
-        pushItem(p, { kind: "error", text: String(e.message || e) });
-      }
-    };
-    li.onclick = resume;
-    li.onkeydown = (e) => {
-      if (e.key === "Enter") resume();
-    };
+    if (!busy) {
+      const resume = async () => {
+        try {
+          await op(p, "resume", { id: s.id });
+          dlg.close();
+          await reloadTranscript(p);
+          applyStatus(p, await op(p, "status"));
+          await refreshContext(p);
+        } catch (e) {
+          pushItem(p, { kind: "error", text: String(e.message || e) });
+        }
+      };
+      li.tabIndex = 0;
+      li.onclick = resume;
+      li.onkeydown = (e) => {
+        if (e.key === "Enter") resume();
+      };
+    }
     list.appendChild(li);
   }
+  $("new-session").disabled = busy;
   $("new-session").onclick = async () => {
     try {
       await op(p, "clear");
@@ -872,8 +882,7 @@ async function openSessionsDialog(p) {
       pushItem(p, { kind: "error", text: String(e.message || e) });
     }
   };
-  if (dlg.open) dlg.close();
-  dlg.showModal();
+  if (!dlg.open) dlg.showModal();
 }
 
 // ---------------------------------------------------------------------------

@@ -1110,7 +1110,8 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
       return;
     }
     /* Page reloads during a turn need the transcript, status and context
-       immediately; the worker is blocked in soloua_send() meanwhile. */
+       immediately; the worker is blocked in soloua_send() meanwhile. The
+       session picker needs the session list too, so read it from disk. */
     if(p->busy && p->cur && p->cur->send) {
       if(!strcmp(op, "status")) {
         respond_pane_status(c, p);
@@ -1129,6 +1130,16 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
         conn_json(c, 200, p->last_context ? p->last_context : "{}");
         json_object_put(req);
         return;
+      }
+      if(!strcmp(op, "resume")) {
+        const char *rid = GS(G(req, "args"), "id");
+        if(!rid || !*rid) {
+          char *j = soloua_sessions(p->workspace);
+          conn_json(c, 200, j ? j : "{}");
+          soloua_free(j);
+          json_object_put(req);
+          return;
+        }
       }
     }
     json_object *cmd = json_object_new_object();

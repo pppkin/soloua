@@ -83,6 +83,7 @@ void soloua_close(soloua_ctx *ctx);
 int soloua_send(soloua_ctx *ctx, const char *text);
 void soloua_cancel(soloua_ctx *ctx);
 char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json);
+char *soloua_sessions(const char *workspace);
 void soloua_free(void *p);
 int soloua_plugin_worker(int argc, char **argv);
 ```
@@ -116,6 +117,10 @@ All public functions are marked `SOLOUA_API` (default symbol visibility).
 - `soloua_op` runs a command-style operation and returns a malloc'd JSON
   object string (free with `soloua_free`). It never prints. Unknown ops
   return `{"error":"unknown op"}`.
+- `soloua_sessions(workspace)` lists the conversations under
+  `<workspace>/.soloua_sessions` as `{"sessions":[...]}`, the same rows as
+  `soloua_op(ctx, "resume", NULL)`. It needs no context, so a front end can
+  show the session picker while a turn occupies the engine.
 - `soloua_plugin_worker` handles the `argv[0] --plugin-worker ...`
   re-execution that plugin hooks use; call it first in `main()` and exit
   with its return value.
