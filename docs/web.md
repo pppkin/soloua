@@ -56,9 +56,13 @@ not send notifications itself.
 The page requests a screen wake lock (`navigator.wakeLock.request("screen")`,
 the standard Screen Wake Lock API) while the active pane is running a turn, and
 releases it on `turn_end` or when switching to an idle pane. The browser drops
-the lock while the tab is hidden; a `visibilitychange` handler re-acquires it if
-the turn is still running. The lock is simply skipped on unsupported browsers
-or when the request is denied.
+the lock while the tab is hidden and iOS Safari also requires a fresh user
+gesture for every acquisition, so the page retries on `visibilitychange` and on
+any pointer/key/touch interaction, and again if the browser releases a held
+lock mid-turn. While a turn runs the header shows `awake` once the lock is
+held, or `awake off: <reason>` (`unsupported`, `hidden`, or the request error
+name) so a missing HTTPS context or blocked browser is visible instead of
+silent.
 
 ### Auto-scroll
 

@@ -126,34 +126,76 @@ function paneDead(p, reason) {
 
 // ---------------------------------------------------------------------------
 // Screen wake lock: keep a phone awake while the active pane runs a turn.
-// navigator.wakeLock is the standard Screen Wake Lock API; it holds a promise
-// only while the page is visible, so re-acquire on visibilitychange.
+// navigator.wakeLock needs a secure context and a visible page; iOS Safari also
+// demands a user gesture for every acquisition, so retry on any interaction and
+// on visibilitychange. While a turn runs the header shows "awake" (or why not).
 
 let wakeLock = null;
+let wakeLockPending = false;
 let wantWakeLock = false;
+let wakeStatus = "";
+
+function wakeLabel() {
+  if (!wantWakeLock) return "";
+  if (wakeLock) return "awake";
+  if (!navigator.wakeLock) return "awake off: unsupported";
+  if (wakeStatus) return `awake off: ${wakeStatus}`;
+  return "awake ...";
+}
+
+function setWakeStatus(s) {
+  wakeStatus = s;
+  const p = activePane();
+  if (p) renderHeader(p);
+}
 
 async function syncWakeLock() {
   const p = activePane();
   wantWakeLock = !!(p && p.alive && p.running);
   if (!wantWakeLock) {
-    if (!wakeLock) return;
-    const lock = wakeLock;
-    wakeLock = null;
-    try { await lock.release(); } catch { /* already released */ }
+    if (wakeLock) {
+      const lock = wakeLock;
+      wakeLock = null;
+      try { await lock.release(); } catch { /* already released */ }
+    }
+    setWakeStatus("");
     return;
   }
-  if (wakeLock || !navigator.wakeLock || document.visibilityState !== "visible") return;
+  if (wakeLock || wakeLockPending) return;
+  if (!navigator.wakeLock) { setWakeStatus("unsupported"); return; }
+  if (document.visibilityState !== "visible") { setWakeStatus("hidden"); return; }
+  wakeLockPending = true;
   try {
     const lock = await navigator.wakeLock.request("screen");
-    if (!wantWakeLock) { lock.release().catch(() => {}); return; }
+    wakeLockPending = false;
+    if (!wantWakeLock || document.visibilityState !== "visible") {
+      lock.release().catch(() => {});
+      return;
+    }
     wakeLock = lock;
-    lock.addEventListener("release", () => { if (wakeLock === lock) wakeLock = null; });
-  } catch { /* unsupported or denied: run without it */ }
+    lock.addEventListener("release", () => {
+      if (wakeLock !== lock) return;
+      wakeLock = null;
+      setWakeStatus("released");
+      // The browser can drop the lock mid-turn; try again shortly.
+      if (wantWakeLock && document.visibilityState === "visible") {
+        setTimeout(syncWakeLock, 1000);
+      }
+    });
+    setWakeStatus("");
+  } catch (e) {
+    wakeLockPending = false;
+    setWakeStatus((e && e.name) || "failed");
+  }
 }
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") syncWakeLock();
+  else if (wakeLock) setWakeStatus("hidden");
 });
+for (const ev of ["pointerdown", "keydown", "touchstart"]) {
+  document.addEventListener(ev, () => { syncWakeLock(); }, { passive: true });
+}
 
 // ---------------------------------------------------------------------------
 // Item model and rendering
@@ -562,7 +604,8 @@ function renderHeader(p) {
   if (state.active !== p.id) return;
   $("ws-path").textContent = p.workspace;
   const sess = p.sessionName || (p.sessionId ? p.sessionId.slice(0, 8) : "new session");
-  $("sess-line").textContent = `${sess} · ${p.model || "?"} · ${p.reasoning || "?"}`;
+  const wake = wakeLabel();
+  $("sess-line").textContent = `${sess} · ${p.model || "?"} · ${p.reasoning || "?"}` + (wake ? ` · ${wake}` : "");
   $("ws-path").title = p.workspace;
 }
 

@@ -340,6 +340,9 @@ def test_http_auth_fs_and_static():
         js = app.get("raw", "")
         base.check("if (stick) scrollBottom();" in js,
                    "app.js only follows output while scrolled to the bottom", js[:200])
+        base.check('navigator.wakeLock.request("screen")' in js and
+                   '"pointerdown", "keydown", "touchstart"' in js,
+                   "app.js retries the wake lock on user interaction", js[:200])
         st, _ = web.get("/style.css", token=False)
         base.check(st == 200, "style.css served")
         st, _ = web.get("/nope.js", token=False)
