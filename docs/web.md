@@ -156,7 +156,7 @@ Every response is `Connection: close` except the SSE stream. Errors are JSON
 | `GET /api/panes` | | `panes` (`id`, `workspace`, `session_id`, `alive`, `busy`) |
 | `POST /api/panes` | `path`, `session_id`? | `id`, `workspace`, `session_id` (waits for worker ready) |
 | `POST /api/panes/<id>/op` | `op`, `args`? | the engine op result |
-| `POST /api/panes/<id>/send` | `text` | `queued` (returns at once; outcome streams as `turn_end`) |
+| `POST /api/panes/<id>/send` | `text`, optional `images` | `queued` (returns at once; outcome streams as `turn_end`) |
 | `POST /api/panes/<id>/cancel` | | `ok` (`SIGUSR1` to the worker) |
 | `POST /api/panes/<id>/close` | | `ok` |
 | `GET /api/panes/<id>/events` | | SSE stream of engine events (`data: {...}`) |
@@ -187,8 +187,11 @@ and then reloads the transcript, so missed events cannot leave a turn looking
 unfinished.
 
 Panels: sidebar pane list (state dot, close), header (workspace, session,
-model, context usage, Sessions/Settings dialogs), chat, composer with Send
-and Stop. On narrow screens (phones) the sidebar becomes a slide-in drawer
+model, context usage, Sessions/Settings dialogs), chat, composer with Attach,
+Send and Stop. Attach picks images (up to 4 per message); the browser decodes
+each one, downscales it to at most 1568px on the long side as JPEG, and sends
+it as `{"mime_type","data"}` base64 inside the `/send` body. Sent images render
+as previews; a reloaded transcript shows the image count from `op transcript`. On narrow screens (phones) the sidebar becomes a slide-in drawer
 toggled from the header, dialogs dock to the bottom, and tap targets and
 16px inputs keep the layout usable on touch devices. The page mirrors
 `visualViewport.height` and `visualViewport.offsetTop` into `--vvh`/`--vvt`

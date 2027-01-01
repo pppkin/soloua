@@ -81,6 +81,7 @@ int soloua_start(soloua_ctx *ctx, int resume);
 int soloua_attach(soloua_ctx *ctx, const char *session_id);
 void soloua_close(soloua_ctx *ctx);
 int soloua_send(soloua_ctx *ctx, const char *text);
+int soloua_send_images(soloua_ctx *ctx, const char *text, const char *images_json);
 void soloua_cancel(soloua_ctx *ctx);
 char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json);
 char *soloua_sessions(const char *workspace);
@@ -111,6 +112,11 @@ All public functions are marked `SOLOUA_API` (default symbol visibility).
 - `soloua_send` runs one full user turn synchronously (provider request,
   streaming, tool calls, compaction, session saves) and returns `0` ok,
   `1` error, `130` interrupted. Events fire on the calling thread.
+- `soloua_send_images` is `soloua_send` with images attached to the user
+  message. `images_json` is a JSON array of `{"mime_type":"image/...",
+  "data":"<base64>"}` (at most 8 valid entries are kept). They are stored on
+  the user message in the session and sent to the provider as OpenAI-style
+  `image_url` content parts alongside the text.
 - `soloua_cancel` sets the cancel flag read by a running turn or operation. It
   is safe from a signal handler or another thread. Each `soloua_send` and
   `soloua_op` call starts with the flag cleared.

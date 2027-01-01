@@ -1094,6 +1094,10 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
     json_object *cmd = json_object_new_object();
     A(cmd, "cmd", S("send"));
     A(cmd, "text", S(text));
+    json_object *imgs = G(req, "images");
+    if(imgs && json_object_get_type(imgs) == json_type_array &&
+       json_object_array_length(imgs) > 0)
+      A(cmd, "images", json_object_get(imgs));
     json_object_put(req);
     /* Answer right away: a turn can run for minutes and reverse proxies time
        out waiting for response headers. The outcome streams as turn_end. */

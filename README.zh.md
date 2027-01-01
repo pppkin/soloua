@@ -21,7 +21,7 @@
 
 - 单个 C99 二进制，链接 `libcurl`、`json-c`、`readline`、`LuaJIT`；无框架、无运行时依赖管理、无守护进程。
 - 引擎同时构建为库（`libsoloua.so` 与 `libsoloua.a`，公开头文件 `libsoloua.h`）；REPL 与浏览器前端（`soloua-web`）都是动态链接它、仅使用公开接口的薄前端（见 [`docs/library.md`](docs/library.md)）。
-- `soloua-web`：本地浏览器界面，含工作区目录选择、会话选择、流式聊天（文本、推理与工具卡片），并可像 tmux 窗口一样并行打开多个 pane（同一工作区也可多个）（见 [`docs/web.md`](docs/web.md)）。
+- `soloua-web`：本地浏览器界面，含工作区目录选择、会话选择、流式聊天（文本、推理与工具卡片）、输入框图片附件，并可像 tmux 窗口一样并行打开多个 pane（同一工作区也可多个）（见 [`docs/web.md`](docs/web.md)）。
 - readline REPL，支持持久化历史、斜杠命令与 Tab 补全；`-p/--prompt` 执行单个任务后退出。
 - OpenAI-compatible chat-completions provider，默认使用 SSE 流式响应（也接受普通 JSON 响应）；每个工作目录对应一个会话。
 - 内置工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`；`read` 同时支持图片（按内容识别 JPEG、非动图 PNG、GIF、WebP、BMP）。

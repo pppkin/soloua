@@ -138,7 +138,12 @@ int web_worker_main(int argc, char **argv) {
     const char *cmd = GS(o, "cmd");
     if(cmd && !strcmp(cmd, "send")) {
       const char *text = GS(o, "text");
-      int src = soloua_send(WCTX, text ? text : "");
+      json_object *imgs = G(o, "images");
+      int src;
+      if(imgs && json_object_get_type(imgs) == json_type_array) {
+        const char *aj = json_object_to_json_string_ext(imgs, JSON_C_TO_STRING_PLAIN);
+        src = soloua_send_images(WCTX, text ? text : "", aj);
+      } else src = soloua_send(WCTX, text ? text : "");
       BUF r; bg(&r);
       bf(&r, "{\"rc\":%d}", src);
       reply(id, 1, r.p);

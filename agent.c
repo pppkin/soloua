@@ -100,7 +100,7 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
 /* ------------------------------------------------------------------------- */
 /* Agent loop                                                                */
 
-int ask(const char *in) {
+int ask(const char *in, json_object *images) {
   soloua_ctx *ctx = SOLOUA_CUR;
   double t0 = now_mono();
   int treq = 0, dead_rounds = 0, rc = 0;
@@ -113,6 +113,9 @@ int ask(const char *in) {
   json_object *um = json_object_new_object();
   A(um, "role", S("user"));
   A(um, "content", S(hooked ? hooked : ""));
+  if(images && json_object_get_type(images) == json_type_array &&
+     json_object_array_length(images) > 0)
+    A(um, "images", json_object_get(images));
   free(hooked);
   json_object_array_add(ms, um);
   session_save();

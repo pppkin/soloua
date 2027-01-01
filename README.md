@@ -21,7 +21,7 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 
 - Single C99 binary linked against `libcurl`, `json-c`, `readline`, and `LuaJIT`; no framework, runtime dependency manager, or daemon.
 - The engine is also a library (`libsoloua.so`, plus `libsoloua.a`, public header `libsoloua.h`); the REPL and the browser front end (`soloua-web`) are thin front ends dynamically linked against it that use only the public interface (see [`docs/library.md`](docs/library.md)).
-- `soloua-web`: a localhost browser UI with a workspace picker, session picker, chat view with streamed text, reasoning and tool cards, and multiple parallel panes (like tmux windows, several per workspace) (see [`docs/web.md`](docs/web.md)).
+- `soloua-web`: a localhost browser UI with a workspace picker, session picker, chat view with streamed text, reasoning and tool cards, image attachments in the composer, and multiple parallel panes (like tmux windows, several per workspace) (see [`docs/web.md`](docs/web.md)).
 - readline REPL with persistent history, slash commands, and Tab completion; `-p/--prompt` runs one task and exits.
 - OpenAI-compatible chat-completions provider with SSE streaming by default (plain JSON responses still accepted); one session per working directory.
 - Built-in tools: `read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`; `read` also attaches images (JPEG, non-animated PNG, GIF, WebP, BMP detected by content).

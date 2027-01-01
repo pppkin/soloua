@@ -124,6 +124,6 @@ void load_skills(void);
 void load_user_commands(void);
 
 /* Agent loop (agent.c) */
-int ask(const char *in);
+int ask(const char *in, json_object *images);
 
 #endif

@@ -123,6 +123,7 @@ function makePane(info) {
     sessionId: info.session_id || "",
     alive: info.alive !== false,
     items: [],
+    images: [],
     es: null,
     buffering: true,
     pending: [],
@@ -216,7 +217,7 @@ function transcriptToItems(messages) {
   const toolsById = new Map();
   for (const m of messages || []) {
     if (m.role === "user") {
-      items.push({ kind: "user", text: m.content || "" });
+      items.push({ kind: "user", text: m.content || "", imageCount: m.images || 0 });
     } else if (m.role === "assistant") {
       const item = { kind: "assistant", text: m.content || "", reasoning: m.reasoning || "", tools: [] };
       for (const tc of m.tool_calls || []) {
@@ -271,7 +272,21 @@ function paintTool(tool) {
 function renderItem(item) {
   if (item.kind === "user") {
     const d = el("div", "msg user");
-    d.appendChild(el("div", "bubble", item.text));
+    const bubble = el("div", "bubble");
+    if (item.text) bubble.appendChild(el("div", null, item.text));
+    if (item.images && item.images.length) {
+      const strip = el("div", "bubble-images");
+      for (const url of item.images) {
+        const img = document.createElement("img");
+        img.src = url;
+        img.alt = "attached image";
+        strip.appendChild(img);
+      }
+      bubble.appendChild(strip);
+    } else if (item.imageCount) {
+      bubble.appendChild(el("div", "image-count", `${item.imageCount} image${item.imageCount > 1 ? "s" : ""}`));
+    }
+    d.appendChild(bubble);
     return d;
   }
   if (item.kind === "assistant") {
@@ -664,6 +679,7 @@ function updateComposer(p) {
   $("send").disabled = !alive || p.running;
   $("stop").hidden = !p.running;
   $("input").disabled = !alive;
+  $("btn-attach").disabled = !alive || p.running;
   $("btn-sessions").disabled = !alive;
   $("btn-settings").disabled = !alive;
   syncWakeLock();
@@ -682,6 +698,7 @@ function selectPane(id) {
   renderChat(p);
   renderContext(p);
   updateComposer(p);
+  renderAttachments();
   renderPaneList();
 }
 
@@ -717,6 +734,84 @@ async function closePane(p) {
 }
 
 // ---------------------------------------------------------------------------
+// Image attachments
+
+const IMAGE_MAX_SIDE = 1568;
+const IMAGE_MAX_COUNT = 4;
+
+function loadImageEl(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const im = new Image();
+    im.onload = () => { URL.revokeObjectURL(url); resolve(im); };
+    im.onerror = () => { URL.revokeObjectURL(url); reject(new Error("cannot decode image")); };
+    im.src = url;
+  });
+}
+
+// Phone photos are downscaled in the browser so a turn stays a few hundred KB
+// and well under the broker's request limit.
+async function prepareImage(file) {
+  const src = window.createImageBitmap ? await createImageBitmap(file) : await loadImageEl(file);
+  const sw = src.width, sh = src.height;
+  const scale = Math.min(1, IMAGE_MAX_SIDE / Math.max(sw, sh));
+  const w = Math.max(1, Math.round(sw * scale));
+  const h = Math.max(1, Math.round(sh * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(src, 0, 0, w, h);
+  if (src.close) src.close();
+  const url = canvas.toDataURL("image/jpeg", 0.85);
+  return { mime_type: "image/jpeg", data: url.slice(url.indexOf(",") + 1), url };
+}
+
+function renderAttachments() {
+  const p = activePane();
+  const box = $("attachments");
+  const imgs = p ? p.images : [];
+  box.replaceChildren();
+  box.hidden = !imgs.length;
+  imgs.forEach((img, i) => {
+    const chip = el("div", "attach-chip");
+    const im = document.createElement("img");
+    im.src = img.url;
+    im.alt = "attached image";
+    chip.appendChild(im);
+    const x = el("button", "attach-x", "\u00d7");
+    x.type = "button";
+    x.title = "Remove image";
+    x.onclick = () => {
+      imgs.splice(i, 1);
+      renderAttachments();
+    };
+    chip.appendChild(x);
+    box.appendChild(chip);
+  });
+}
+
+async function addImages(files) {
+  const p = activePane();
+  if (!p) return;
+  for (const file of files) {
+    if (p.images.length >= IMAGE_MAX_COUNT) {
+      pushItem(p, { kind: "error", text: `at most ${IMAGE_MAX_COUNT} images per message` });
+      break;
+    }
+    if (!file.type || !file.type.startsWith("image/")) continue;
+    try {
+      p.images.push(await prepareImage(file));
+    } catch {
+      pushItem(p, { kind: "error", text: `cannot read image ${file.name || ""}`.trim() });
+    }
+  }
+  renderAttachments();
+}
+
+// ---------------------------------------------------------------------------
 // Sending messages
 
 async function sendMessage() {
@@ -724,19 +819,27 @@ async function sendMessage() {
   if (!p || !p.alive || p.running) return;
   const input = $("input");
   const text = input.value.trim();
-  if (!text) return;
+  const imgs = p.images.slice();
+  if (!text && !imgs.length) return;
   input.value = "";
   autoGrow();
+  p.images = [];
+  renderAttachments();
   p.running = true;
   p.cur = null;
   updateComposer(p);
   renderPaneList();
-  pushItem(p, { kind: "user", text });
+  pushItem(p, { kind: "user", text, images: imgs.map((i) => i.url) });
   try {
-    await api(`/api/panes/${p.id}/send`, { text });
+    await api(`/api/panes/${p.id}/send`, {
+      text,
+      images: imgs.map(({ mime_type, data }) => ({ mime_type, data })),
+    });
   } catch (e) {
     p.running = false;
     p.cur = null;
+    p.images = imgs.concat(p.images);
+    renderAttachments();
     pushItem(p, { kind: "error", text: String(e.message || e) });
     updateComposer(p);
     renderPaneList();
@@ -993,6 +1096,12 @@ function wire() {
   };
   $("send").onclick = sendMessage;
   $("stop").onclick = cancelTurn;
+  $("btn-attach").onclick = () => $("file").click();
+  $("file").onchange = async (e) => {
+    const files = [...e.target.files];
+    e.target.value = "";
+    await addImages(files);
+  };
   $("input").addEventListener("input", autoGrow);
   $("input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {

@@ -69,6 +69,11 @@ SOLOUA_API void soloua_close(soloua_ctx *ctx);
    interrupted. Events are emitted on the calling thread. */
 SOLOUA_API int soloua_send(soloua_ctx *ctx, const char *text);
 
+/* Same as soloua_send(), with images attached to the user message.
+   images_json is a JSON array of {"mime_type":"image/...","data":"<base64>"}
+   or NULL; malformed entries are ignored, at most 8 are kept. */
+SOLOUA_API int soloua_send_images(soloua_ctx *ctx, const char *text, const char *images_json);
+
 /* Asks the running turn to stop. Safe from a signal handler or another
    thread; other calls must be made from the thread that owns the context. */
 SOLOUA_API void soloua_cancel(soloua_ctx *ctx);

@@ -274,11 +274,42 @@ int soloua_attach(soloua_ctx *ctx, const char *session_id) {
   return 0;
 }
 
-int soloua_send(soloua_ctx *ctx, const char *text) {
+#define SEND_MAX_IMAGES 8
+
+int soloua_send_images(soloua_ctx *ctx, const char *text, const char *images_json) {
   if(!ctx) return 1;
   SOLOUA_CUR = ctx;
   ctx->in = 0;
-  return ask(text ? text : "");
+  json_object *imgs = 0;
+  if(images_json && *images_json) {
+    json_object *parsed = json_tokener_parse(images_json);
+    if(parsed && json_object_get_type(parsed) == json_type_array) {
+      imgs = json_object_new_array();
+      size_t n = json_object_array_length(parsed);
+      for(size_t i = 0; i < n && i < SEND_MAX_IMAGES; i++) {
+        json_object *im = json_object_array_get_idx(parsed, (int)i);
+        const char *mime = GS(im, "mime_type");
+        const char *data = GS(im, "data");
+        if(!mime || strncmp(mime, "image/", 6) != 0 || !data || !*data) continue;
+        json_object *o = json_object_new_object();
+        A(o, "mime_type", S(mime));
+        A(o, "data", S(data));
+        json_object_array_add(imgs, o);
+      }
+      if(!json_object_array_length(imgs)) {
+        json_object_put(imgs);
+        imgs = 0;
+      }
+    }
+    if(parsed) json_object_put(parsed);
+  }
+  int rc = ask(text ? text : "", imgs);
+  if(imgs) json_object_put(imgs);
+  return rc;
+}
+
+int soloua_send(soloua_ctx *ctx, const char *text) {
+  return soloua_send_images(ctx, text, 0);
 }
 
 void soloua_cancel(soloua_ctx *ctx) {

@@ -678,6 +678,37 @@ static void flush_image_attachments(json_object *out, json_object **pending) {
   json_object_put(imgs);
 }
 
+/* User turns with attached images become OpenAI-style content parts. */
+static json_object *user_message_with_images(json_object *m, json_object *imgs) {
+  json_object *out = json_object_new_object();
+  A(out, "role", S("user"));
+  json_object *content = json_object_new_array();
+  const char *text = GS(m, "content");
+  if(text && *text) {
+    json_object *tp = json_object_new_object();
+    A(tp, "type", S("text"));
+    A(tp, "text", S(text));
+    json_object_array_add(content, tp);
+  }
+  for(size_t i = 0; i < json_object_array_length(imgs); i++) {
+    json_object *im = json_object_array_get_idx(imgs, (int)i);
+    const char *mime = im ? GS(im, "mime_type") : 0;
+    const char *data = im ? GS(im, "data") : 0;
+    if(!mime || !*mime || !data) continue;
+    BUF u; bg(&u);
+    bf(&u, "data:%s;base64,%s", mime, data);
+    json_object *part = json_object_new_object();
+    A(part, "type", S("image_url"));
+    json_object *iu = json_object_new_object();
+    A(iu, "url", S(u.p ? u.p : ""));
+    A(part, "image_url", iu);
+    bfree(&u);
+    json_object_array_add(content, part);
+  }
+  A(out, "content", content);
+  return out;
+}
+
 static json_object *request_messages_with_images(json_object *ms) {
   if(!ms || json_object_get_type(ms) != json_type_array) return 0;
   json_object *out = json_object_new_array();
@@ -694,6 +725,9 @@ static json_object *request_messages_with_images(json_object *ms) {
       if(!pending) pending = json_object_new_array();
       for(size_t j = 0; j < json_object_array_length(imgs); j++)
         json_object_array_add(pending, json_object_get(json_object_array_get_idx(imgs, (int)j)));
+    } else if(has_imgs && role && !strcmp(role, "user")) {
+      flush_image_attachments(out, &pending);
+      json_object_array_add(out, user_message_with_images(m, imgs));
     } else {
       flush_image_attachments(out, &pending);
       json_object_array_add(out, copy_message_without_images(m));

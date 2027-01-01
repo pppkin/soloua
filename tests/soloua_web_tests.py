@@ -93,9 +93,14 @@ class RuleServer:
         def reply_fn(req):
             marker = ""
             for m in reversed(req.get("messages", [])):
-                if m.get("role") == "user":
-                    marker = m.get("content", "")
-                    break
+                if m.get("role") != "user":
+                    continue
+                c = m.get("content", "")
+                if isinstance(c, list):
+                    c = "".join(p.get("text", "") for p in c
+                                if isinstance(p, dict) and p.get("type") == "text")
+                marker = c
+                break
             script = scripts.get(marker, [{"role": "assistant", "content": "ok"}])
             msgs = req.get("messages", [])
             last_user = max((i for i, m in enumerate(msgs) if m.get("role") == "user"), default=-1)
@@ -257,10 +262,13 @@ class Web:
         status, j = self.post("/api/panes", body)
         return status, j
 
-    def send(self, pane, text):
-        return self.post(f"/api/panes/{pane}/send", {"text": text})
+    def send(self, pane, text, images=None):
+        body = {"text": text}
+        if images is not None:
+            body["images"] = images
+        return self.post(f"/api/panes/{pane}/send", body)
 
-    def send_turn(self, pane, text, timeout=15):
+    def send_turn(self, pane, text, timeout=15, images=None):
         events = []
 
         def read_events():
@@ -269,7 +277,7 @@ class Web:
         t = threading.Thread(target=read_events)
         t.start()
         time.sleep(0.12)
-        st, j = self.send(pane, text)
+        st, j = self.send(pane, text, images)
         t.join(timeout)
         return st, j, events
 
@@ -951,8 +959,60 @@ def test_transcript_during_running_turn():
         srv.close()
 
 
+def test_send_images():
+    png_b64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+               "YAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+    ws = make_dir({})
+    root = os.path.dirname(ws)
+    srv = RuleServer({})
+    web = Web(root, srv)
+    try:
+        st, created = web.create(ws)
+        base.check(st == 200 and created.get("id"), "pane created for image test", str(created))
+        p = created["id"]
+        imgs = [{"mime_type": "image/png", "data": png_b64}]
+        st, sent, evs = web.send_turn(p, "describe", images=imgs)
+        base.check(st == 200 and sent.get("queued") is True, "image turn queued", str(sent))
+        base.check(any(e.get("type") == "turn_end" for e in evs),
+                   "image turn finishes", str(evs)[:200])
+        um = [m for m in srv.requests[-1].get("messages", []) if m.get("role") == "user"][-1]
+        content = um.get("content")
+        base.check(isinstance(content, list) and content[0] == {"type": "text", "text": "describe"} and
+                   content[1].get("type") == "image_url" and
+                   content[1]["image_url"]["url"] == "data:image/png;base64," + png_b64,
+                   "attached image reaches the provider as a content part", str(content)[:200])
+        base.check("images" not in um, "stored images are stripped from the request", str(um)[:200])
+        st, tr = web.op(p, "transcript")
+        ums = [m for m in tr.get("messages", []) if m.get("role") == "user"]
+        base.check(bool(ums) and ums[-1].get("images") == 1,
+                   "transcript counts the attached image", str(tr)[:300])
+        st, sid = web.op(p, "status")
+        sess_file = os.path.join(ws, ".soloua_sessions", f"{sid.get('session_id')}.json")
+        stored = json.load(open(sess_file))
+        stored_imgs = [m for m in stored.get("messages", []) if m.get("role") == "user"][-1].get("images")
+        base.check(stored_imgs and stored_imgs[0].get("data") == png_b64,
+                   "attached image persists in the session", str(stored_imgs)[:120])
+
+        # Empty text with an image alone is a valid turn.
+        st, sent, evs = web.send_turn(p, "", images=imgs)
+        um = [m for m in srv.requests[-1].get("messages", []) if m.get("role") == "user"][-1]
+        base.check(st == 200 and isinstance(um.get("content"), list) and
+                   all(part.get("type") == "image_url" for part in um["content"]),
+                   "image-only turn sends just the image part", str(um)[:200])
+
+        # Non-image attachments are ignored, leaving a plain text turn.
+        st, sent, evs = web.send_turn(p, "plain", images=[{"mime_type": "text/plain", "data": "aGk="}])
+        um = [m for m in srv.requests[-1].get("messages", []) if m.get("role") == "user"][-1]
+        base.check(um.get("content") == "plain" and "images" not in um,
+                   "non-image attachments are ignored", str(um)[:200])
+    finally:
+        web.close()
+        srv.close()
+
+
 def main():
     tests = [
+        test_send_images,
         test_http_auth_fs_and_static,
         test_public_url_for_reverse_proxy,
         test_public_url_wildcards,
