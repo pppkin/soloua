@@ -128,7 +128,8 @@ void close_extra_fds(int keep1, int keep2);
 int write_all(int fd, const char *p, size_t n);
 int is_json_number(json_object *v);
 void normalize_name(const char *s, char *out, size_t n);
-/* Read fd into b until EOF (status 0), Ctrl-C (1) or deadline (2). */
+/* read_fd_until() outcome. EOF and I/O errors both finish with READ_OK. */
+enum { READ_OK = 0, READ_INTERRUPTED, READ_TIMEOUT };
 void read_fd_until(int fd, BUF *b, double deadline, int *status);
 
 /* Filesystem helpers */

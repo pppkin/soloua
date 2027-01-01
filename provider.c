@@ -229,7 +229,7 @@ static json_object *hq_to(const char *m, const char *p, const char *body, int ti
   double dl = timeout_secs > 0 ? now_mono() + timeout_secs : 0;
   n = http_read(f[0], &buf, dl, &st);
   close(f[0]);
-  if(st == 1 || st == 2 || IN) kill(k, SIGKILL);
+  if(st == READ_INTERRUPTED || st == READ_TIMEOUT || IN) kill(k, SIGKILL);
   waitpid(k, 0, 0);
   r = n > 0 && buf ? json_tokener_parse(buf) : 0;
   free(buf);
@@ -238,11 +238,24 @@ static json_object *hq_to(const char *m, const char *p, const char *body, int ti
     r = json_object_new_object();
     A(r, "status", N(599));
     A(r, "success", B(0));
-    A(r, "error", S(st == 2 ? "request timed out" : (st == 1 || IN) ? "request interrupted" : "no response"));
+    A(r, "error", S(st == READ_TIMEOUT ? "request timed out" : (st == READ_INTERRUPTED || IN) ? "request interrupted" : "no response"));
     A(r, "content", S(""));
   }
   return r;
 }
+
+/* Streaming response parser states. */
+typedef enum {
+  STREAM_EMPTY = 0, /* no valid event parsed yet */
+  STREAM_EVENTS,    /* valid events seen, still accepting them */
+  STREAM_ERROR      /* invalid event or provider error: stop parsing */
+} STREAM_STATE;
+
+typedef enum {
+  REASON_IDLE = 0, /* no reasoning delta yet */
+  REASON_ACTIVE,   /* reasoning events emitted */
+  REASON_DONE      /* reasoning closed; later reasoning is ignored */
+} REASON_STATE;
 
 typedef struct {
   BUF in_line;
@@ -253,10 +266,9 @@ typedef struct {
   BUF model;
   json_object *tool_calls;
   json_object *usage;
-  int reasoning_started;
-  int reasoning_done;
-  int saw_event;
-  int done;
+  REASON_STATE reasoning_state;
+  STREAM_STATE stream_state;
+  int done; /* [DONE] received: ignore all later chunks */
   char error[300];
 } SREAD;
 
@@ -274,15 +286,15 @@ static void jappend_str(json_object *o, const char *k, const char *s) {
 }
 
 static void sread_reasoning(SREAD *s, const char *txt) {
-  if(!txt || !*txt || s->reasoning_done) return;
-  s->reasoning_started = 1;
+  if(!txt || !*txt || s->reasoning_state == REASON_DONE) return;
+  s->reasoning_state = REASON_ACTIVE;
   emit_text("reasoning", txt);
 }
 
 static void sread_reasoning_end(SREAD *s) {
-  if(s->reasoning_done || !s->reasoning_started) return;
-  s->reasoning_done = 1;
-  emit_type("reasoning_end");
+  if(s->reasoning_state == REASON_DONE) return;
+  if(s->reasoning_state == REASON_ACTIVE) emit_type("reasoning_end");
+  s->reasoning_state = REASON_DONE;
 }
 
 static void sread_content(SREAD *s, const char *txt) {
@@ -334,22 +346,28 @@ static void sread_dispatch(SREAD *s) {
   while(n && (data[n - 1] == '\r' || data[n - 1] == '\n' ||
               data[n - 1] == ' ' || data[n - 1] == '\t')) data[--n] = 0;
   s->event.n = 0;
-  if(!data[0]) return;
+  if(!data[0] || s->done || s->stream_state == STREAM_ERROR) return;
   if(!strcmp(data, "[DONE]")) { s->done = 1; return; }
   o = json_tokener_parse(data);
   data[0] = 0;
   if(!o || json_object_get_type(o) != json_type_object) {
     if(o) json_object_put(o);
-    if(!s->saw_event && !s->error[0]) snprintf(s->error, sizeof s->error, "invalid streaming event");
+    if(s->stream_state == STREAM_EMPTY) {
+      snprintf(s->error, sizeof s->error, "invalid streaming event");
+      s->stream_state = STREAM_ERROR;
+    }
     return;
   }
-  s->saw_event = 1;
   err = G(o, "error");
   if(err && json_object_get_type(err) != json_type_null) {
     const char *msg = GS(err, "message");
     if(!msg && json_object_get_type(err) == json_type_string) msg = json_object_get_string(err);
-    if(!s->error[0]) snprintf(s->error, sizeof s->error, "%s", msg ? msg : "stream error");
+    snprintf(s->error, sizeof s->error, "%s", msg ? msg : "stream error");
+    s->stream_state = STREAM_ERROR;
+    json_object_put(o);
+    return;
   }
+  s->stream_state = STREAM_EVENTS;
   md = GS(o, "model");
   if(md && *md) { s->model.n = 0; if(s->model.p) s->model.p[0] = 0; bs(&s->model, md); }
   err = G(o, "usage");
@@ -366,10 +384,12 @@ static void sread_dispatch(SREAD *s) {
       const char *rr = GS(delta, "reasoning");
       const char *co = GS(delta, "content");
       json_object *tcs = G(delta, "tool_calls");
-      if(rc && *rc) { bs(&s->reasoning_content, rc); sread_reasoning(s, rc); }
-      if(rr && *rr) {
-        bs(&s->reasoning, rr);
-        if(!(rc && *rc)) sread_reasoning(s, rr);
+      if(s->reasoning_state != REASON_DONE) {
+        if(rc && *rc) { bs(&s->reasoning_content, rc); sread_reasoning(s, rc); }
+        if(rr && *rr) {
+          bs(&s->reasoning, rr);
+          if(!(rc && *rc)) sread_reasoning(s, rr);
+        }
       }
       if(co && *co) sread_content(s, co);
       if(tcs && json_object_get_type(tcs) == json_type_array) sread_tool_calls(s, tcs);
@@ -462,8 +482,16 @@ static void sread_free(SREAD *s) {
   if(s->usage) json_object_put(s->usage);
 }
 
+typedef enum {
+  HDR_WAIT = 0, /* waiting for the response header line */
+  HDR_SSE,      /* header accepted: body is an SSE stream */
+  HDR_JSON,     /* header accepted: body is a plain JSON response */
+  HDR_BAD       /* header line invalid: fail without guessing */
+} HDR_STATE;
+
 json_object *hq_chat(const char *body, int *live) {
-  int f[2], st = 0, eof = 0, have_hdr = 0, is_sse = 0, status = 0, success = 0;
+  int f[2], st = 0, eof = 0, status = 0, success = 0;
+  HDR_STATE hstate = HDR_WAIT;
   pid_t k;
   BUF pend, rawbody;
   SREAD sr;
@@ -497,7 +525,7 @@ json_object *hq_chat(const char *body, int *live) {
       if(n > 0) ba(&pend, tmp, (size_t)n);
       else eof = 1;
     } else if(r < 0 && errno != EINTR) eof = 1;
-    if(!have_hdr) {
+    if(hstate == HDR_WAIT) {
       char *nl = pend.n ? memchr(pend.p, '\n', pend.n) : 0;
       if(nl) {
         size_t linelen = (size_t)(nl - pend.p);
@@ -509,25 +537,27 @@ json_object *hq_chat(const char *body, int *live) {
         pend.n -= consumed;
         pend.p[pend.n] = 0;
         if(hdr && json_object_get_type(hdr) == json_type_object) {
-          have_hdr = 1;
           status = GN(hdr, "status", 0);
           ctype = GS(hdr, "content_type");
           if(!ctype) ctype = "";
           success = status >= 200 && status < 300;
-          is_sse = success && strstr(ctype, "event-stream") != 0;
-          if(is_sse) {
+          if(success && strstr(ctype, "event-stream")) {
+            hstate = HDR_SSE;
             *live = 1;
             emit_type("stream_start");
-          }
-        } else if(hdr) {
-          json_object_put(hdr);
+          } else hstate = HDR_JSON;
+        } else {
+          if(hdr) json_object_put(hdr);
           hdr = 0;
+          hstate = HDR_BAD;
         }
       }
     }
-    if(have_hdr && pend.n) {
-      if(is_sse) { sread_feed(&sr, pend.p, pend.n); pend.n = 0; pend.p[0] = 0; }
-      else { ba(&rawbody, pend.p, pend.n); pend.n = 0; pend.p[0] = 0; }
+    if((hstate == HDR_SSE || hstate == HDR_JSON) && pend.n) {
+      if(hstate == HDR_SSE) sread_feed(&sr, pend.p, pend.n);
+      else ba(&rawbody, pend.p, pend.n);
+      pend.n = 0;
+      pend.p[0] = 0;
     }
   }
   if(IN) st = 1;
@@ -535,7 +565,7 @@ json_object *hq_chat(const char *body, int *live) {
   if(st == 1 || IN) kill(k, SIGKILL);
   waitpid(k, 0, 0);
   bfree(&pend);
-  if(have_hdr && is_sse) {
+  if(hstate == HDR_SSE) {
     if(!st && eof) {
       if(sr.in_line.n) sread_line(&sr);
       if(sr.event.n) sread_dispatch(&sr);
@@ -557,12 +587,12 @@ json_object *hq_chat(const char *body, int *live) {
     herr = GS(hdr, "error");
     if(!status && herr && *herr) status = 599;
     A(d, "status", N(status));
-    if(is_sse) {
-      if(sr.error[0]) {
+    if(hstate == HDR_SSE) {
+      if(sr.stream_state == STREAM_ERROR) {
         A(d, "success", B(0));
-        A(d, "error", S(sr.error));
+        A(d, "error", S(sr.error[0] ? sr.error : "stream error"));
         A(d, "content", S(""));
-      } else if(sr.saw_event) {
+      } else if(sr.stream_state == STREAM_EVENTS) {
         A(d, "success", B(1));
         A(d, "content", S(""));
         A(d, "parsed", sread_response(&sr));

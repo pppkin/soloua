@@ -190,6 +190,7 @@ static char *op_expand(json_object *a) {
 char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
   if(!ctx || !op) return 0;
   SOLOUA_CUR = ctx;
+  ctx->in = 0;
   json_object *a = 0;
   if(args_json && *args_json) {
     a = json_tokener_parse(args_json);
@@ -446,14 +447,15 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
     ret = ret_json(out);
   } else if(!strcmp(op, "shell")) {
     char *outp = 0;
-    int rc = 0, timed_out = 0, interrupted = 0;
+    int rc = 0;
+    SHELL_OUTCOME outcome = SHELL_OK;
     double wall = 0;
     s = GS(a, "command");
-    tool_run_shell(s ? s : "", TO > 0 ? (double)TO : 0, &outp, &rc, &timed_out, &wall, &interrupted);
+    tool_run_shell(s ? s : "", TO > 0 ? (double)TO : 0, &outp, &rc, &outcome, &wall);
     A(out, "output", S(outp ? outp : ""));
     A(out, "exit_code", N(rc));
-    A(out, "timed_out", B(timed_out));
-    A(out, "interrupted", B(interrupted));
+    A(out, "timed_out", B(outcome == SHELL_TIMED_OUT));
+    A(out, "interrupted", B(outcome == SHELL_INTERRUPTED));
     A(out, "timeout", N(TO));
     free(outp);
     ret = ret_json(out);

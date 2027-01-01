@@ -28,6 +28,13 @@ typedef struct {
   char *schema;
 } MTOOL;
 
+/* MCP server lifecycle states. */
+typedef enum {
+  MCP_STOPPED = 0, /* not started (or cleared) */
+  MCP_READY,       /* initialized and accepting calls */
+  MCP_FAILED       /* start or initialize failed; stays unavailable */
+} MCP_STATE;
+
 typedef struct {
   char *name;
   char *command;
@@ -41,7 +48,7 @@ typedef struct {
   int nenv;
   pid_t pid;
   int in_fd, out_fd;
-  int ready, failed;
+  MCP_STATE state;
   BUF rbuf;
   MTOOL *tools;
   int ntools;
@@ -137,7 +144,7 @@ static void parse_mcp_json(const char *path) {
       if((!cmd || !*cmd) && (!url || !*url)) continue;
       MSRV *s = msvr_find(name);
       if(s) {
-        if(s->pid > 0 || s->ready) continue;
+        if(s->state == MCP_READY || s->pid > 0) continue;
         msvr_clear(s);
       } else s = msvr_get();
       s->name = xstrdup(name);
@@ -505,8 +512,7 @@ static void stop_server(MSRV *s) {
 
 static void fail_server(MSRV *s, const char *msg) {
   fprintf(stderr, "soloua: mcp server \"%s\": %s\n", s->name, msg ? msg : "failed");
-  s->failed = 1;
-  s->ready = 0;
+  s->state = MCP_FAILED;
   stop_server(s);
 }
 
@@ -619,14 +625,14 @@ static int server_initialize(MSRV *s) {
 }
 
 static int start_server(MSRV *s) {
-  if(!s || s->failed) return 0;
-  if(s->ready) return 1;
+  if(!s || s->state == MCP_FAILED) return 0;
+  if(s->state == MCP_READY) return 1;
   if(s->url && *s->url) {
     s->in_fd = s->out_fd = -1;
     s->pid = 0;
-    s->ready = 1;
-    s->failed = 0;
-    return server_initialize(s);
+    int ok = server_initialize(s);
+    s->state = ok ? MCP_READY : MCP_FAILED;
+    return ok;
   }
   if(!s->command) return 0;
   int pin[2] = { -1, -1 }, pout[2] = { -1, -1 };
@@ -681,10 +687,10 @@ static int start_server(MSRV *s) {
   s->pid = pid;
   s->in_fd = pin[1];
   s->out_fd = pout[0];
-  s->ready = 1;
-  s->failed = 0;
   bg(&s->rbuf);
-  return server_initialize(s);
+  int ok = server_initialize(s);
+  s->state = ok ? MCP_READY : MCP_FAILED;
+  return ok;
 }
 
 void mcp_init(void) {
@@ -768,7 +774,7 @@ void mcp_call_tool(const char *name, json_object *args, TOOLRES *res) {
     res->is_error = 1;
     return;
   }
-  if(!s->ready && !start_server(s)) {
+  if(s->state != MCP_READY && !start_server(s)) {
     BUF b; bg(&b);
     bf(&b, "MCP server \"%s\" is unavailable", s->name);
     res->text = b.p ? b.p : xstrdup("MCP server unavailable");
@@ -855,7 +861,7 @@ json_object *mcp_list_info(void) {
     A(o, "name", S(s->name));
     A(o, "target", S(s->url ? s->url : (s->command ? s->command : "")));
     A(o, "tools", N(s->ntools));
-    A(o, "failed", B(s->failed ? 1 : 0));
+    A(o, "failed", B(s->state == MCP_FAILED ? 1 : 0));
     for(int j = 0; j < s->ntools; j++) {
       json_object *t = json_object_new_object();
       A(t, "name", S(s->tools[j].name));

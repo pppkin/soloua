@@ -75,10 +75,10 @@ void normalize_name(const char *s, char *out, size_t n) {
 
 void read_fd_until(int fd, BUF *b, double deadline, int *status) {
   char buf[65536];
-  *status = 0;
+  *status = READ_OK;
   for(;;) {
-    if(IN) { *status = 1; return; }
-    if(deadline > 0 && now_mono() >= deadline) { *status = 2; return; }
+    if(IN) { *status = READ_INTERRUPTED; return; }
+    if(deadline > 0 && now_mono() >= deadline) { *status = READ_TIMEOUT; return; }
     fd_set fs; FD_ZERO(&fs); FD_SET(fd, &fs);
     struct timeval tv = { 0, 100000 };
     int r = select(fd + 1, &fs, 0, 0, &tv);

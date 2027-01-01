@@ -110,8 +110,9 @@ All public functions are marked `SOLOUA_API` (default symbol visibility).
 - `soloua_send` runs one full user turn synchronously (provider request,
   streaming, tool calls, compaction, session saves) and returns `0` ok,
   `1` error, `130` interrupted. Events fire on the calling thread.
-- `soloua_cancel` sets the cancel flag read by a running turn. It is safe
-  from a signal handler or another thread.
+- `soloua_cancel` sets the cancel flag read by a running turn or operation. It
+  is safe from a signal handler or another thread. Each `soloua_send` and
+  `soloua_op` call starts with the flag cleared.
 - `soloua_op` runs a command-style operation and returns a malloc'd JSON
   object string (free with `soloua_free`). It never prints. Unknown ops
   return `{"error":"unknown op"}`.
@@ -182,7 +183,7 @@ lines, verbose blocks, truncation for display) belongs to the front end.
 | `api_key` | `set`? or clear | set, length |
 | `endpoint` | `set`? | endpoint |
 | `shell` | `command` | output, exit_code, timed_out, interrupted, timeout |
-| `model_ids` | `refresh`? | cached models array (completion) |
+| `model_ids` | `refresh`? | cached models array (completion; fetched lazily) |
 | `session_ids` | | session file ids (completion) |
 
 `config` returns preformatted text because `-C show/path/schema/init` is the

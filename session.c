@@ -650,7 +650,7 @@ int export_session(const char *path) {
   return rc == 0 ? 0 : -1;
 }
 
-/* Cached /models IDs, fetched for completion and refreshed on endpoint change. */
+/* Cached /models IDs, fetched lazily for completion and refreshed on endpoint change. */
 void free_models(void) {
   for(int i = 0; i < NMODELS; i++) free(MODELS[i]);
   free(MODELS);

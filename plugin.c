@@ -73,10 +73,12 @@ typedef struct {
   unsigned flags;
   unsigned timeout_ms;
   unsigned hooks;  /* bitmask */
-  char *error;     /* non-NULL when probing/loading failed */
-  int probed;
+  char *error;     /* probe/load error message when state is failed */
+  int state;       /* PLUGIN_UNPROBED / PLUGIN_READY / PLUGIN_FAILED */
   int disabled;    /* runtime-disabled via /plugins disable */
 } PLUGIN;
+
+enum { PLUGIN_UNPROBED = 0, PLUGIN_READY, PLUGIN_FAILED };
 
 static PLUGIN *PLUGINS = 0;
 static int NPLUGIN = 0, CPLUGIN = 0;
@@ -94,9 +96,18 @@ typedef struct { int fd; char *buf; size_t n, c; } LINER;
 static void liner_init(LINER *l, int fd) { l->fd = fd; l->buf = 0; l->n = l->c = 0; }
 static void liner_free(LINER *l) { free(l->buf); l->buf = 0; l->n = l->c = 0; }
 
-/* status: 0 ok, 1 eof, 2 timeout, 3 interrupted, 4 error/too large */
+/* Line reader / writer outcomes (shared by probe and hook workers). */
+typedef enum {
+  LINER_OK = 0,
+  LINER_EOF,
+  LINER_TIMEOUT,
+  LINER_INTERRUPTED,
+  LINER_ERROR
+} LINER_STATUS;
+
+/* Returns 0 when a line was read; otherwise -1 with *status set. */
 static int liner_read(LINER *l, BUF *out, double deadline, int check_in, int *status) {
-  *status = 0;
+  *status = LINER_OK;
   for(;;) {
     if(l->n) {
       char *nl = memchr(l->buf, '\n', l->n);
@@ -111,19 +122,19 @@ static int liner_read(LINER *l, BUF *out, double deadline, int check_in, int *st
         return 0;
       }
     }
-    if(l->n > MAX_LINE_BYTES) { *status = 4; return -1; }
+    if(l->n > MAX_LINE_BYTES) { *status = LINER_ERROR; return -1; }
     if(l->c - l->n < 4096) {
       size_t nc = l->c ? l->c * 2 : 8192;
       while(nc - l->n < 4096) nc *= 2;
       char *nb = realloc(l->buf, nc);
-      if(!nb) { *status = 4; return -1; }
+      if(!nb) { *status = LINER_ERROR; return -1; }
       l->buf = nb;
       l->c = nc;
     }
     int timeout_ms = -1;
     if(deadline > 0) {
       double rem = deadline - now_mono();
-      if(rem <= 0) { *status = 2; return -1; }
+      if(rem <= 0) { *status = LINER_TIMEOUT; return -1; }
       long ms = (long)(rem * 1000.0);
       if(ms < 1) ms = 1;
       if(ms > 2147483000L) ms = 2147483000L;
@@ -133,39 +144,40 @@ static int liner_read(LINER *l, BUF *out, double deadline, int check_in, int *st
     int pr = poll(&pf, 1, timeout_ms);
     if(pr < 0) {
       if(errno == EINTR) {
-        if(check_in && IN) { *status = 3; return -1; }
+        if(check_in && IN) { *status = LINER_INTERRUPTED; return -1; }
         continue;
       }
-      *status = 4;
+      *status = LINER_ERROR;
       return -1;
     }
     if(pr == 0) {
-      if(check_in && IN) { *status = 3; return -1; }
+      if(check_in && IN) { *status = LINER_INTERRUPTED; return -1; }
       *status = 2;
       return -1;
     }
-    if(pf.revents & (POLLERR | POLLNVAL)) { *status = 4; return -1; }
+    if(pf.revents & (POLLERR | POLLNVAL)) { *status = LINER_ERROR; return -1; }
     ssize_t r = read(l->fd, l->buf + l->n, l->c - l->n);
     if(r < 0) {
       if(errno == EINTR) continue;
       if(errno == EAGAIN || errno == EWOULDBLOCK) continue;
-      *status = 4;
+      *status = LINER_ERROR;
       return -1;
     }
-    if(r == 0) { *status = 1; return -1; }
+    if(r == 0) { *status = LINER_EOF; return -1; }
     l->n += (size_t)r;
   }
 }
 
-/* 0 ok, 1 interrupted, 2 timeout, 3 io error */
+typedef enum { IO_OK = 0, IO_INTERRUPTED, IO_TIMEOUT, IO_ERROR } IO_STATUS;
+
 static int write_all_deadline(int fd, const char *buf, size_t len, double deadline, int check_in) {
   size_t off = 0;
   while(off < len) {
-    if(check_in && IN) return 1;
+    if(check_in && IN) return IO_INTERRUPTED;
     int timeout_ms = -1;
     if(deadline > 0) {
       double rem = deadline - now_mono();
-      if(rem <= 0) return 2;
+      if(rem <= 0) return IO_TIMEOUT;
       long ms = (long)(rem * 1000.0);
       if(ms < 1) ms = 1;
       if(ms > 2147483000L) ms = 2147483000L;
@@ -175,28 +187,28 @@ static int write_all_deadline(int fd, const char *buf, size_t len, double deadli
     int pr = poll(&pf, 1, timeout_ms);
     if(pr < 0) {
       if(errno == EINTR) {
-        if(check_in && IN) return 1;
+        if(check_in && IN) return IO_INTERRUPTED;
         continue;
       }
-      return 3;
+      return IO_ERROR;
     }
-    if(pr == 0) return 2;
-    if(pf.revents & (POLLERR | POLLHUP | POLLNVAL)) return 3;
+    if(pr == 0) return IO_TIMEOUT;
+    if(pf.revents & (POLLERR | POLLHUP | POLLNVAL)) return IO_ERROR;
     ssize_t w = write(fd, buf + off, len - off);
     if(w < 0) {
       if(errno == EINTR) continue;
       if(errno == EAGAIN || errno == EWOULDBLOCK) continue;
-      return 3;
+      return IO_ERROR;
     }
-    if(w == 0) return 3;
+    if(w == 0) return IO_ERROR;
     off += (size_t)w;
   }
-  return 0;
+  return IO_OK;
 }
 
 static int send_json_line(int fd, json_object *o, double deadline, int check_in) {
   const char *js = o ? json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN) : 0;
-  if(!js) return 3;
+  if(!js) return IO_ERROR;
   BUF b; bg(&b);
   ba(&b, js, strlen(js));
   ba(&b, "\n", 1);
@@ -582,9 +594,9 @@ static int probe_collect(const char *path, double deadline, char **line_out, cha
   liner_free(&lin);
   if(lr != 0) {
     BUF err; bg(&err);
-    if(st == 2) bf(&err, "plugin probe timed out");
-    else if(st == 3) bf(&err, "plugin probe interrupted");
-    else if(st == 1) bf(&err, "plugin worker exited unexpectedly");
+    if(st == LINER_TIMEOUT) bf(&err, "plugin probe timed out");
+    else if(st == LINER_INTERRUPTED) bf(&err, "plugin probe interrupted");
+    else if(st == LINER_EOF) bf(&err, "plugin worker exited unexpectedly");
     else bf(&err, "plugin probe I/O error");
     *err_out = err.p;
     bfree(&line);
@@ -674,9 +686,9 @@ static int hook_answer_call(int fd, json_object *msg, double deadline, BUF *errm
   int sr = send_json_line(fd, resp, deadline, 1);
   json_object_put(resp);
   json_object_put(msg);
-  if(sr != 0) {
-    if(sr == 1) bs(errmsg, "hook interrupted");
-    else if(sr == 2) bs(errmsg, "hook timed out");
+  if(sr != IO_OK) {
+    if(sr == IO_INTERRUPTED) bs(errmsg, "hook interrupted");
+    else if(sr == IO_TIMEOUT) bs(errmsg, "hook timed out");
     else bs(errmsg, "plugin worker disconnected");
     return -1;
   }
@@ -716,9 +728,9 @@ static int hook_run_loop(LINER *lin, int fd, double deadline, json_object **deci
     int st = 0;
     int lr = liner_read(lin, &line, deadline, 1, &st);
     if(lr != 0) {
-      if(st == 2) bs(&errmsg, "hook timed out");
-      else if(st == 3) bs(&errmsg, "hook interrupted");
-      else if(st == 1) bs(&errmsg, "plugin worker exited unexpectedly");
+      if(st == LINER_TIMEOUT) bs(&errmsg, "hook timed out");
+      else if(st == LINER_INTERRUPTED) bs(&errmsg, "hook interrupted");
+      else if(st == LINER_EOF) bs(&errmsg, "plugin worker exited unexpectedly");
       else bs(&errmsg, "plugin worker I/O error");
       failed = 1;
       bfree(&line);
@@ -784,8 +796,8 @@ static int run_plugin_hook(const PLUGIN *p, const char *event, const char *ctx_j
   ba(&ctxline, "\n", 1);
   int wst = write_all_deadline(fd, ctxline.p, ctxline.n, deadline, 1);
   bfree(&ctxline);
-  if(wst == 1 || wst == 2) {
-    char *msg = xstrdup(wst == 1 ? "hook interrupted" : "hook timed out");
+  if(wst == IO_INTERRUPTED || wst == IO_TIMEOUT) {
+    char *msg = xstrdup(wst == IO_INTERRUPTED ? "hook interrupted" : "hook timed out");
     kill_worker(pid, fd);
     liner_free(&lin);
     *err_out = msg;
@@ -868,7 +880,7 @@ static void plugin_scan_dir(const char *dir) {
       PLUGINS[idx].desc = 0;
       PLUGINS[idx].error = 0;
       PLUGINS[idx].flags = PLUGINS[idx].timeout_ms = PLUGINS[idx].hooks = 0;
-      PLUGINS[idx].probed = 0;
+      PLUGINS[idx].state = PLUGIN_UNPROBED;
     } else {
       if(NPLUGIN == CPLUGIN) {
         CPLUGIN = CPLUGIN ? CPLUGIN * 2 : 8;
@@ -950,13 +962,13 @@ int plugin_reload(void) {
       p->flags = pr.flags;
       p->timeout_ms = pr.timeout_ms;
       p->hooks = pr.hooks;
-      p->probed = 1;
+      p->state = PLUGIN_READY;
       loaded++;
       pr.name = 0;
       pr.desc = 0;
     } else {
       p->error = err ? err : xstrdup("plugin load failed");
-      p->probed = 1;
+      p->state = PLUGIN_FAILED;
       fprintf(stderr, "soloua: plugin \"%s\": %s\n", p->name, p->error);
     }
   }
@@ -1018,7 +1030,7 @@ static void hook_error_report(const PLUGIN *p, const char *event, unsigned bit,
 }
 
 static int plugin_runs(const PLUGIN *p, unsigned bit) {
-  return p->probed && !p->error && !p->disabled && (p->hooks & bit);
+  return p->state == PLUGIN_READY && !p->disabled && (p->hooks & bit);
 }
 
 static int any_plugin_for(unsigned bit) {
@@ -1274,8 +1286,8 @@ json_object *plugin_list_info(void) {
     json_object *o = json_object_new_object();
     A(o, "name", S(p->name));
     A(o, "path", S(p->path ? p->path : ""));
-    if(p->error) {
-      A(o, "error", S(p->error));
+    if(p->state == PLUGIN_FAILED) {
+      A(o, "error", S(p->error ? p->error : "plugin load failed"));
       json_object_array_add(arr, o);
       continue;
     }

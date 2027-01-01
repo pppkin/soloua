@@ -33,9 +33,14 @@ static int R_TIMEOUT = 120;
 static int REASONING_COLOR = 2;
 static int TOOL_COLOR = 4;
 
-/* Per-request rendering state. */
-static int R_LIVE = 0, R_SENT_TEXT = 0, R_REASON_STARTED = 0, R_REASON_OPEN = 0;
-static char R_LAST_CHAR = 0;
+/* Per-request rendering state machine. */
+enum { RSN_NONE = 0, RSN_VERBOSE, RSN_COMPACT, RSN_DONE };
+static struct {
+  int live;       /* SSE stream started */
+  int text_line;  /* text_delta printed and no trailing newline yet */
+  char last_char;
+  int reason;     /* RSN_* */
+} R;
 
 #define ER (CLR ? "\r\e[K" : "")
 #define GRY "\e[90m"
@@ -365,6 +370,16 @@ static void print_tool_preview(const char *name, json_object *args) {
   fflush(stdout);
 }
 
+static void render_reason_end(void) {
+  if(R.reason == RSN_VERBOSE) {
+    printf("%s\n%s--- reasoning end ---%s\n\n", CLR ? OF : "", CLR ? GRY : "", CLR ? OF : "");
+    fflush(stdout);
+  } else if(R.reason == RSN_COMPACT && R.live) {
+    status_draw(1);
+  }
+  R.reason = RSN_DONE;
+}
+
 static void handle_event(void *ud, const char *ev) {
   (void)ud;
   json_object *o = ev && *ev ? json_tokener_parse(ev) : 0;
@@ -373,50 +388,50 @@ static void handle_event(void *ud, const char *ev) {
   type = GS(o, "type");
   if(!type) { json_object_put(o); return; }
   if(!strcmp(type, "request")) {
-    R_LIVE = 0; R_SENT_TEXT = 0; R_REASON_STARTED = 0; R_REASON_OPEN = 0;
+    memset(&R, 0, sizeof R);
     if(R_VERBOSE) {
       printf("%s%s...requesting...%s", CLR ? BLD : "", CLR ? GRY : "", CLR ? OF : "");
       fflush(stdout);
     }
   } else if(!strcmp(type, "stream_start")) {
-    R_LIVE = 1;
+    R.live = 1;
     if(R_VERBOSE) { printf("%s", ER); fflush(stdout); }
   } else if(!strcmp(type, "response_ready")) {
     if(R_VERBOSE && !GB(o, "live", 0)) { printf("%s", ER); fflush(stdout); }
   } else if(!strcmp(type, "reasoning")) {
     const char *t = GS(o, "text");
-    R_REASON_STARTED = 1;
-    if(R_VERBOSE) {
-      if(!R_REASON_OPEN) {
-        R_REASON_OPEN = 1;
+    if(R.reason == RSN_DONE) {
+      /* Reasoning was already closed; ignore late deltas. */
+    } else if(R_VERBOSE) {
+      if(R.reason != RSN_VERBOSE) {
+        R.reason = RSN_VERBOSE;
         printf("\n%s--- reasoning start ---%s\n%s", CLR ? GRY : "", CLR ? OF : "", CLR ? GRY : "");
         fflush(stdout);
       }
       printf("%s", t ? t : "");
       fflush(stdout);
-    } else status_add_reasoning(t ? t : "");
+    } else {
+      R.reason = RSN_COMPACT;
+      status_add_reasoning(t ? t : "");
+    }
   } else if(!strcmp(type, "reasoning_end")) {
-    if(R_VERBOSE) {
-      if(R_REASON_OPEN) {
-        printf("%s\n%s--- reasoning end ---%s\n\n", CLR ? OF : "", CLR ? GRY : "", CLR ? OF : "");
-        fflush(stdout);
-        R_REASON_OPEN = 0;
-      }
-    } else if(R_LIVE && R_REASON_STARTED) status_draw(1);
+    if(R.reason != RSN_DONE) render_reason_end();
   } else if(!strcmp(type, "text_delta")) {
     const char *t = GS(o, "text");
     if(!t || !*t) {
       /* empty delta */
     } else {
+      if(R.reason != RSN_DONE) render_reason_end();
       if(!R_VERBOSE) status_commit();
       printf("%s", t);
       fflush(stdout);
-      R_SENT_TEXT = 1;
-      R_LAST_CHAR = t[strlen(t) - 1];
+      R.text_line = 1;
+      R.last_char = t[strlen(t) - 1];
     }
   } else if(!strcmp(type, "text_end")) {
-    if(R_SENT_TEXT && R_LAST_CHAR != '\n') { putchar('\n'); fflush(stdout); }
-    R_SENT_TEXT = 0;
+    if(R.text_line && R.last_char != '\n') { putchar('\n'); fflush(stdout); }
+    R.text_line = 0;
+    R.last_char = 0;
   } else if(!strcmp(type, "text")) {
     const char *t = GS(o, "text");
     if(t && *t) {
@@ -764,6 +779,7 @@ static char *command_generator(const char *text, int state) {
 
 static char **MODEL_IDS = 0;
 static int NMODEL_IDS = 0;
+static int MODELS_FETCHED = 0;
 
 static char *model_generator(const char *text, int state) {
   static int idx;
@@ -771,7 +787,20 @@ static char *model_generator(const char *text, int state) {
   if(!state) {
     idx = 0;
     free_names(&MODEL_IDS, &NMODEL_IDS);
-    json_object *r = op_call("model_ids", 0);
+    /* Fetch model IDs on the first completion instead of at startup. */
+    json_object *r;
+    if(!MODELS_FETCHED) {
+      MODELS_FETCHED = 1;
+      json_object *a = json_object_new_object();
+      A(a, "refresh", B(1));
+      const char *js = json_object_to_json_string_ext(a, JSON_C_TO_STRING_PLAIN);
+      char *arg = xstrdup(js ? js : "{}");
+      json_object_put(a);
+      r = op_call("model_ids", arg);
+      free(arg);
+    } else {
+      r = op_call("model_ids", 0);
+    }
     json_object *arr = G(r, "models");
     if(arr && json_object_get_type(arr) == json_type_array && json_object_array_length(arr)) {
       size_t k = json_object_array_length(arr);
@@ -1459,14 +1488,6 @@ static void print_config_text(const char *action) {
 
 static void repl_loop(void) {
   char pb[64], *ln, *ac, *nx;
-  json_object *ra = json_object_new_object();
-  A(ra, "refresh", B(1));
-  const char *rjs = json_object_to_json_string_ext(ra, JSON_C_TO_STRING_PLAIN);
-  char *rarg = xstrdup(rjs ? rjs : "{}");
-  json_object_put(ra);
-  json_object *r = op_call("model_ids", rarg);
-  free(rarg);
-  json_object_put(r);
   while(!QUIT) {
     snprintf(pb, sizeof pb, "\001%s\002> \001%s\002", CLR ? BLD : "", CLR ? OF : "");
     STOP = 0;

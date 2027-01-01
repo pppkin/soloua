@@ -103,8 +103,13 @@ void tool_custom_load_layers(void);
 int tool_custom_count(void);
 int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out);
 void tool_free_collected(TOOL_DEF *defs, char **owned_params, int n);
+typedef enum {
+  SHELL_OK = 0,      /* ran to completion (rc holds the exit status) */
+  SHELL_TIMED_OUT,   /* deadline expired and the process group was killed */
+  SHELL_INTERRUPTED  /* Ctrl-C / cancel interrupted the command */
+} SHELL_OUTCOME;
 int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
-                   int *timed_out, double *wall, int *was_interrupted);
+                   SHELL_OUTCOME *outcome, double *wall);
 
 /* MCP client (mcp.c) */
 void mcp_init(void);

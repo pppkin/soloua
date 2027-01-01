@@ -554,13 +554,12 @@ static int env_name_sensitive(const char *entry) {
 }
 
 int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
-                   int *timed_out, double *wall, int *was_interrupted) {
+                   SHELL_OUTCOME *outcome, double *wall) {
   int f[2];
   pid_t k;
   BUF b; bg(&b);
   *out = 0; *rc = 1;
-  if(timed_out) *timed_out = 0;
-  if(was_interrupted) *was_interrupted = 0;
+  if(outcome) *outcome = SHELL_OK;
   if(wall) *wall = 0;
   double started = now_mono();
   if(pipe(f)) { *out = xstrdup(""); return -1; }
@@ -597,13 +596,13 @@ int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
   int st = 0;
   read_fd_until(f[0], &b, deadline, &st);
   close(f[0]);
-  if(st == 1) {
-    if(was_interrupted) *was_interrupted = 1;
+  if(st == READ_INTERRUPTED) {
+    if(outcome) *outcome = SHELL_INTERRUPTED;
     *rc = 130;
     kill(-k, SIGKILL);
     waitpid(k, 0, 0);
-  } else if(st == 2) {
-    if(timed_out) *timed_out = 1;
+  } else if(st == READ_TIMEOUT) {
+    if(outcome) *outcome = SHELL_TIMED_OUT;
     *rc = 124;
     struct timespec ts = { 0, 200000000 };
     kill(-k, SIGTERM);
@@ -1538,12 +1537,12 @@ static void tool_grep(json_object *args, TOOLRES *res) {
 /* bash tool                                                                 */
 
 static void bash_format_output(const char *raw, size_t raw_len, int *exit_code,
-                               int timed_out, int interrupted, double timeout_secs,
+                               SHELL_OUTCOME outcome, double timeout_secs,
                                double wall, TOOLRES *res) {
   const char *status = 0;
   char status_buf[256];
-  if(timed_out) { snprintf(status_buf, sizeof status_buf, "Command timed out after %g seconds", timeout_secs); status = status_buf; }
-  else if(interrupted) status = "Command interrupted";
+  if(outcome == SHELL_TIMED_OUT) { snprintf(status_buf, sizeof status_buf, "Command timed out after %g seconds", timeout_secs); status = status_buf; }
+  else if(outcome == SHELL_INTERRUPTED) status = "Command interrupted";
   else if(*exit_code != 0) { snprintf(status_buf, sizeof status_buf, "Command exited with code %d", *exit_code); status = status_buf; }
 
   TRUNC tr;
@@ -1570,14 +1569,14 @@ static void bash_format_output(const char *raw, size_t raw_len, int *exit_code,
     ba(&text, raw, raw_len);
   } else if(!status) {
     bs(&text, "(no output)");
-  } else if(!timed_out && !interrupted) {
+  } else if(outcome == SHELL_OK) {
     bs(&text, "(no output)");
   }
   if(status) {
     add_gap(&text);
     bs(&text, status);
   }
-  if(timed_out || interrupted) {
+  if(outcome == SHELL_TIMED_OUT || outcome == SHELL_INTERRUPTED) {
     /* pi throws on timeout/interruption, so codemode sees an error and no structured value. */
     res->is_error = 1;
     res->text = text.p ? text.p : xstrdup("");
@@ -1640,10 +1639,10 @@ static void tool_bash(json_object *args, TOOLRES *res, double deadline) {
     }
     if(timeout_secs <= 0 || rem < timeout_secs) timeout_secs = rem;
   }
-  char *out = 0; int rc = 1, timed_out = 0, interrupted = 0; double wall = 0;
-  tool_run_shell(cmd, timeout_secs, &out, &rc, &timed_out, &wall, &interrupted);
+  char *out = 0; int rc = 1; SHELL_OUTCOME outcome = SHELL_OK; double wall = 0;
+  tool_run_shell(cmd, timeout_secs, &out, &rc, &outcome, &wall);
   size_t olen = out ? strlen(out) : 0;
-  bash_format_output(out ? out : "", olen, &rc, timed_out, interrupted, timeout_secs, wall, res);
+  bash_format_output(out ? out : "", olen, &rc, outcome, timeout_secs, wall, res);
   free(out);
 }
 

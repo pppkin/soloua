@@ -125,6 +125,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def do_GET(self):
+        paths = getattr(self.server, "get_paths", None)
+        if paths is not None:
+            paths.append(self.path)
         if self.path.endswith("/models"):
             if self.server.models_status != 200:
                 self._send(self.server.models_status, {"error": self.server.models_error})
@@ -136,6 +139,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(n) if n else b""
+        if getattr(self.server, "post_delay", 0):
+            time.sleep(self.server.post_delay)
         if self.server.post_status != 200:
             self._send(self.server.post_status, {"error": self.server.post_error})
             return
@@ -152,20 +157,24 @@ class Handler(BaseHTTPRequestHandler):
         else:
             msg = {"role": "assistant", "content": "done"}
         usage = self.server.usage or {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-        if obj.get("stream") is True and not self.server.force_json:
-            self._sse(msg, usage)
-            return
-        self._send(200, {
-            "id": "mock-response",
-            "model": "mock/model",
-            "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
-            "usage": usage,
-        })
+        try:
+            if obj.get("stream") is True and not self.server.force_json:
+                self._sse(msg, usage)
+                return
+            self._send(200, {
+                "id": "mock-response",
+                "model": "mock/model",
+                "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                "usage": usage,
+            })
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the client was interrupted before the response arrived
 
 
 class Server:
     def __init__(self, responses=None, models=None, models_status=200, models_error="models unavailable",
-                 post_status=200, post_error="chat unavailable", force_json=False, usage=None):
+                 post_status=200, post_error="chat unavailable", force_json=False, usage=None,
+                 post_delay=0):
         self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.usage = usage
         self.httpd.responses = responses or []
@@ -175,8 +184,10 @@ class Server:
         self.httpd.post_status = post_status
         self.httpd.post_error = post_error
         self.httpd.force_json = force_json
+        self.httpd.post_delay = post_delay
         self.httpd.requests = []
         self.httpd.post_headers = []
+        self.httpd.get_paths = []
         self.httpd.index = 0
         self.thread = threading.Thread(target=lambda: self.httpd.serve_forever(poll_interval=0.02), daemon=True)
         self.thread.start()
@@ -192,6 +203,10 @@ class Server:
     @property
     def post_headers(self):
         return self.httpd.post_headers
+
+    @property
+    def get_paths(self):
+        return self.httpd.get_paths
 
     def close(self):
         self.httpd.shutdown()
@@ -484,6 +499,64 @@ def test_streaming_and_fallback():
                            capture_output=True, text=True, timeout=20)
         check(p.returncode == 1, "stream error exits 1", str(p.returncode))
         contains(p.stdout, "upstream exploded", "stream error event is surfaced")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_stream_parser_state_edges():
+    # A stream that emits reasoning after content or events after [DONE] must
+    # stay in a well-defined state: late reasoning and trailing events are ignored.
+    class LateChunks(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(n)
+            chunks = [
+                {"role": "assistant"},
+                {"content": "answer"},
+                {"reasoning_content": "late reasoning"},
+                {"content": "after reasoning"},
+            ]
+            body = b""
+            for delta in chunks:
+                obj = {"id": "mock-stream", "object": "chat.completion.chunk",
+                       "model": "mock/model", "choices": [{"index": 0, "delta": delta}]}
+                body += ("data: " + json.dumps(obj) + "\n\n").encode()
+            body += b"data: [DONE]\n\n"
+            tail = {"id": "mock-stream", "object": "chat.completion.chunk",
+                    "model": "mock/model", "choices": [{"index": 0, "delta": {"content": "after done"}}]}
+            body += ("data: " + json.dumps(tail) + "\n\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = HTTPServer(("127.0.0.1", 0), LateChunks)
+    port = httpd.server_address[1]
+    threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.02), daemon=True).start()
+    scratch = tempfile.mkdtemp(prefix="soloua-test-tmp-")
+    TMP_ROOTS.append(scratch)
+    env = os.environ.copy()
+    env.update({"SOLOUA_ENDPOINT": f"http://127.0.0.1:{port}/api", "SOLOUA_API_KEY": "test",
+                "NO_COLOR": "1", "SOLOUA_TMPDIR": scratch,
+                "SOLOUA_CONFIG": os.path.join(scratch, "no-such-config")})
+    wd = make_workdir()
+    try:
+        p = subprocess.run([BIN, "-p", "go"], cwd=wd, env=env,
+                           capture_output=True, text=True, timeout=20)
+        check(p.returncode == 0, "stream state edges exit 0", p.stderr)
+        contains(p.stdout, "answer", "content before late reasoning is printed")
+        contains(p.stdout, "after reasoning", "content deltas continue after reasoning closes")
+        check("late reasoning" not in p.stdout, "reasoning after content is ignored", p.stdout)
+        check("after done" not in p.stdout, "events after [DONE] are ignored", p.stdout)
+        sess = json.load(open(os.path.join(wd, ".soloua_sess.json")))
+        assistant = [m for m in sess["messages"] if m.get("role") == "assistant"]
+        check(assistant and assistant[-1].get("content") == "answerafter reasoning",
+              "late reasoning is not merged into the assistant message", str(assistant)[:300])
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -1009,6 +1082,23 @@ def test_model_arg_completion():
     srv2.close()
     contains(r2["out"], "mock/alpha", "Tab lists model candidates", r2["out"][:700])
     contains(r2["out"], "mock/beta", "Tab lists all model candidates", r2["out"][:700])
+
+
+def test_startup_skips_models_fetch():
+    srv = Server([], models=[{"id": "mock/one"}])
+    r = run_pty(b"/quit\n", server=srv)
+    srv.close()
+    check(r["rc"] == 0, "REPL starts without fetching models", str(r["rc"]))
+    check(not any(p.endswith("/models") for p in srv.get_paths),
+          "REPL startup sends no /models request", str(srv.get_paths))
+    srv2 = Server([], models=[{"id": "mock/alpha"}, {"id": "mock/beta"}])
+    r2 = run_pty(b"/model mock/a\t\n/model mock/b\t\n/quit\n", server=srv2)
+    srv2.close()
+    check(r2["rc"] == 0, "model completion still works", str(r2["rc"]))
+    hits = [p for p in srv2.get_paths if p.endswith("/models")]
+    check(len(hits) == 1, "first completion fetches /models once then reuses cache",
+          str(srv2.get_paths))
+    contains(r2["out"], "model = mock/beta", "completion cached ids are usable", r2["out"][:500])
 
 
 def test_command_arg_completion():
@@ -2889,6 +2979,64 @@ def test_interrupts():
     contains(out, "Command interrupted", "Ctrl-C interrupts bash tool")
 
 
+def test_interrupt_does_not_stick_to_later_ops():
+    # Ctrl-C during a provider request must not cancel the next !cmd operation.
+    srv = Server([{"role": "assistant", "content": "done"}], post_delay=2.0)
+    d = make_workdir()
+    scratch = tempfile.mkdtemp(prefix="soloua-test-tmp-")
+    TMP_ROOTS.append(scratch)
+    e = os.environ.copy()
+    e.update({"NO_COLOR": "1", "SOLOUA_TMPDIR": scratch,
+              "SOLOUA_CONFIG": os.path.join(scratch, "no-such-config"),
+              "SOLOUA_ENDPOINT": f"http://127.0.0.1:{srv.port}/api",
+              "SOLOUA_API_KEY": "test", "TERM": "xterm"})
+    master, slave = pty.openpty()
+    p = subprocess.Popen([BIN], cwd=d, env=e, stdin=slave, stdout=slave, stderr=slave,
+                         close_fds=True)
+    os.close(slave)
+    out = b""
+
+    def drain(until=None, timeout=3.0):
+        nonlocal out
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+            if until and until in out:
+                return True
+        return False
+
+    check(drain(b"> ", 3.0), "repl prompt appears", out[-200:])
+    os.write(master, b"go\n")
+    time.sleep(0.4)  # the turn is waiting on the slow provider response
+    os.kill(p.pid, signal.SIGINT)
+    time.sleep(0.4)  # abort the request and return to the prompt
+    os.write(master, b"!echo recovered-ok\n")
+    drain(b"exit 0", 3.0)
+    os.write(master, b"/quit\n")
+    deadline = time.time() + 3
+    while p.poll() is None and time.time() < deadline:
+        drain(timeout=0.2)
+    drain(timeout=0.3)
+    if p.poll() is None:
+        p.kill()
+    p.wait()
+    os.close(master)
+    srv.close()
+    text = out.decode(errors="replace")
+    check("interrupted" in text, "Ctrl-C during a request reports interrupted", text[-400:])
+    check(text.count("recovered-ok") >= 2,
+          "!cmd runs after an interrupted turn", text[-400:])
+    check("[exit 0]" in text, "!cmd after an interrupted turn exits 0", text[-400:])
+
+
 
 def build_test_plugin(out_path, source, defines=None):
     # Compile a small C plugin against soloua_plugin.h.
@@ -4104,6 +4252,7 @@ def main():
     tests = [
         test_schemas_and_provider,
         test_streaming_and_fallback,
+        test_stream_parser_state_edges,
         test_client_identity_headers,
         test_startup_does_not_auto_resume,
         test_empty_sessions_not_archived_or_listed,
@@ -4119,6 +4268,7 @@ def main():
         test_model_and_reasoning_commands,
         test_repl_command_completion,
         test_model_arg_completion,
+        test_startup_skips_models_fetch,
         test_command_arg_completion,
         test_session_name_and_no_generic_params,
         test_context_agents_and_custom_commands,
@@ -4177,6 +4327,7 @@ def main():
         test_malformed_tool_call_shapes,
         test_config_and_runtime_error_edges,
         test_interrupts,
+        test_interrupt_does_not_stick_to_later_ops,
         test_library_public_boundary,
         test_build_configuration,
     ]

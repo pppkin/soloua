@@ -64,11 +64,18 @@ typedef struct {
   int ndefs;
 } CM;
 
+/* Outcome of one forked sandbox run. */
+typedef enum {
+  SB_PENDING = 0, /* worker not finished yet */
+  SB_OK,          /* script completed */
+  SB_FAILED,      /* script or sandbox error */
+  SB_TIMED_OUT,   /* deadline expired */
+  SB_INTERRUPTED  /* cancelled by Ctrl-C / soloua_cancel */
+} SB_OUTCOME;
+
 /* Parent-side collected result of one forked sandbox run. */
 typedef struct {
-  int ok;
-  int timed_out;
-  int interrupted;
+  SB_OUTCOME outcome;
   char *error;
   OUT_ITEM *items;
   size_t nitems, cap_items;
@@ -130,21 +137,29 @@ static int ipc_extract_line(BUF *acc, char **line) {
   return 1;
 }
 
-/* status: 0 line, 1 EOF, 2 deadline, 3 interrupted, 4 error */
+typedef enum {
+  IPC_LINE = 0,
+  IPC_EOF,
+  IPC_TIMEOUT,
+  IPC_INTERRUPTED,
+  IPC_ERROR
+} IPC_STATUS;
+
+/* Returns 0 when a line was read; otherwise -1 with *status set. */
 static int ipc_read_line(int fd, BUF *acc, char **line, double deadline,
                          int check_signal, int *status) {
   *line = 0;
-  *status = 0;
+  *status = IPC_LINE;
   if(ipc_extract_line(acc, line)) return 0;
   char tmp[65536];
   for(;;) {
-    if(check_signal && IN) { *status = 3; return -1; }
+    if(check_signal && IN) { *status = IPC_INTERRUPTED; return -1; }
     double wait = 0.1;
     int timed = 0;
     if(deadline > 0) {
       timed = 1;
       double rem = deadline - now_mono();
-      if(rem <= 0) { *status = 2; return -1; }
+      if(rem <= 0) { *status = IPC_TIMEOUT; return -1; }
       if(rem < wait) wait = rem;
     }
     fd_set rfds;
@@ -157,19 +172,19 @@ static int ipc_read_line(int fd, BUF *acc, char **line, double deadline,
     int sr = select(fd + 1, &rfds, 0, 0, (timed || check_signal) ? &tv : 0);
     if(sr < 0) {
       if(errno == EINTR) continue;
-      *status = 4;
+      *status = IPC_ERROR;
       return -1;
     }
     if(sr == 0) continue;
     ssize_t n = read(fd, tmp, sizeof tmp);
     if(n < 0) {
       if(errno == EINTR) continue;
-      *status = 4;
+      *status = IPC_ERROR;
       return -1;
     }
     if(n == 0) {
       if(ipc_extract_line(acc, line)) return 0;
-      *status = 1;
+      *status = IPC_EOF;
       return -1;
     }
     ba(acc, tmp, (size_t)n);
@@ -1355,18 +1370,18 @@ static void append_error_and_summary(BUF *out, const SB_RESULT *sb, const char *
 }
 
 static char *sb_error_text(const SB_RESULT *sb) {
-  if(sb->timed_out) {
+  if(sb->outcome == SB_TIMED_OUT) {
     BUF b; bg(&b);
     bf(&b, "Script timed out: %s", sb->error && *sb->error ? sb->error : "Execution timed out");
     return b.p ? b.p : xstrdup("Script timed out");
   }
-  if(sb->interrupted) return xstrdup("Script aborted: Interrupted");
+  if(sb->outcome == SB_INTERRUPTED) return xstrdup("Script aborted: Interrupted");
   return xstrdup(sb->error && *sb->error ? sb->error : "unknown error");
 }
 
 static void build_sandbox_body(SB_RESULT *sb, int numbered, int no_output_placeholder, BUF *body) {
   build_body(sb, numbered, body);
-  if(!sb->ok) {
+  if(sb->outcome != SB_OK) {
     char *et = sb_error_text(sb);
     append_error_and_summary(body, sb, et, 1);
     free(et);
@@ -1403,8 +1418,7 @@ static void truncate_combined(const char *combined, size_t len, int max_tokens, 
 }
 
 static void set_timeout_error(SB_RESULT *sb, int timeout_ms) {
-  sb->ok = 0;
-  sb->timed_out = 1;
+  sb->outcome = SB_TIMED_OUT;
   free(sb->error);
   BUF b; bg(&b);
   if(timeout_ms > 0) bf(&b, "Execution timed out after %d ms", timeout_ms);
@@ -1422,7 +1436,7 @@ static int sandbox_prepare(const char *code_input, double caller_deadline, doubl
   int max_tokens = DEFAULT_MAX_OUTPUT_TOKENS, timeout_ms = 0;
   char *perr = 0;
   if(parse_source(code_input, &code, &max_tokens, &timeout_ms, &perr) != 0) {
-    sb->ok = 0;
+    sb->outcome = SB_FAILED;
     sb->error = perr ? perr : xstrdup("invalid source");
     sb->max_tokens = max_tokens;
     sb->wall = now_mono() - started;
@@ -1453,13 +1467,13 @@ static int sandbox_handle_call(SB_RESULT *sb, json_object *msg, double deadline,
   } else json_object_get(a);
   int id = GN(msg, "id", 0);
   if(IN) {
-    sb->interrupted = 1;
+    sb->outcome = SB_INTERRUPTED;
     json_object_put(a);
     json_object_put(msg);
     return 1;
   }
   if(deadline > 0 && now_mono() >= deadline) {
-    sb->timed_out = 1;
+    sb->outcome = SB_TIMED_OUT;
     json_object_put(a);
     json_object_put(msg);
     return 1;
@@ -1477,7 +1491,7 @@ static int sandbox_handle_call(SB_RESULT *sb, json_object *msg, double deadline,
     }
   }
   if(deadline > 0 && now_mono() >= deadline) {
-    sb->timed_out = 1;
+    sb->outcome = SB_TIMED_OUT;
     toolres_free(&res);
     json_object_put(a);
     json_object_put(msg);
@@ -1513,11 +1527,13 @@ static void sandbox_session(SB_RESULT *sb, pid_t pid, int to_child, int from_chi
     char *line = 0;
     int rstatus = 0;
     if(ipc_read_line(from_child, &inbuf, &line, deadline, 1, &rstatus) != 0) {
-      if(rstatus == 2) sb->timed_out = 1;
-      else if(rstatus == 3) sb->interrupted = 1;
-      else if(rstatus == 1) {
+      if(rstatus == IPC_TIMEOUT) sb->outcome = SB_TIMED_OUT;
+      else if(rstatus == IPC_INTERRUPTED) sb->outcome = SB_INTERRUPTED;
+      else if(rstatus == IPC_EOF) {
+        sb->outcome = SB_FAILED;
         if(!sb->error) sb->error = xstrdup("sandbox worker exited before returning a result");
       } else {
+        sb->outcome = SB_FAILED;
         if(!sb->error) sb->error = xstrdup("sandbox IPC error");
       }
       break;
@@ -1545,13 +1561,14 @@ static void sandbox_session(SB_RESULT *sb, pid_t pid, int to_child, int from_chi
       if(sandbox_handle_call(sb, msg, deadline, to_child)) break;
       continue;
     } else if(!strcmp(t, "done")) {
-      sb->ok = GB(msg, "ok", 0);
-      if(!sb->ok) {
-        const char *e = GS(msg, "error");
-        sb->error = xstrdup(e && *e ? e : "unknown error");
-      } else {
+      if(GB(msg, "ok", 0)) {
+        sb->outcome = SB_OK;
         json_object *st = G(msg, "store");
         if(st && json_object_get_type(st) == json_type_object) sb->store = json_object_get(st);
+      } else {
+        sb->outcome = SB_FAILED;
+        const char *e = GS(msg, "error");
+        sb->error = xstrdup(e && *e ? e : "unknown error");
       }
       done_received = 1;
       json_object_put(msg);
@@ -1566,17 +1583,16 @@ static void sandbox_session(SB_RESULT *sb, pid_t pid, int to_child, int from_chi
   close(to_child);
   close(from_child);
   sb->wall = now_mono() - started;
-  if(sb->timed_out) {
+  if(sb->outcome == SB_TIMED_OUT) {
     set_timeout_error(sb, timeout_ms);
-  } else if(sb->interrupted) {
-    sb->ok = 0;
+  } else if(sb->outcome == SB_INTERRUPTED) {
     free(sb->error);
     sb->error = xstrdup("Interrupted");
   } else if(!done_received) {
-    sb->ok = 0;
+    sb->outcome = SB_FAILED;
     if(!sb->error) sb->error = xstrdup("sandbox worker exited before returning a result");
   }
-  if(sb->ok && allow_store && sb->store && SSN) {
+  if(sb->outcome == SB_OK && allow_store && sb->store && SSN) {
     A(SSN, "codemode_store", json_object_get(sb->store));
   }
 }
@@ -1620,7 +1636,7 @@ static int run_sandbox(const char *code_input, json_object *args, const char *ch
   close(c2p[1]);
   (void)setpgid(pid, pid);
   sandbox_session(sb, pid, p2c[1], c2p[0], deadline, timeout_ms, allow_store, started);
-  return sb->ok ? 0 : -1;
+  return sb->outcome == SB_OK ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1644,10 +1660,10 @@ int run_codemode_tool(json_object *args, TOOLRES *res) {
   truncate_combined(body.p ? body.p : "", body.n, sb.max_tokens, &truncated);
   double wall = now_mono() - started;
   BUF result; bg(&result);
-  bf(&result, "%s\nWall time %.1f seconds\nOutput:\n", sb.ok ? "Script completed" : "Script failed", wall);
+  bf(&result, "%s\nWall time %.1f seconds\nOutput:\n", sb.outcome == SB_OK ? "Script completed" : "Script failed", wall);
   if(truncated.n) ba(&result, truncated.p, truncated.n);
   res->text = result.p ? result.p : xstrdup("");
-  res->is_error = sb.ok ? 0 : 1;
+  res->is_error = sb.outcome == SB_OK ? 0 : 1;
   if(sb.images) { res->images = sb.images; sb.images = 0; }
   bfree(&truncated);
   bfree(&body);
@@ -1684,7 +1700,7 @@ int run_custom_tool(json_object *def, json_object *args, TOOLRES *res, double de
   truncate_combined(body.p ? body.p : "", body.n, sb.max_tokens, &truncated);
   res->text = truncated.p ? truncated.p : xstrdup("");
   truncated.p = 0;
-  res->is_error = sb.ok ? 0 : 1;
+  res->is_error = sb.outcome == SB_OK ? 0 : 1;
   if(sb.images) { res->images = sb.images; sb.images = 0; }
   bfree(&truncated);
   bfree(&body);
