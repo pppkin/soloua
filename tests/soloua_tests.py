@@ -2063,6 +2063,26 @@ def test_compaction_can_cut_all_recent_messages():
           "huge tool output is not resent raw after compaction")
 
 
+def test_compaction_keeps_latest_user_prompt():
+    # A prompt larger than the tail budget but inside the context window must
+    # reach the model in full, not as a short excerpt in the summary.
+    prompt = "P" * 260000
+    srv = Server([{"role": "assistant", "content": "first reply"},
+                  {"role": "assistant", "content": "second reply"}])
+    r = run(None, args=[], server=srv, input_text="hello\n" + prompt + "\n/quit\n",
+            env={"SOLOUA_CONTEXT_WINDOW": "70000", "SOLOUA_RESERVE_TOKENS": "0",
+                 "SOLOUA_CUT_AT": "0.4"}, timeout=40)
+    srv.close()
+    msgs = last_request_messages(r)
+    roles = [m.get("role") for m in msgs]
+    check(roles == ["system", "user", "assistant", "user"],
+          "the request around a huge prompt is not compacted away", str(roles))
+    check(msgs[-1].get("content") == prompt, "the newest user prompt is sent in full",
+          str(msgs[-1].get("content", ""))[:80])
+    check("compaction" not in session(r), "compaction that would cut the prompt is refused",
+          str(session(r).get("compaction"))[:200])
+
+
 def test_read_edges():
     files = {
         "lines.txt": "".join(f"L{i}\n" for i in range(1, 2101)),
@@ -4788,6 +4808,7 @@ def main():
         test_context_config_and_api,
         test_compaction_and_recall,
         test_compaction_shrinks_below_band,
+        test_compaction_keeps_latest_user_prompt,
         test_compaction_can_cut_all_recent_messages,
         test_compaction_marks_failed_actions,
         test_compaction_stable_prefix_across_cuts,

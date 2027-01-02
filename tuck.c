@@ -946,6 +946,17 @@ int tuck_compact(int force) {
   }
 
   size_t boundary = choose_boundary(ms, len, prev_fi, room);
+  /* boundary == len cuts every recent message. That is right for a huge tool
+     block, but when the newest message is the user prompt itself, keep it:
+     the model has to see what the user just asked, not a clipped excerpt. */
+  size_t keep_user = 0;
+  if(boundary >= len) {
+    size_t last_user = last_user_index(ms, len);
+    if(last_user > 1 && last_user == len - 1) {
+      boundary = last_user;
+      keep_user = last_user;
+    }
+  }
   if(boundary <= 1) return 0;
 
   long mandatory = 0;
@@ -987,6 +998,7 @@ int tuck_compact(int force) {
     }
     free(cand);
     free(stable); stable = 0;
+    if(keep_user && chosen >= keep_user) break; /* the prompt stays in the tail */
     size_t nb = next_boundary(ms, chosen + 1, len);
     if(nb <= chosen || chosen >= len) break;
     chosen = nb;
