@@ -31,9 +31,6 @@
 #define CFG_FILE (SOLOUA_CUR->cfg_file)
 #define CFG_FILE_LOADED (SOLOUA_CUR->cfg_file_loaded)
 #define CFG_FILE_ARG (SOLOUA_CUR->cfg_file_arg)
-#define CFG_SET_MODEL (SOLOUA_CUR->cfg_set_model)
-#define CFG_SET_TEMP (SOLOUA_CUR->cfg_set_temp)
-#define CFG_SET_REASON (SOLOUA_CUR->cfg_set_reason)
 #define UCMDS (SOLOUA_CUR->ucmds)
 #define NUCMD (SOLOUA_CUR->nucmd)
 #define CUCMD (SOLOUA_CUR->cucmd)
@@ -70,6 +67,9 @@ enum {
   CFG_SRC_SESSION,
   CFG_SRC_RUNTIME
 };
+
+/* The source table in soloua_ctx must hold every CFG_KEY. */
+typedef char cfg_src_size_check[CFG_COUNT <= (int)sizeof(((soloua_ctx *)0)->cfg_src) ? 1 : -1];
 
 /* Shared helpers (engine.c) */
 void emit_text(const char *type, const char *text);

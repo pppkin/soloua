@@ -158,7 +158,7 @@ static char *config_file_path(void) {
   return p ? p : config_home_file();
 }
 
-static int apply_text_setting(const CFG_DEF *def, int source, const char *where, const char *val) {
+static int apply_text_setting(const CFG_DEF *def, const char *where, const char *val) {
   int changed = 0;
   switch(def->id) {
     case CK_ENDPOINT:
@@ -168,10 +168,10 @@ static int apply_text_setting(const CFG_DEF *def, int source, const char *where,
       if(*val) { setstr(&KEY, val); changed = 1; }
       break;
     case CK_MODEL:
-      if(*val) { setstr(&MOD, val); if(source != CFG_SRC_DEFAULT) CFG_SET_MODEL = 1; changed = 1; }
+      if(*val) { setstr(&MOD, val); changed = 1; }
       break;
     case CK_REASONING:
-      if(*val) { setstr(&RSN, val); if(source != CFG_SRC_DEFAULT) CFG_SET_REASON = 1; changed = 1; }
+      if(*val) { setstr(&RSN, val); changed = 1; }
       break;
     case CK_SYSTEM_PROMPT:
       if(*val) { setstr(&SYS, val); changed = 1; }
@@ -202,7 +202,7 @@ static int apply_text_setting(const CFG_DEF *def, int source, const char *where,
   return changed;
 }
 
-static int apply_numeric_setting(const CFG_DEF *def, int source, const char *where, const char *val) {
+static int apply_numeric_setting(const CFG_DEF *def, const char *where, const char *val) {
   int changed = 0;
   switch(def->id) {
     case CK_TEMPERATURE: {
@@ -212,7 +212,6 @@ static int apply_numeric_setting(const CFG_DEF *def, int source, const char *whe
         break;
       }
       TEMP = d;
-      if(source != CFG_SRC_DEFAULT) CFG_SET_TEMP = 1;
       changed = 1;
       break;
     }
@@ -308,8 +307,8 @@ static void apply_setting(int source, const char *where, const char *key, const 
     return;
   }
   if(!*val && def->id != CK_SESSION_HEADER) return;
-  int changed = apply_text_setting(def, source, where, val);
-  if(!changed) changed = apply_numeric_setting(def, source, where, val);
+  int changed = apply_text_setting(def, where, val);
+  if(!changed) changed = apply_numeric_setting(def, where, val);
   if(changed) CFG_SRC[def->id] = (unsigned char)source;
 }
 

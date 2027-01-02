@@ -164,13 +164,14 @@ typedef struct {
 } START_OVERRIDES;
 
 static void overrides_capture(START_OVERRIDES *ov) {
-  ov->model = CFG_SET_MODEL ? xstrdup(MOD) : 0;
-  ov->reason = CFG_SET_REASON ? xstrdup(RSN) : 0;
-  ov->has_temp = CFG_SET_TEMP;
-  ov->temp = TEMP;
+  /* CFG_SRC says which keys came from config or env rather than defaults. */
   ov->model_src = CFG_SRC[CK_MODEL];
   ov->reason_src = CFG_SRC[CK_REASONING];
   ov->temp_src = CFG_SRC[CK_TEMPERATURE];
+  ov->model = ov->model_src != CFG_SRC_DEFAULT ? xstrdup(MOD) : 0;
+  ov->reason = ov->reason_src != CFG_SRC_DEFAULT ? xstrdup(RSN) : 0;
+  ov->has_temp = ov->temp_src != CFG_SRC_DEFAULT;
+  ov->temp = TEMP;
 }
 
 static void overrides_apply(START_OVERRIDES *ov) {

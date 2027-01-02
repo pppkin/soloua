@@ -23,11 +23,10 @@ struct soloua_ctx {
   int to;
   double temp;
   int stream, verbose, no_color, reasoning_color, tool_color;
-  unsigned char cfg_src[24]; /* CFG_COUNT in engine.h */
+  unsigned char cfg_src[24]; /* one byte per CFG_KEY (engine.h) */
   char *cfg_file;
   int cfg_file_loaded;
   char *cfg_file_arg;
-  int cfg_set_model, cfg_set_temp, cfg_set_reason;
   long cfg_context_window, cfg_reserve_tokens;
   double cfg_cut_at;
   char *workspace;
