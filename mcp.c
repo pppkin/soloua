@@ -716,6 +716,24 @@ void mcp_init(void) {
   for(int i = 0; i < NSRV; i++) start_server(&SRVS[i]);
 }
 
+/* Forked children inherit the parent's live server connections. Drop the
+   child's copies without signalling the server processes (they belong to the
+   parent), so the child can start private servers with mcp_init(). */
+void mcp_detach(void) {
+  for(int i = 0; i < NSRV; i++) {
+    MSRV *s = &SRVS[i];
+    if(s->in_fd >= 0) close(s->in_fd);
+    if(s->out_fd >= 0) close(s->out_fd);
+    s->pid = 0;
+    msvr_clear(s);
+  }
+  free(SRVS);
+  SRVS = 0;
+  NSRV = CSRV = 0;
+  MCP_STARTED = 0;
+  RPC_ID = 0;
+}
+
 void mcp_shutdown(void) {
   if(!MCP_STARTED) return;
   MCP_STARTED = 0;

@@ -14,7 +14,7 @@
 | [`docs/mcp.md`](docs/mcp.md) | MCP stdio / Streamable HTTP servers 与项目级配置 |
 | [`docs/plugins.md`](docs/plugins.md) | 共享库 hook 插件与 C ABI |
 | [`docs/codemode.md`](docs/codemode.md) | LuaJIT codemode、自定义工具、限制与沙盒约定 |
-| [`docs/subagent.md`](docs/subagent.md) | `subagent` 委派：独立上下文、可恢复会话、模型与工具范围 |
+| [`docs/subagent.md`](docs/subagent.md) | `subagent` 委派：独立上下文、可恢复会话、后台任务、模型与工具范围 |
 | [`docs/library.md`](docs/library.md) | `libsoloua` 共享/静态引擎库：API、事件、操作与链接方式 |
 | [`docs/web.md`](docs/web.md) | `soloua-web` 浏览器前端：pane、会话、worker 协议与 HTTP API |
 
@@ -22,14 +22,14 @@
 
 - 单个 C99 二进制，链接 `libcurl`、`json-c`、`readline`、`LuaJIT`；无框架、无运行时依赖管理、无守护进程。
 - 引擎同时构建为库（`libsoloua.so` 与 `libsoloua.a`，公开头文件 `libsoloua.h`）；REPL 与浏览器前端（`soloua-web`）都是动态链接它、仅使用公开接口的薄前端（见 [`docs/library.md`](docs/library.md)）。
-- `soloua-web`：本地浏览器界面，含工作区目录选择、会话选择、流式聊天（文本、推理与工具卡片）、输入框图片附件，并可像 tmux 窗口一样并行打开多个 pane（同一工作区也可多个）（见 [`docs/web.md`](docs/web.md)）。
+- `soloua-web`：本地浏览器界面，含工作区目录选择、会话选择、流式聊天（文本、推理与工具卡片）、可选的简约模式（把工具卡片与推理折叠成紧凑摘要行）、输入框图片附件，并可像 tmux 窗口一样并行打开多个 pane（同一工作区也可多个）（见 [`docs/web.md`](docs/web.md)）。
 - readline REPL，支持持久化历史、斜杠命令与 Tab 补全；`-p/--prompt` 执行单个任务后退出。
 - OpenAI-compatible chat-completions provider，默认使用 SSE 流式响应（也接受普通 JSON 响应）；每个工作目录对应一个会话。
 - 内置工具：`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`；`read` 同时支持图片（按内容识别 JPEG、非动图 PNG、GIF、WebP、BMP）。
 - Agent Skills（`SKILL.md`）、MCP servers（stdio 与 Streamable HTTP），以及本地 C ABI hook 插件（`user_prompt`、`pre_tool`、`post_tool`、`turn_end`）。
 - `define_tool` 自定义 LuaJIT 工具，持久化到项目或全局 `tools.json`。
 - 确定性的上下文压缩（不调用模型）；完整历史被保留，`recall` 可取回被压缩的消息和工具输出。
-- `subagent` 委派：fork 出的独立 agent turn，拥有自己的上下文、可恢复的 pinned 会话、模型覆盖与每次调用的工具白名单（见 [`docs/subagent.md`](docs/subagent.md)）。
+- `subagent` 委派：fork 出的独立 agent turn，拥有自己的上下文、可恢复的 pinned 会话、可等待/取消/跟进的后台任务、模型覆盖与每次调用的工具白名单（见 [`docs/subagent.md`](docs/subagent.md)）。
 
 ## 构建
 
@@ -193,7 +193,7 @@ cp bark-notify.so raemote-notify.so ~/.config/soloua/plugins/
 
 模型可直接调用十个内置工具（`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`、`define_tool`、`codemode`、`subagent`）以及自定义工具与 MCP 工具；上下文 cut 之后 `recall` 可用。Codemode 脚本可调用除 `codemode` 和 `subagent` 之外的所有工具。工具定义与执行位于 [`tools.c`](tools.c)。读取文件、命令输出与 provider 响应都有大小上限（只读普通文件、命令输出 8 MiB、单次 provider 响应 64 MiB），失控的来源会直接失败而不是耗尽内存。
 
-`subagent` 在独立上下文与 pinned 会话中运行一次 fork 出的 agent turn，把进度作为嵌套事件（带 `"sub"` 字段）流回，并返回最终回复与 `session: <id>`。把该 id 作为 `session` 传回即可在同一子会话中继续迭代；`model` 与 `tools` 用于收窄本次运行（`tools` 仅在本次调用生效，且永远不能授予 `subagent` 自身）。详见 [`docs/subagent.md`](docs/subagent.md)；实现位于 [`subagent.c`](subagent.c)。
+`subagent` 在独立上下文与 pinned 会话中运行一次 fork 出的 agent turn。阻塞模式把进度作为嵌套事件（带 `"sub"` 字段）流回并返回最终回复与 `session: <id>`；`background: true` 立即返回句柄，由 `wait`/`list`/`cancel` 管理运行中的任务（超时与 Ctrl-C 不会杀掉它们），每个子进程拥有私有 MCP server，因此并发 subagent 互不干扰。把该 id 作为 `session` 传回即可在同一子会话中继续迭代；`model` 与 `tools` 用于收窄本次运行（`tools` 仅在本次调用生效，且永远不能授予 `subagent` 自身）。详见 [`docs/subagent.md`](docs/subagent.md)；实现位于 [`subagent.c`](subagent.c)。
 
 ```lua
 -- codemode：在沙盒内筛选；只有返回值进入模型上下文

@@ -77,8 +77,12 @@ static const char SUBAGENT_PARAMS[] =
   "\"prompt\":{\"type\":\"string\",\"description\":\"Complete, self-contained task brief. The subagent starts with a fresh context and sees only this text.\"},"
   "\"session\":{\"type\":\"string\",\"description\":\"Subagent session id (from a previous subagent result line `session: <id>`) to resume: its messages become the subagent's context.\"},"
   "\"model\":{\"type\":\"string\",\"description\":\"Model id for the subagent. A fresh session without model uses the parent's model; a resumed session without model keeps the session's saved model. The choice persists in the session.\"},"
-  "\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Allowlist of tool names for this run only. Omit for every tool except subagent. Unknown names are an error.\"}},"
-  "\"required\":[\"prompt\"]}";
+  "\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Allowlist of tool names for this run only. Omit for every tool except subagent. Unknown names are an error.\"},"
+  "\"background\":{\"type\":\"boolean\",\"description\":\"Start the subagent as a background job and return its session id at once; collect the result later with wait. Background jobs keep running across normal tool calls.\"},"
+  "\"wait\":{\"type\":\"string\",\"description\":\"Wait for a background job: a job id (the session id printed when it started) or \\\"any\\\" for the first to finish. Blocks up to timeout seconds; a timeout leaves the job running. Control operation: send no prompt, session, model, tools or background.\"},"
+  "\"timeout\":{\"type\":\"number\",\"description\":\"Seconds for wait (default 60; 0 waits until one finishes).\"},"
+  "\"list\":{\"type\":\"boolean\",\"description\":\"List background jobs started by this session. Control operation.\"},"
+  "\"cancel\":{\"type\":\"string\",\"description\":\"Cancel a background job by job id. Control operation.\"}}}";
 static const char RECALL_PARAMS[] =
   "{\"type\":\"object\",\"properties\":{"
   "\"query\":{\"type\":\"string\",\"description\":\"Case-insensitive keyword to search in original messages and tool output\"},"
@@ -129,8 +133,8 @@ static const TOOL_DEF DEFS[] = {
   { "codemode", CODEMODE_DESC,
     "Use codemode to batch independent tool calls, chain them, or filter large output, instead of many separate calls.",
     CODEMODE_PARAMS, NULL },
-  { "subagent", "Delegate a self-contained task to a subagent: a fresh agent turn with its own system prompt, messages, compaction and pinned session file, whose progress streams back as nested events. Returns the subagent's final reply and a `session: <id>` line; pass that id as `session` to continue the same subagent later. A subagent can override model and tool scope per call but cannot call subagent itself.",
-    "Use subagent to keep a big side task out of your context and to pair a strong planning model with a cheaper model that iterates. Put the whole brief in prompt: the subagent sees nothing of this conversation. Resume its session id instead of restating the task when more iterations are needed.",
+  { "subagent", "Delegate a self-contained task to a subagent: a fresh agent turn with its own system prompt, messages, compaction and pinned session file. Blocking (default) streams progress as nested events and returns the final reply plus a `session: <id>` line; `background: true` returns at once with the session id and the job runs on, collected with `wait`, inspected with `list` and stopped with `cancel`. Pass the id as `session` to continue the same subagent later. A subagent can override model and tool scope per call but cannot call subagent itself.",
+    "Use subagent to keep a big side task out of your context and to pair a strong planning model with a cheaper model that iterates. Put the whole brief in prompt: the subagent sees nothing of this conversation. Resume its session id instead of restating the task when more iterations are needed. For orthogonal tasks that can run at once, start them with background: true and wait for \"any\" or one id, then follow up or dispatch more while the rest keep running.",
     SUBAGENT_PARAMS, "string" },
   { "recall", "Read the original conversation history that was compacted out of the current context. Search with query, or read one message by index (#N from the summary/ledger); offset/limit page through a message. Only available after context compaction.",
     NULL, RECALL_PARAMS, "string" }

@@ -96,6 +96,7 @@ char *request_body(void);
 /* Session (session.c) */
 void create_session(void);
 void ensure_session_id(int force);
+int session_create_child(const char *parent_id, const char *model, char *id_out, size_t n);
 int export_session(const char *path);
 void fork_session(const char *name);
 void free_models(void);

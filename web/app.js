@@ -3,6 +3,8 @@
 
 let TOKEN = "";
 try { TOKEN = localStorage.getItem("soloua.token") || ""; } catch { TOKEN = ""; }
+let COMPACT = false;
+try { COMPACT = localStorage.getItem("soloua.compact") === "1"; } catch { COMPACT = false; }
 const $ = (id) => document.getElementById(id);
 
 const chatEl = $("chat");
@@ -297,8 +299,45 @@ function paintTool(tool) {
   d.className = "tool" + (tool.error ? " tool-error" : "") + (tool.running ? " tool-running" : "");
   paintSub(tool);
   const out = d.querySelector(".tool-out");
-  if (!out) return;
-  out.textContent = tool.running ? "running..." : (tool.output === null || tool.output === undefined ? "" : tool.output);
+  if (out) {
+    out.textContent = tool.running ? "running..." : (tool.output === null || tool.output === undefined ? "" : tool.output);
+  }
+  paintToolsGroup(tool._item);
+}
+
+function reasoningLabel(text) {
+  return COMPACT && text ? `reasoning · ${text.length} chars` : "reasoning";
+}
+
+function toolGroupSummary(item) {
+  const tools = item.tools || [];
+  const counts = new Map();
+  for (const t of tools) counts.set(t.name, (counts.get(t.name) || 0) + 1);
+  const names = [...counts].map(([name, n]) => (n > 1 ? `${name} ×${n}` : name));
+  let line = `tools (${tools.length}): ${names.join(", ")}`;
+  const running = tools.filter((t) => t.running).length;
+  const errors = tools.filter((t) => t.error).length;
+  if (running) line += ` · ${running} running`;
+  if (errors) line += ` · ${errors} error${errors > 1 ? "s" : ""}`;
+  return line;
+}
+
+// Compact mode folds an assistant step's tool cards into one summary row.
+function paintToolsGroup(item) {
+  if (!item || !item._group) return;
+  const summary = item._group.querySelector("summary");
+  if (summary) summary.textContent = toolGroupSummary(item);
+  const empty = !(item.tools && item.tools.length);
+  item._group.hidden = empty;
+  if (item._tools) item._tools.hidden = empty;
+}
+
+function setCompact(on) {
+  COMPACT = !!on;
+  try { localStorage.setItem("soloua.compact", COMPACT ? "1" : "0"); } catch { /* ignore */ }
+  document.body.classList.toggle("compact", COMPACT);
+  const p = activePane();
+  if (p) renderChat(p);
 }
 
 function renderItem(item) {
@@ -325,11 +364,14 @@ function renderItem(item) {
     item._node = null;
     item._body = null;
     item._reason = null;
+    item._reasonSummary = null;
     item._reasonText = null;
     item._tools = null;
+    item._group = null;
     const d = el("div", "msg assistant");
     const reason = el("details", "reasoning");
-    reason.appendChild(el("summary", null, "reasoning"));
+    const reasonSummary = el("summary", null, reasoningLabel(item.reasoning));
+    reason.appendChild(reasonSummary);
     const reasonText = el("pre", "reason-text", item.reasoning || "");
     reason.appendChild(reasonText);
     reason.hidden = !item.reasoning;
@@ -337,11 +379,25 @@ function renderItem(item) {
     const body = el("div", "bubble", item.text || "");
     d.appendChild(body);
     const tools = el("div", "tools");
-    for (const tool of item.tools || []) tools.appendChild(toolNode(tool));
-    if (!tools.children.length) tools.hidden = true;
-    d.appendChild(tools);
+    for (const tool of item.tools || []) {
+      tool._item = item;
+      tools.appendChild(toolNode(tool));
+    }
+    if (COMPACT) {
+      const group = el("details", "tool-group");
+      group.appendChild(el("summary", null, toolGroupSummary(item)));
+      group.appendChild(tools);
+      group.hidden = !tools.children.length;
+      tools.hidden = !tools.children.length;
+      d.appendChild(group);
+      item._group = group;
+    } else {
+      if (!tools.children.length) tools.hidden = true;
+      d.appendChild(tools);
+    }
     item._body = body;
     item._reason = reason;
+    item._reasonSummary = reasonSummary;
     item._reasonText = reasonText;
     item._tools = tools;
     return d;
@@ -382,6 +438,7 @@ function paintAssistant(p, item) {
   item._body.textContent = item.text;
   item._reason.hidden = !item.reasoning;
   item._reasonText.textContent = item.reasoning;
+  if (item._reasonSummary) item._reasonSummary.textContent = reasoningLabel(item.reasoning);
   if (stick) scrollBottom();
 }
 
@@ -490,10 +547,13 @@ function applyEvent(p, ev) {
       };
       if (!a.tools) a.tools = [];
       a.tools.push(tool);
+      tool._item = a;
       if (state.active === p.id && a._node && a._tools) {
         const stick = atBottom();
         a._tools.hidden = false;
+        if (a._group) a._group.hidden = false;
         a._tools.appendChild(toolNode(tool));
+        paintToolsGroup(a);
         if (stick) scrollBottom();
       }
       break;
@@ -1252,6 +1312,7 @@ async function openSettingsDialog(p) {
   $("set-model").value = st.model || "";
   $("set-reasoning").value = st.reasoning || "";
   $("set-stream").checked = !!st.stream;
+  $("set-compact").checked = COMPACT;
   $("set-temperature").value = st.temperature !== undefined ? st.temperature : "";
   $("set-endpoint").value = st.endpoint || "";
   $("set-apikey").value = "";
@@ -1348,6 +1409,7 @@ function wire() {
     e.target.value = "";
     await addImages(files);
   };
+  $("set-compact").onchange = () => setCompact($("set-compact").checked);
   $("input").addEventListener("input", () => {
     autoGrow();
     const p = activePane();
@@ -1477,6 +1539,7 @@ async function loadPanes() {
 }
 
 async function init() {
+  document.body.classList.toggle("compact", COMPACT);
   wire();
   if (TOKEN) await loadPanes();
   else showLogin("");

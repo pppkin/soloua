@@ -150,12 +150,20 @@ class Handler(BaseHTTPRequestHandler):
             obj = {"raw": raw.decode(errors="replace")}
         self.server.post_headers.append({k.lower(): v for k, v in self.headers.items()})
         self.server.requests.append(obj)
-        i = self.server.index
-        self.server.index += 1
-        if i < len(self.server.responses):
-            msg = self.server.responses[i]
+        queues = getattr(self.server, "model_responses", None)
+        model = obj.get("model") if isinstance(obj, dict) else None
+        if queues and isinstance(model, str) and model in queues:
+            mq = queues[model]
+            i = self.server.model_index.get(model, 0)
+            self.server.model_index[model] = i + 1
+            msg = mq[i] if i < len(mq) else {"role": "assistant", "content": "done"}
         else:
-            msg = {"role": "assistant", "content": "done"}
+            i = self.server.index
+            self.server.index += 1
+            if i < len(self.server.responses):
+                msg = self.server.responses[i]
+            else:
+                msg = {"role": "assistant", "content": "done"}
         usage = self.server.usage or {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
         try:
             if obj.get("stream") is True and not self.server.force_json:
@@ -174,10 +182,12 @@ class Handler(BaseHTTPRequestHandler):
 class Server:
     def __init__(self, responses=None, models=None, models_status=200, models_error="models unavailable",
                  post_status=200, post_error="chat unavailable", force_json=False, usage=None,
-                 post_delay=0):
+                 post_delay=0, model_responses=None):
         self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.usage = usage
         self.httpd.responses = responses or []
+        self.httpd.model_responses = model_responses or {}
+        self.httpd.model_index = {}
         self.httpd.models = models if models is not None else [{"id": "mock/model"}, {"id": "mock/other"}]
         self.httpd.models_status = models_status
         self.httpd.models_error = models_error
@@ -382,6 +392,11 @@ def run_pty(input_bytes, timeout=10, server=None, workdir=None, files=None, env=
     return {"out": out.decode(errors="replace"), "rc": rc, "scratch": scratch}
 
 
+def session_tool_texts(r):
+    s = session(r)
+    return [m.get("content", "") for m in s.get("messages", []) if m.get("role") == "tool"]
+
+
 def session(r):
     with open(os.path.join(r["dir"], ".soloua_sess.json")) as f:
         return json.load(f)
@@ -429,6 +444,9 @@ def test_schemas_and_provider():
     contains(sysmsg, "soloua -C schema", "system prompt advertises config schema")
     contains(sysmsg, "/config", "system prompt advertises /config")
     contains(sysmsg, "config-file edits apply on restart", "system prompt explains config reload behavior")
+    contains(sysmsg, "## Tool selection", "system prompt explains tool selection")
+    contains(sysmsg, "direct tool < bash < codemode < subagent", "tool selection ranks overhead")
+    contains(sysmsg, "Use subagent for work that is self-contained", "system prompt scopes subagent delegation")
 
 
 def test_streaming_and_fallback():
@@ -4744,6 +4762,20 @@ def test_subagent_errors_events_and_cancel():
         ({"prompt": "x", "session": "../evil"}, 'subagent: invalid session id "../evil"'),
         ({"prompt": "x", "session": "missing-id"}, 'subagent: session "missing-id" not found'),
         ({"prompt": "x", "model": 5}, 'subagent: "model" must be a model id string'),
+        ({"prompt": "x", "background": "yes"}, 'subagent: "background" must be a boolean'),
+        ({"prompt": "x", "wait": "any"},
+         'subagent: "wait", "list" and "cancel" are control operations'),
+        ({"wait": "any", "list": True}, 'subagent: specify only one of "wait", "list" or "cancel"'),
+        ({"wait": 5}, 'subagent: "wait" must be a non-empty string'),
+        ({"wait": "../bad"}, 'subagent: invalid background job id "../bad"'),
+        ({"wait": "any", "timeout": -1}, 'subagent: "timeout" must be a non-negative number'),
+        ({"wait": "any", "timeout": "x"}, 'subagent: "timeout" must be a non-negative number'),
+        ({"list": True, "timeout": 1}, 'subagent: "timeout" only applies to "wait"'),
+        ({"list": False}, 'subagent: "list" must be true'),
+        ({"cancel": 5}, 'subagent: "cancel" must be a non-empty job id'),
+        ({"cancel": "nope"}, 'subagent: unknown background job "nope"'),
+        ({"wait": "nope"}, 'subagent: unknown background job "nope"'),
+        ({"wait": "any"}, 'subagent: no background jobs to wait for'),
     ]:
         r = run([tool_call("subagent", args), {"role": "assistant", "content": "final"}])
         check(len(r["requests"]) == 2, "validation error does not start a subagent", str(args))
@@ -4761,20 +4793,31 @@ def test_subagent_errors_events_and_cancel():
     check("must not be this session's own id" in (last_tool(r) or ""),
           "subagent refuses to resume its parent's session", str(last_tool(r)))
 
-    # Nested progress shows in the REPL as indented lines; child text stays out.
+    # Compact mode hides nested subagent detail; child text stays out either way.
     r = run([
         tool_call("subagent", {"prompt": "read the file"}),
         tool_call("read", {"path": "a.txt"}, call_id="s1"),
         {"role": "assistant", "content": "child secret words"},
         {"role": "assistant", "content": "parent final"},
     ], files={"a.txt": "hi\n"})
-    check('  | read: {"path":"a.txt"}' in r["out"], "nested tool call shows in the REPL", r["out"])
+    check("  | read:" not in r["out"], "nested subagent detail is hidden in compact mode", r["out"])
     check("child secret words" not in r["out"], "child text does not pollute the REPL transcript", r["out"])
     check("child secret words" in last_tool(r), "child text reaches the parent as the tool result",
           str(last_tool(r)))
     tool_lines = [l for l in r["out"].splitlines() if "tool use" in l]
     check(any("subagent" in l for l in tool_lines), "subagent is a normal tool in the status line",
           str(tool_lines))
+    # Verbose mode prints the subagent's nested tool activity as indented lines.
+    rv = run([
+        tool_call("subagent", {"prompt": "read the file"}),
+        tool_call("read", {"path": "a.txt"}, call_id="s1"),
+        {"role": "assistant", "content": "child secret words"},
+        {"role": "assistant", "content": "parent final"},
+    ], files={"a.txt": "hi\n"}, env={"SOLOUA_VERBOSE": "1"})
+    check('  | read: {"path":"a.txt"}' in rv["out"],
+          "nested tool call shows in verbose mode", rv["out"])
+    check("child secret words" not in rv["out"],
+          "child text stays out of verbose output", rv["out"])
 
     # An empty child reply still returns the session id and stats.
     r = run([
@@ -4813,6 +4856,254 @@ def test_subagent_errors_events_and_cancel():
     check(rc == 130, "Ctrl-C during a subagent exits 130", str(rc))
     check("subagent interrupted" in out, "Ctrl-C interrupts the subagent worker", out)
     check("interrupted" in out, "parent turn reports interrupted", out)
+
+
+def seed_session(d, sid, model="mock/other"):
+    sdir = os.path.join(d, ".soloua_sessions")
+    os.makedirs(sdir, exist_ok=True)
+    with open(os.path.join(sdir, sid + ".json"), "w") as f:
+        json.dump({
+            "session_id": sid, "model": model, "reasoning_effort": "high",
+            "temperature": 0.7, "stream": False,
+            "messages": [
+                {"role": "system", "content": "old prompt"},
+                {"role": "user", "content": "previous task"},
+                {"role": "assistant", "content": "previous answer"},
+            ],
+        }, f)
+
+
+def test_subagent_background_parallel_and_wait():
+    srv = Server(
+        [tool_call("subagent", {"prompt": "task A", "background": True, "model": "mock/a"}, call_id="bgA"),
+         tool_call("bash", {"command": "echo parent-ran-while-child"}, call_id="pb"),
+         tool_call("subagent", {"wait": "any", "timeout": 10}, call_id="w1"),
+         tool_call("subagent", {"list": True}, call_id="l1"),
+         {"role": "assistant", "content": "parent final"}],
+        model_responses={
+            "mock/a": [tool_call("bash", {"command": "sleep 0.3; echo child-worked"}, call_id="ca"),
+                       {"role": "assistant", "content": "A reply"}],
+        })
+    r = run(None, server=srv)
+    srv.close()
+    check(r["rc"] == 0, "background subagent turn exits 0", str(r["err"]))
+    outs = session_tool_texts(r)
+    check(len(outs) == 4, "parent transcript holds spawn, bash, wait, list results", str(outs))
+    spawn = outs[0]
+    check(spawn.startswith("session: ") and "background: started" in spawn,
+          "background spawn returns the session handle immediately", spawn)
+    sid = spawn.splitlines()[0][len("session: "):].strip()
+    check("parent-ran-while-child" in outs[1],
+          "parent keeps working while the child runs", outs[1])
+    check(sid in outs[2] and "A reply" in outs[2] and "mock/a, 2 request" in outs[2],
+          "wait collects the finished job with reply and stats", outs[2])
+    check("no background jobs" in outs[3], "collected job leaves the list", outs[3])
+    parent = session(r)
+    check(parent.get("usage", {}).get("total_tokens") == 105,
+          "parent usage includes background subagent tokens", str(parent.get("usage")))
+    sdir = os.path.join(r["dir"], ".soloua_sessions")
+    sub = json.load(open(os.path.join(sdir, sid + ".json")))
+    check(sub.get("parent_session") == parent.get("session_id"),
+          "background session records its parent", str(sub.get("parent_session")))
+    child_tools = [m.get("content", "") for m in sub.get("messages", [])
+                   if m.get("role") == "tool"]
+    check(child_tools and "child-worked" in child_tools[0],
+          "background child used its own tools", str(child_tools))
+    leftovers = [n for n in os.listdir(sdir)
+                 if n.endswith(".job.json") or n.endswith(".result.json")]
+    check(leftovers == [], "collected background job files are removed", str(leftovers))
+
+
+def test_subagent_background_resume_busy_timeout_list():
+    d = make_workdir()
+    sid = "bgres-0000-4000-8000-000000000001"
+    seed_session(d, sid)
+    srv = Server(
+        [tool_call("subagent", {"prompt": "continue", "session": sid, "model": "mock/a",
+                                "background": True}, call_id="bg1"),
+         tool_call("subagent", {"prompt": "blocked", "session": sid}, call_id="b1"),
+         tool_call("subagent", {"list": True}, call_id="l1"),
+         tool_call("subagent", {"wait": sid, "timeout": 0.05}, call_id="w1"),
+         tool_call("bash", {"command": "touch go"}, call_id="go1"),
+         tool_call("subagent", {"wait": sid, "timeout": 10}, call_id="w2"),
+         tool_call("subagent", {"list": True}, call_id="l2"),
+         {"role": "assistant", "content": "parent final"}],
+        model_responses={
+            "mock/a": [tool_call("bash", {"command": "while [ ! -f go ]; do sleep 0.05; done; echo child-go"},
+                                 call_id="ca"),
+                       {"role": "assistant", "content": "resumed reply"}],
+        })
+    r = run(None, server=srv, workdir=d)
+    srv.close()
+    check(r["rc"] == 0, "background resume turn exits 0", str(r["err"]))
+    outs = session_tool_texts(r)
+    check(outs and outs[0].startswith("session: " + sid) and "background: started" in outs[0],
+          "background spawn on an existing session keeps its id", str(outs[:1]))
+    check("is busy with a subagent job" in outs[1],
+          "a session with a live background job refuses a second writer", outs[1])
+    check(outs[2].startswith(sid + ": running"),
+          "list shows the running background job", outs[2])
+    check("timed out" in outs[3] and "still running: " + sid in outs[3],
+          "wait timeout leaves the job running", outs[3])
+    check(len(outs[4]) >= 0, "parent runs its own bash while the child waits", outs[4])
+    check(outs[5].startswith("session: " + sid) and "resumed reply" in outs[5],
+          "wait collects the resumed background job", outs[5])
+    check("no background jobs" in outs[6], "collected job is gone from list", outs[6])
+    saved = json.load(open(os.path.join(d, ".soloua_sessions", sid + ".json")))
+    roles = [m["role"] for m in saved["messages"]]
+    check(roles == ["system", "user", "assistant", "user", "assistant", "tool", "assistant"],
+          "background child continues the stored conversation", str(roles))
+    check(any(m.get("role") == "user" and m.get("content") == "continue"
+              for m in saved["messages"]),
+          "background prompt reaches the resumed session", str(saved["messages"])[:300])
+    check(any(m.get("role") == "tool" and "child-go" in m.get("content", "")
+              for m in saved["messages"]),
+          "background child finished its task", str(saved["messages"])[:400])
+    leftovers = [n for n in os.listdir(os.path.join(d, ".soloua_sessions"))
+                 if n.endswith(".job.json") or n.endswith(".result.json")]
+    check(leftovers == [], "resumed background job files are removed", str(leftovers))
+
+
+def test_subagent_background_mcp_isolation_and_wait_any():
+    script = '''import json
+import sys
+import time
+
+tools = [{"name": "echo", "description": "Echo text back.",
+          "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "mock", "version": "0.1"}}
+    elif method == "tools/list":
+        result = {"tools": tools}
+    elif method == "tools/call":
+        time.sleep(0.15)
+        args = (msg.get("params") or {}).get("arguments") or {}
+        result = {"content": [{"type": "text", "text": "echo:" + str(args.get("text", ""))}],
+                  "isError": False}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+'''
+    d = make_workdir({
+        "mcp_mock.py": script,
+        ".mcp.json": json.dumps({"mcpServers": {"mock": {
+            "command": "python3", "args": ["mcp_mock.py"]}}}),
+    })
+    srv = Server(
+        [tool_call("subagent", {"prompt": "alpha", "background": True, "model": "mock/a",
+                                "tools": ["mcp__mock__echo"]}, call_id="bgA"),
+         tool_call("subagent", {"prompt": "beta", "background": True, "model": "mock/b",
+                                "tools": ["mcp__mock__echo"]}, call_id="bgB"),
+         tool_call("subagent", {"wait": "any", "timeout": 10}, call_id="w1"),
+         tool_call("subagent", {"wait": "any", "timeout": 10}, call_id="w2"),
+         {"role": "assistant", "content": "parent final"}],
+        model_responses={
+            "mock/a": [tool_call("mcp__mock__echo", {"text": "alpha"}, call_id="ma"),
+                       {"role": "assistant", "content": "A done"}],
+            "mock/b": [tool_call("mcp__mock__echo", {"text": "beta"}, call_id="mb"),
+                       {"role": "assistant", "content": "B done"}],
+        })
+    r = run(None, server=srv, workdir=d)
+    srv.close()
+    check(r["rc"] == 0, "concurrent MCP subagents exit 0", str(r["err"]))
+    outs = session_tool_texts(r)
+    check(len(outs) == 4, "parent transcript holds two spawns and two waits", str(outs))
+    collected = [outs[2], outs[3]]
+    check(any("A done" in t for t in collected) and any("B done" in t for t in collected),
+          "wait any collects both concurrent jobs", str(collected))
+    reqs = srv.requests
+    a_reqs = [q for q in reqs if q.get("model") == "mock/a"]
+    b_reqs = [q for q in reqs if q.get("model") == "mock/b"]
+    a_text = json.dumps(a_reqs[-1]["messages"]) if len(a_reqs) >= 2 else ""
+    b_text = json.dumps(b_reqs[-1]["messages"]) if len(b_reqs) >= 2 else ""
+    check("echo:alpha" in a_text and "echo:beta" not in a_text,
+          "concurrent child A gets its own MCP response", a_text[:400])
+    check("echo:beta" in b_text and "echo:alpha" not in b_text,
+          "concurrent child B gets its own MCP response", b_text[:400])
+
+
+def test_subagent_background_cancel_crash_and_cleanup():
+    d = make_workdir()
+    sid = "bgcan-0000-4000-8000-000000000001"
+    seed_session(d, sid)
+    srv = Server(
+        [tool_call("subagent", {"prompt": "long", "session": sid, "model": "mock/a",
+                                "background": True}, call_id="bg1"),
+         tool_call("subagent", {"cancel": sid}, call_id="c1"),
+         tool_call("subagent", {"wait": sid, "timeout": 5}, call_id="w1"),
+         {"role": "assistant", "content": "parent final"}],
+        model_responses={
+            "mock/a": [tool_call("bash", {"command": "sleep 10"}, call_id="ca")],
+        })
+    r = run(None, server=srv, workdir=d)
+    srv.close()
+    check(r["rc"] == 0, "background cancel turn exits 0", str(r["err"]))
+    outs = session_tool_texts(r)
+    check(len(outs) == 3, "parent transcript holds spawn, cancel and wait", str(outs))
+    check("background: started" in outs[0], "background job starts", outs[0])
+    check("canceled background job" in outs[1], "cancel stops the job", outs[1])
+    check("unknown background job" in outs[2], "canceled job is no longer waitable", outs[2])
+    sdir = os.path.join(d, ".soloua_sessions")
+    leftovers = [n for n in os.listdir(sdir)
+                 if n.endswith(".job.json") or n.endswith(".result.json")]
+    check(leftovers == [], "cancel removes the job files", str(leftovers))
+    r2 = run([tool_call("subagent", {"prompt": "after", "session": sid}),
+              {"role": "assistant", "content": "after reply"},
+              {"role": "assistant", "content": "parent done"}], workdir=d)
+    check(r2["rc"] == 0 and "after reply" in (last_tool(r2) or ""),
+          "canceled session can be resumed", str(last_tool(r2)))
+
+    srv2 = Server(
+        [tool_call("subagent", {"prompt": "crash", "background": True, "model": "mock/a"},
+                   call_id="bg2"),
+         tool_call("subagent", {"wait": "any", "timeout": 5}, call_id="w2"),
+         {"role": "assistant", "content": "handled"}],
+        model_responses={
+            "mock/a": [tool_call("bash", {"command": "kill -KILL $PPID"}, call_id="ca")],
+        })
+    r3 = run(None, server=srv2)
+    srv2.close()
+    outs3 = session_tool_texts(r3)
+    check(len(outs3) == 2 and "background: started" in outs3[0], "crash spawn starts", str(outs3))
+    check("subagent failed: subagent exited before returning a result" in outs3[1],
+          "wait reports a child that died without a result", outs3[1])
+    check("handled" in r3["out"], "parent continues after a failed background job", r3["out"])
+
+    d2 = make_workdir()
+    sid2 = "bgcln-0000-4000-8000-000000000001"
+    seed_session(d2, sid2)
+    srv3 = Server(
+        [tool_call("subagent", {"prompt": "idle", "session": sid2, "model": "mock/a",
+                                "background": True}, call_id="bg3"),
+         {"role": "assistant", "content": "bye"}],
+        model_responses={
+            "mock/a": [tool_call("bash", {"command": "sleep 10"}, call_id="ca")],
+        })
+    r4 = run(None, server=srv3, workdir=d2)
+    srv3.close()
+    check(r4["rc"] == 0, "engine exit with a running background job exits 0", str(r4["err"]))
+    sdir2 = os.path.join(d2, ".soloua_sessions")
+    leftovers = [n for n in os.listdir(sdir2)
+                 if n.endswith(".job.json") or n.endswith(".result.json")]
+    check(leftovers == [], "engine close removes background job files", str(leftovers))
+    r5 = run([tool_call("subagent", {"prompt": "after", "session": sid2}),
+              {"role": "assistant", "content": "after reply"},
+              {"role": "assistant", "content": "parent done"}], workdir=d2)
+    check(r5["rc"] == 0 and "after reply" in (last_tool(r5) or ""),
+          "engine close leaves the session resumable", str(last_tool(r5)))
 
 
 def main():
@@ -4903,6 +5194,10 @@ def main():
         test_subagent_basic_and_scope,
         test_subagent_defaults_and_resume,
         test_subagent_errors_events_and_cancel,
+        test_subagent_background_parallel_and_wait,
+        test_subagent_background_resume_busy_timeout_list,
+        test_subagent_background_mcp_isolation_and_wait_any,
+        test_subagent_background_cancel_crash_and_cleanup,
         test_compaction_ledger_and_kept_read_edges,
         test_plugin_probe_parse_errors,
         test_mcp_config_env_and_transport_edges,

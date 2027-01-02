@@ -381,8 +381,15 @@ def test_http_auth_fs_and_static():
                    "picker creates folders via /api/fs/mkdir", js[:200])
         base.check('= p.draft || ""' in js and "p.draft = $(" in js,
                    "each pane keeps its own composer draft", js[:200])
-        st, _ = web.get("/style.css", token=False)
+        st, css = web.get("/style.css", token=False)
         base.check(st == 200, "style.css served")
+        css_raw = css.get("raw", "")
+        base.check('id="set-compact"' in html and "soloua.compact" in js and
+                   "tool-group" in js and "paintToolsGroup" in js and
+                   '$("set-compact").checked = COMPACT' in js,
+                   "compact transcript toggle folds tool cards and reasoning", js[:200])
+        base.check("body.compact" in css_raw and ".tool-group" in css_raw,
+                   "compact transcript styles are served", css_raw[:200])
         st, _ = web.get("/nope.js", token=False)
         base.check(st == 404, "unknown static path is 404")
 

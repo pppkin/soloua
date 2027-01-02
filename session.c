@@ -211,11 +211,16 @@ static char *build_system_prompt(void) {
     "Use codemode (LuaJIT) to batch tool calls, chain them, or filter large output instead of many separate tool calls. "
     "Scripts call `tools.<name>(args)` with one Lua table per call, synchronously, and only what they emit with `text()`, `return`, or `print`/`console.*` reaches you. "
     "`return api(\"...\")` shows tool declarations; `tools.bash(args)` resolves to a table with `output`, `truncated`, `full_output_path?`, `full_output_error?`, `exit_code`, `wall_time_seconds`, while the other tools resolve to text strings.\n"
-    "Use subagent to delegate a self-contained side task: it runs a fresh agent turn in its own context and pinned session, with its own model and tool scope, streams its progress as nested events, and returns only its final reply plus its `session: <id>` line. Pass that id back as `session` to keep iterating in the same subagent; a strong model can plan while a cheaper model does the grunt work.\n"
+    "Use subagent to delegate a self-contained side task: it runs a fresh agent turn in its own context and pinned session, with its own model and tool scope, streams its progress as nested events, and returns only its final reply plus its `session: <id>` line. Pass that id back as `session` to keep iterating in the same subagent; a strong model can plan while a cheaper model does the grunt work. For independent tasks that can run at once, start subagents with `background: true`, then block on `wait` (\"any\" or one id) and follow up or dispatch more while the rest run.\n"
     "Use `%s` (create it if missing) for all scratch files: logs, downloads, temp builds. "
     "Put permanent artifacts in the current working directory unless told otherwise. Write files with the write tool, not shell redirection, unless you need shell features.\n"
     "When writing code: two-space indent, no tabs (Makefiles excepted); no space between a keyword and `(` in C-like languages; fewest third-party dependencies; always test; no emojis; respect AGENTS.md.\n"
     "Reply in concise, human-formatted plain text, not Markdown.\n"
+    "\n## Tool selection\n"
+    "Pick the cheapest tool that finishes the job: direct tool < bash < codemode < subagent, in overhead and tokens. "
+    "One lookup or edit: the direct tool (read/grep/find/ls/edit/write). One command, build, test or git step: one bash call. Do not wrap a single call in codemode or spawn a subagent for it.\n"
+    "Use codemode when the work is scriptable or loud: two or more related calls whose arguments depend on earlier results, a loop over files, or output too large to read raw (filter, count, aggregate in the script and emit only the short result). Do not use it for one command a bash pipeline already handles. Calls inside a script run serially in a forked Lua worker; side effects are real and never rolled back.\n"
+    "Use subagent for work that is self-contained, substantial and would flood or bias this context: broad exploration, independent review or verification in a fresh context, mechanical work on a cheaper model with a narrowed `tools` list, or a side workstream resumed by `session`. Write a complete brief (it sees none of this conversation) and state exactly what to return. Skip it for small work, results you need immediately, tightly coupled implementation, and concurrent edits to files you are editing yourself (the workspace is shared).\n"
     "\n## codemode\n"
     "Write Lua 5.1 (LuaJIT) code, not Python, JavaScript, or Lua 5.2+/5.3/5.4. "
     "Lua 5.1 rules: use `bit.band/bor/bxor/bnot/lshift/rshift` (no `& | ~ << >>` operators); `/` only (no `//`); global `unpack(t, i, j)` (no `table.unpack`); no `goto`, `table.move`, `math.type`, `utf8`, or `string.pack`; tables are 1-based (`#t`, `ipairs`, `t[1]`); `nil`/`true`/`false` (not `None`/`True`/`False`/`null`); concat with `..` (not `+`); inequality is `~=` (not `!=`); call methods with `:` and format with `string.format`.\n"
@@ -302,6 +307,37 @@ void create_session(void) {
   ms = json_object_new_array();
   json_object_array_add(ms, make_system_message());
   A(SSN, "messages", ms);
+}
+
+/* Pre-creates the pinned session file for a background subagent so the
+   parent owns the job handle (the session id) before the child starts. The
+   child attaches it like any other session and fills in messages and tools. */
+int session_create_child(const char *parent_id, const char *model, char *id_out, size_t n) {
+  if(!SDIR || !*SDIR || !id_out || n < 37) return 1;
+  char id[37];
+  gen_session_id(id, sizeof id);
+  json_object *o = json_object_new_object();
+  A(o, "model", S(model && *model ? model : (MOD ? MOD : "")));
+  A(o, "reasoning_effort", S(RSN ? RSN : ""));
+  A(o, "temperature", D(TEMP));
+  A(o, "stream", B(STREAM));
+  A(o, "tool_choice", S("auto"));
+  A(o, "tools", tool_build_schema());
+  A(o, "codemode_store", json_object_new_object());
+  A(o, "session_id", S(id));
+  if(parent_id && *parent_id) A(o, "parent_session", S(parent_id));
+  A(o, "messages", json_object_new_array());
+  const char *j = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PRETTY);
+  BUF p; bg(&p);
+  bf(&p, "%s/%s.json", SDIR, id);
+  mkdir_p(SDIR);
+  chmod(SDIR, SESSION_DIR_MODE);
+  int rc = j ? session_write(p.p, j, strlen(j)) : -1;
+  bfree(&p);
+  json_object_put(o);
+  if(rc != 0) return 1;
+  snprintf(id_out, n, "%s", id);
+  return 0;
 }
 
 void refresh_system_message(void) {

@@ -14,6 +14,15 @@
 typedef struct { char *name, *desc, *body; } UCMD;
 typedef struct { char *name, *desc, *path; } SKILL;
 
+/* Background subagent job owned by this process (subagent.c). */
+typedef struct {
+  char *sid;      /* job id == pinned session id */
+  pid_t pid;
+  int wake_fd;    /* read end of the exit pipe: closes when the child exits */
+  double started;
+  int exited;     /* reaped; no result file appeared */
+} SA_JOB;
+
 /* Engine context: one active instance per process is used by the modules
    (tools, codemode, tuck, mcp, plugin) through SOLOUA_CUR. */
 struct soloua_ctx {
@@ -37,6 +46,8 @@ struct soloua_ctx {
   int subagent_depth;  /* >0 inside a subagent run: no nested subagent tool */
   char **tool_allow;   /* optional tool name allowlist (subagent `tools` arg) */
   int ntool_allow;
+  SA_JOB *jobs;        /* background subagent jobs started by this process */
+  int njobs, cjobs;
   json_object *ssn;
   char **models;
   int nmodels;
@@ -120,6 +131,7 @@ int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
 
 /* MCP client (mcp.c) */
 void mcp_init(void);
+void mcp_detach(void);
 void mcp_shutdown(void);
 int mcp_tool_count(void);
 const char *mcp_tool_name(int idx);
@@ -149,6 +161,7 @@ char *codemode_declaration(const TOOL_DEF *d);
 
 /* Subagent (subagent.c): one forked engine turn on a pinned session. */
 int run_subagent_tool(json_object *args, TOOLRES *res, double deadline);
+void subagent_cleanup(void);
 
 /* Session save (session.c) */
 void session_save(void);

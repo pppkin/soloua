@@ -157,12 +157,13 @@ Each event is a JSON object string with a `type`:
 | `context_compacted` | `before`, `after`, `kept_from` | compaction ran |
 | `turn_end` | `status`, `model`, `duration`, `requests`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `reply` | end of every turn |
 
-Events of a running `subagent` are the display events above (`text`,
+Events of a blocking `subagent` run are the display events above (`text`,
 `text_delta`, `text_end`, `reasoning`, `reasoning_end`, `tool_start`,
 `tool_end`, `notice`, `provider_error`, `context_compacted`) with an extra
 `sub` field holding the parent tool call id. Lifecycle events (`request`,
 `response_ready`, `stream_start`, `turn_end`) are never nested: they always
-describe the top-level turn.
+describe the top-level turn. Background subagent jobs (`background: true`)
+forward no nested events; their reply is returned when collected with `wait`.
 
 Engine events carry model/semantic data; rendering (colors, compact status
 lines, verbose blocks, truncation for display) belongs to the front end.

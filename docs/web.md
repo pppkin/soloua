@@ -238,6 +238,13 @@ current per-pane cursors after 7 seconds of silence. A `reset` event resyncs
 only the named pane from `/state`. There are no other recovery paths or
 client-side stream buffers.
 
+The Settings dialog's "Compact transcript" toggle (persisted as
+`localStorage["soloua.compact"]`) is view-only and re-renders the active pane:
+compact mode folds each assistant step's tool cards into one expandable
+`details.tool-group` row (`tools (N): read ×2, bash · 1 running`) and labels
+reasoning with its character count while the cards and reasoning text stay one
+click away.
+
 Panels: sidebar pane list (state dot, close), header (workspace, session,
 model, context usage, Sessions/Settings dialogs), chat, composer with Attach,
 Send and Stop. Attach picks images (up to 4 per message); the browser decodes

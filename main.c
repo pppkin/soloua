@@ -372,9 +372,10 @@ static void render_reason_end(void) {
 }
 
 /* Subagent progress: nested events carry the parent tool call id in "sub".
-   The REPL shows the subagent's tool activity as gray `  | ` lines; its text
-   stays out of the transcript because the parent model gets the final reply
-   as the tool result. */
+   Only verbose mode prints the subagent's tool activity as gray `  | ` lines;
+   compact mode leaves them with the parent's normal tool-use line. Child text
+   stays out of the transcript either way because the parent model gets the
+   final reply as the tool result. */
 static void nested_line(const char *text, int error) {
   if(!text || !*text) return;
   if(TTY) status_erase();
@@ -413,7 +414,7 @@ static void handle_event(void *ud, const char *ev) {
   type = GS(o, "type");
   if(!type) { json_object_put(o); return; }
   if(GS(o, "sub")) {
-    handle_nested_event(o, type);
+    if(R_VERBOSE) handle_nested_event(o, type);
     json_object_put(o);
     return;
   }

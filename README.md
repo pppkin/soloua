@@ -14,7 +14,7 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 | [`docs/mcp.md`](docs/mcp.md) | MCP stdio / Streamable HTTP servers and per-project configuration |
 | [`docs/plugins.md`](docs/plugins.md) | Shared-library hook plugins and the C ABI |
 | [`docs/codemode.md`](docs/codemode.md) | LuaJIT codemode, custom tools, limits, and sandbox contract |
-| [`docs/subagent.md`](docs/subagent.md) | `subagent` delegation: fresh context, resumable sessions, model and tool scope |
+| [`docs/subagent.md`](docs/subagent.md) | `subagent` delegation: fresh context, resumable sessions, background jobs, model and tool scope |
 | [`docs/library.md`](docs/library.md) | `libsoloua` shared/static engine library: API, events, operations, linking |
 | [`docs/web.md`](docs/web.md) | `soloua-web` browser front end: panes, sessions, worker protocol, HTTP API |
 
@@ -22,14 +22,14 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 
 - Single C99 binary linked against `libcurl`, `json-c`, `readline`, and `LuaJIT`; no framework, runtime dependency manager, or daemon.
 - The engine is also a library (`libsoloua.so`, plus `libsoloua.a`, public header `libsoloua.h`); the REPL and the browser front end (`soloua-web`) are thin front ends dynamically linked against it that use only the public interface (see [`docs/library.md`](docs/library.md)).
-- `soloua-web`: a localhost browser UI with a workspace picker, session picker, chat view with streamed text, reasoning and tool cards, image attachments in the composer, and multiple parallel panes (like tmux windows, several per workspace) (see [`docs/web.md`](docs/web.md)).
+- `soloua-web`: a localhost browser UI with a workspace picker, session picker, chat view with streamed text, reasoning and tool cards, an optional compact transcript that folds tool cards and reasoning into tight summary rows, image attachments in the composer, and multiple parallel panes (like tmux windows, several per workspace) (see [`docs/web.md`](docs/web.md)).
 - readline REPL with persistent history, slash commands, and Tab completion; `-p/--prompt` runs one task and exits.
 - OpenAI-compatible chat-completions provider with SSE streaming by default (plain JSON responses still accepted); one session per working directory.
 - Built-in tools: `read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`; `read` also attaches images (JPEG, non-animated PNG, GIF, WebP, BMP detected by content).
 - Agent Skills (`SKILL.md`), MCP servers (stdio and Streamable HTTP), and local C ABI hook plugins (`user_prompt`, `pre_tool`, `post_tool`, `turn_end`).
 - `define_tool` custom LuaJIT tools persisted in project or global `tools.json`.
 - Deterministic context compaction (no model call); full history is kept and `recall` retrieves compacted messages and tool outputs.
-- `subagent` delegation: a forked agent turn with its own context, resumable pinned session, model override and per-call tool allowlist (see [`docs/subagent.md`](docs/subagent.md)).
+- `subagent` delegation: a forked agent turn with its own context, resumable pinned session, background jobs you can wait on, cancel or follow up, model override and per-call tool allowlist (see [`docs/subagent.md`](docs/subagent.md)).
 
 ## Build
 
@@ -196,7 +196,7 @@ Implementation: [`plugin.c`](plugin.c) and [`soloua_plugin.h`](soloua_plugin.h);
 
 The model directly calls ten built-in tools (`read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`, `define_tool`, `codemode`, `subagent`) plus any custom and MCP tools; after a context cut, `recall` becomes available. Codemode scripts can call every tool except `codemode` and `subagent`. Tool definitions and execution are in [`tools.c`](tools.c). Reads, command output and provider responses have size caps (regular files only, 8 MiB of command output, 64 MiB per provider response) so a runaway source fails instead of exhausting memory.
 
-`subagent` runs one forked agent turn in a fresh context and pinned session, streams its progress as nested events (`"sub"` field), and returns the final reply plus `session: <id>`. Pass that id back as `session` to continue iterating; `model` and `tools` narrow the run (`tools` per call, never granting `subagent` itself). See [`docs/subagent.md`](docs/subagent.md); implementation in [`subagent.c`](subagent.c).
+`subagent` runs one forked agent turn in a fresh context and pinned session. Blocking runs stream progress as nested events (`"sub"` field) and return the final reply plus `session: <id>`; `background: true` returns the handle at once and `wait`/`list`/`cancel` manage running jobs (timeouts and Ctrl-C never kill them), with private MCP servers per child so concurrent subagents stay isolated. Pass that id back as `session` to continue iterating; `model` and `tools` narrow the run (`tools` per call, never granting `subagent` itself). See [`docs/subagent.md`](docs/subagent.md); implementation in [`subagent.c`](subagent.c).
 
 ```lua
 -- codemode: filter inside the sandbox; only the return value reaches the model

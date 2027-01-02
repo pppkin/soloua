@@ -309,6 +309,7 @@ void soloua_cancel(soloua_ctx *ctx) {
 void soloua_close(soloua_ctx *ctx) {
   if(!ctx) return;
   SOLOUA_CUR = ctx;
+  subagent_cleanup();
   plugin_shutdown();
   mcp_shutdown();
   tool_custom_unload();
