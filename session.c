@@ -8,6 +8,7 @@
 #include "config.h"
 #endif
 #include "engine.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -38,8 +39,19 @@ static void session_write(const char *path, const char *data, size_t len) {
   bfree(&t);
 }
 
+/* A session id names a file in .soloua_sessions and travels in a provider
+   header, so only plain identifier characters are acceptable. */
+static int valid_session_id(const char *id) {
+  if(!id || !*id || strlen(id) > 96) return 0;
+  for(const char *p = id; *p; p++) {
+    unsigned char c = (unsigned char)*p;
+    if(!(isalnum(c) || c == '-' || c == '_')) return 0;
+  }
+  return 1;
+}
+
 static void session_save_file(const char *dir, const char *sid, const char *j) {
-  if(!dir || !*dir || !sid || !*sid) return;
+  if(!dir || !*dir || !valid_session_id(sid)) return;
   char *mp = malloc(strlen(dir) + strlen(sid) + 8);
   if(!mp) return;
   sprintf(mp, "%s/%s.json", dir, sid);
@@ -261,7 +273,7 @@ static void gen_session_id(char *out, size_t n) {
 void ensure_session_id(int force) {
   if(!SSN) return;
   const char *cur = GS(SSN, "session_id");
-  if(!force && cur && *cur) return;
+  if(!force && cur && *cur && valid_session_id(cur)) return;
   char id[37];
   gen_session_id(id, sizeof id);
   A(SSN, "session_id", S(id));
@@ -544,13 +556,15 @@ int session_attach(const char *id) {
     ensure_session_id(1);
     return 0;
   }
-  if(!SDIR || strchr(id, '/') || strchr(id, '\\') || strstr(id, "..")) return 1;
+  if(!SDIR || !valid_session_id(id)) return 1;
   BUF b; bg(&b);
   bf(&b, "%s/%s.json", SDIR, id);
   if(!path_exists(b.p)) { bfree(&b); return 1; }
   int ok = session_load_file(b.p);
   bfree(&b);
   if(!ok) return 2;
+  /* The pinned session id is the file's own name, whatever the file says. */
+  A(SSN, "session_id", S(id));
   SOLOUA_CUR->session_pinned = 1;
   return 0;
 }

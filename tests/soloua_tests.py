@@ -1794,6 +1794,47 @@ def test_provider_errors_reported():
     contains(r["out"], "connect", "connection failure shows curl reason")
 
 
+def test_session_id_is_validated():
+    def poison(sid):
+        d = make_workdir()
+        sdir = os.path.join(d, ".soloua_sessions")
+        os.makedirs(sdir)
+        with open(os.path.join(sdir, "bad.json"), "w") as f:
+            json.dump({"session_id": sid, "model": "mock/model", "reasoning_effort": "medium",
+                       "temperature": 1, "stream": True,
+                       "messages": [{"role": "system", "content": "sys"},
+                                    {"role": "user", "content": "old question"},
+                                    {"role": "assistant", "content": "old answer"}]}, f)
+        return d
+
+    uuid_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    cases = ["../../x", "a/b", "a b", "a\r\nX-Injected: 1"]
+    for bad in cases:
+        d = poison(bad)
+        escaped = os.path.normpath(os.path.join(d, ".soloua_sessions", bad + ".json"))
+        srv = Server([{"role": "assistant", "content": "fresh"}])
+        r = run(None, args=[], server=srv, workdir=d,
+                input_text="/resume bad\nhello\n/quit\n")
+        srv.close()
+        sid = session(r).get("session_id")
+        check(bool(sid) and uuid_re.fullmatch(sid) is not None,
+              "invalid stored session_id is replaced", repr(sid))
+        if "/" in bad or ".." in bad:
+            check(not os.path.exists(escaped), "session save never escapes .soloua_sessions", escaped)
+        if "\r" in bad:
+            hdr = srv.post_headers[0] if srv.post_headers else {}
+            check("x-injected" not in hdr and not any("\n" in v for v in hdr.values()),
+                  "stored session_id cannot inject headers", str(hdr))
+        shutil.rmtree(os.path.join(d, ".soloua_sessions"), ignore_errors=True)
+    # An empty stored id also gets a fresh one.
+    d = poison("")
+    srv = Server([{"role": "assistant", "content": "fresh"}])
+    r = run(None, args=[], server=srv, workdir=d, input_text="/resume bad\nhello\n/quit\n")
+    srv.close()
+    sid = session(r).get("session_id")
+    check(bool(sid) and uuid_re.fullmatch(sid) is not None, "empty stored session_id is replaced", repr(sid))
+
+
 def test_session_persistence_and_clear():
     # First process stores a value and sets a model.
     srv = Server([tool_call("codemode", {"code": 'store("k", {v=42}); return "saved"'}),
@@ -4624,6 +4665,7 @@ def main():
         test_mcp_http_tools,
         test_command_table_consistency,
         test_provider_errors_reported,
+        test_session_id_is_validated,
         test_session_persistence_and_clear,
         test_basic_tools_direct,
         test_read_edges,

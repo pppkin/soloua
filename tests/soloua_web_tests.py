@@ -897,6 +897,39 @@ def test_pane_close_stops_mcp_servers():
         srv.close()
 
 
+def test_pinned_attach_sanitizes_session_id():
+    ws = make_dir()
+    sdir = os.path.join(ws, ".soloua_sessions")
+    os.makedirs(sdir)
+    bad = "../../" + os.path.basename(ws) + "-escaped"
+    with open(os.path.join(sdir, "bad.json"), "w") as f:
+        json.dump({"session_id": bad, "model": "mock/model", "reasoning_effort": "medium",
+                   "temperature": 1, "stream": True,
+                   "messages": [{"role": "system", "content": "sys"},
+                                {"role": "user", "content": "old"},
+                                {"role": "assistant", "content": "old reply"}]}, f)
+    root = os.path.dirname(ws)
+    srv = RuleServer({"hello": [{"role": "assistant", "content": "fresh"}]})
+    web = Web(root, srv)
+    try:
+        st, created = web.create(ws, session_id="bad")
+        base.check(st == 200, "pane attaches the session", str(created))
+        p = created["id"]
+        st, status = web.op(p, "status")
+        base.check(status.get("session_id") == "bad",
+                   "pinned session id is the file name", str(status))
+        web.send_turn(p, "hello")
+        escaped = os.path.normpath(os.path.join(sdir, bad + ".json"))
+        base.check(not os.path.exists(escaped), "pinned save stays inside .soloua_sessions", escaped)
+        with open(os.path.join(sdir, "bad.json")) as f:
+            saved = json.load(f)
+        base.check(saved.get("session_id") == "bad",
+                   "saved session adopts the pinned id", str(saved.get("session_id")))
+    finally:
+        web.close()
+        srv.close()
+
+
 def test_dead_pane_request_fails_fast():
     ws = make_dir()
     root = os.path.dirname(ws)
@@ -1787,6 +1820,7 @@ def main():
         test_queued_sends_and_unqueue,
         test_chat_tools_and_pinned_session,
         test_resume_new_and_attach_pane,
+        test_pinned_attach_sanitizes_session_id,
         test_parallel_panes,
         test_cancel_running_turn,
         test_cancel_idle_pane_stays_alive,
