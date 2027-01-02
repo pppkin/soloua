@@ -102,13 +102,6 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
 /* ------------------------------------------------------------------------- */
 /* Agent loop                                                                */
 
-static void usage_totals(long long *pt, long long *ct, long long *tt) {
-  json_object *us = SSN ? G(SSN, "usage") : 0;
-  *pt = us ? jll(us, "prompt_tokens") : 0;
-  *ct = us ? jll(us, "completion_tokens") : 0;
-  *tt = us ? jll(us, "total_tokens") : 0;
-}
-
 int ask(const char *in, json_object *images) {
   soloua_ctx *ctx = SOLOUA_CUR;
   double t0 = now_mono();
@@ -198,11 +191,11 @@ int ask(const char *in, json_object *images) {
     if(tc && json_object_get_type(tc) == json_type_array && json_object_array_length(tc) > 0) {
       int ran = 0;
       long long up0 = 0, uc0 = 0, ut0 = 0, up1 = 0, uc1 = 0, ut1 = 0;
-      usage_totals(&up0, &uc0, &ut0);
+      usage_totals(&up0, &uc0, &ut0, 0);
       rc = execute_tool_calls(tc, &ran);
       /* Tools that spend tokens on our behalf (subagent) record them in the
          session usage; count that delta in this turn's totals. */
-      usage_totals(&up1, &uc1, &ut1);
+      usage_totals(&up1, &uc1, &ut1, 0);
       tpt += up1 - up0;
       tct += uc1 - uc0;
       ttt += ut1 - ut0;

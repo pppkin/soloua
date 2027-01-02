@@ -100,6 +100,7 @@ int export_session(const char *path);
 void fork_session(const char *name);
 void free_models(void);
 void record_usage(json_object *u);
+void usage_totals(long long *pt, long long *ct, long long *tt, int *reqs);
 void refresh_models(void);
 void refresh_system_message(void);
 void reset_current_session(const char *name);

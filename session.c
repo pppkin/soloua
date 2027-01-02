@@ -351,6 +351,15 @@ void sync_globals_from_session(void) {
 /* ------------------------------------------------------------------------- */
 /* Session helpers: usage, defaults, resume, export                          */
 
+/* Session usage totals gathered so far (zero when nothing was recorded). */
+void usage_totals(long long *pt, long long *ct, long long *tt, int *reqs) {
+  json_object *us = SSN ? G(SSN, "usage") : 0;
+  if(pt) *pt = us ? jll(us, "prompt_tokens") : 0;
+  if(ct) *ct = us ? jll(us, "completion_tokens") : 0;
+  if(tt) *tt = us ? jll(us, "total_tokens") : 0;
+  if(reqs) *reqs = us ? (int)jll(us, "requests") : 0;
+}
+
 void record_usage(json_object *u) {
   if(!SSN || !u || json_object_get_type(u) != json_type_object) return;
   json_object *us = G(SSN, "usage");

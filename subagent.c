@@ -99,14 +99,6 @@ static void sa_child_fail(int fd, int rc, const char *err) {
   json_object_put(done);
 }
 
-static void sa_usage_totals(long long *pt, long long *ct, long long *tt, int *reqs) {
-  json_object *us = SSN ? G(SSN, "usage") : 0;
-  *pt = us ? jll(us, "prompt_tokens") : 0;
-  *ct = us ? jll(us, "completion_tokens") : 0;
-  *tt = us ? jll(us, "total_tokens") : 0;
-  if(reqs) *reqs = us ? (int)jll(us, "requests") : 0;
-}
-
 static char *sa_last_reply(void) {
   json_object *ms = SSN ? G(SSN, "messages") : 0;
   if(!ms || json_object_get_type(ms) != json_type_array) return 0;
@@ -161,9 +153,9 @@ static void sa_child_run(int fd_out, const char *prompt, const char *sid,
 
   long long pt0, ct0, tt0, pt1, ct1, tt1;
   int rq0 = 0, rq1 = 0;
-  sa_usage_totals(&pt0, &ct0, &tt0, &rq0);
+  usage_totals(&pt0, &ct0, &tt0, &rq0);
   rc = ask(prompt, 0);
-  sa_usage_totals(&pt1, &ct1, &tt1, &rq1);
+  usage_totals(&pt1, &ct1, &tt1, &rq1);
 
   json_object *done = json_object_new_object();
   A(done, "rc", N(rc));
