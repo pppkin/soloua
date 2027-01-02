@@ -140,6 +140,10 @@ turn state is never confused by a child. Background jobs forward no events;
 their progress is in their session file (openable as a web pane), and their
 reply arrives when collected with `wait`.
 
+The child's own turn still fires the plugin `turn_end` hook, with
+`"subagent": true` in its context so plugins can tell it is a subagent turn
+instead of a main agent turn.
+
 Front ends render blocking nested events under the parent tool item:
 
 - `soloua-web` shows them live inside the running tool card and hides them once

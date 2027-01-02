@@ -1261,6 +1261,7 @@ void plugin_turn_end_hook(const char *status, const char *reply, long long durat
   ctx_common(ctx, "turn_end");
   A(ctx, "status", S(status ? status : "ok"));
   A(ctx, "duration_ms", json_object_new_int64(duration_ms > 0 ? duration_ms : 0));
+  A(ctx, "subagent", B((SOLOUA_CUR && SOLOUA_CUR->subagent_depth > 0) ? 1 : 0));
   A(ctx, "reply", S(r));
   if(SSN) {
     const char *nm = GS(SSN, "name");

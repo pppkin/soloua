@@ -3528,6 +3528,8 @@ def test_plugins_hooks_and_abi():
               "turn_end carries session id and cwd", str(tc))
         check(isinstance(tc.get("duration_ms"), int) and tc["duration_ms"] >= 0,
               "turn_end carries turn duration", str(tc))
+        check(tc.get("subagent") is False,
+              "turn_end marks the main agent turn", str(tc))
     srv2 = Server([])
     r2 = run(None, args=[], server=srv2, workdir=d, input_text="/plugins\n/quit\n")
     srv2.close()
@@ -3537,6 +3539,31 @@ def test_plugins_hooks_and_abi():
     contains(r2["out"], "demo hooks plugin", "/plugins shows description")
     contains(r2["out"], os.path.join(pdir, "demo.so"), "/plugins shows plugin path")
     contains(r2["out"], "fail_closed", "/plugins shows fail_closed flag")
+
+
+def test_plugin_turn_end_subagent_marker():
+    d = make_workdir()
+    pdir = os.path.join(d, ".soloua", "plugins")
+    build_test_plugin(os.path.join(pdir, "demo.so"), PLUGIN_DEMO_SRC)
+    notify = os.path.join(d, "notify.log")
+    r = run([
+        tool_call("subagent", {"prompt": "child task"}),
+        {"role": "assistant", "content": "child reply"},
+        {"role": "assistant", "content": "parent final"},
+    ], workdir=d, env={"SOLOUA_TEST_NOTIFY": notify})
+    check(r["rc"] == 0, "subagent plugin run exits 0", str(r["err"]))
+    lines = [l for l in open(notify).read().splitlines() if l.strip()]
+    check(len(lines) == 2, "turn_end hook fires for child and parent turns", str(lines))
+    if len(lines) == 2:
+        child, parent = json.loads(lines[0]), json.loads(lines[1])
+        check(child.get("subagent") is True,
+              "child turn_end is marked as a subagent turn", str(child))
+        check(child.get("reply") == "child reply",
+              "child turn_end carries the subagent reply", str(child))
+        check(parent.get("subagent") is False,
+              "parent turn_end is marked as the main agent turn", str(parent))
+        check(child.get("session_id") != parent.get("session_id"),
+              "child and parent turn_end report their own sessions", str((child, parent)))
 
 
 def test_plugin_discovery_override():
@@ -5143,6 +5170,7 @@ def main():
         test_skills_discovery_and_invocation,
         test_plugin_worker_stdout_is_isolated,
         test_plugins_hooks_and_abi,
+        test_plugin_turn_end_subagent_marker,
         test_plugin_discovery_override,
         test_plugin_failures_and_timeout,
         test_plugin_reload_and_toggle,

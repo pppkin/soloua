@@ -258,6 +258,7 @@ Context:
   "event": "turn_end",
   "status": "ok",
   "duration_ms": 12345,
+  "subagent": false,
   "reply": "final assistant text...",
   "session_name": "...",
   "session_id": "...",
@@ -266,9 +267,12 @@ Context:
 ```
 
 `status` is `ok`, `error`, or `interrupted`. `duration_ms` is the wall-clock
-duration of the turn in milliseconds. `reply` is the last non-empty
-assistant content in the turn, capped at 4096 bytes followed by
-`...[truncated]`. `session_name` is omitted if the session has no name.
+duration of the turn in milliseconds. `subagent` is `true` when the turn ran
+inside a `subagent` child and `false` for the main agent's own turns; plugins
+that only care about the main agent can ignore `subagent: true` events.
+`reply` is the last non-empty assistant content in the turn, capped at 4096
+bytes followed by `...[truncated]`. `session_name` is omitted if the session
+has no name.
 
 ## Failure policy
 
