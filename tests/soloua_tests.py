@@ -597,6 +597,16 @@ def test_client_identity_headers():
           "new session id sent after /clear")
 
 
+def test_provider_header_injection_blocked():
+    srv = Server([{"role": "assistant", "content": "ok"}])
+    r = run(None, server=srv, env={"SOLOUA_API_KEY": "key\r\nX-Evil: 1"})
+    srv.close()
+    hdr = r["server"].post_headers[0] if r["server"].post_headers else {}
+    check("x-evil" not in hdr and not any("\n" in v or "\r" in v for v in hdr.values()),
+          "provider header values cannot inject line breaks", str(hdr))
+    check("authorization" not in hdr, "a multi-line credential is dropped", str(hdr))
+
+
 def test_startup_does_not_auto_resume():
     d = make_workdir()
     srv1 = Server([{"role": "assistant", "content": "old answer"}])
@@ -4640,6 +4650,7 @@ def main():
         test_streaming_and_fallback,
         test_stream_parser_state_edges,
         test_client_identity_headers,
+        test_provider_header_injection_blocked,
         test_startup_does_not_auto_resume,
         test_empty_sessions_not_archived_or_listed,
         test_client_header_config,

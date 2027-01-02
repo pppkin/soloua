@@ -27,24 +27,29 @@ static size_t wcb(void *c, size_t s, size_t n, void *u) {
   return len;
 }
 
+/* Adds "name: value"; values carrying a line break would inject headers. */
+static void hdr_add(struct curl_slist **h, const char *name, const char *value) {
+  if(!name || !*name || !value || strpbrk(value, "\r\n")) return;
+  BUF b; bg(&b);
+  bf(&b, "%s: %s", name, value);
+  *h = curl_slist_append(*h, b.p);
+  bfree(&b);
+}
+
 static struct curl_slist *provider_headers(const char *accept) {
   struct curl_slist *h = 0;
-  char a[4096];
   h = curl_slist_append(h, "Content-Type: application/json");
-  snprintf(a, sizeof a, "Accept: %s", accept ? accept : "application/json");
-  h = curl_slist_append(h, a);
-  snprintf(a, sizeof a, "User-Agent: %s", (UA && *UA) ? UA : DEFAULT_USER_AGENT);
-  h = curl_slist_append(h, a);
+  hdr_add(&h, "Accept", accept ? accept : "application/json");
+  hdr_add(&h, "User-Agent", (UA && *UA) ? UA : DEFAULT_USER_AGENT);
   if(SESS_HDR && *SESS_HDR && SSN) {
     const char *sid = GS(SSN, "session_id");
-    if(sid && *sid) {
-      snprintf(a, sizeof a, "%s: %s", SESS_HDR, sid);
-      h = curl_slist_append(h, a);
-    }
+    if(sid && *sid) hdr_add(&h, SESS_HDR, sid);
   }
   if(KEY && *KEY) {
-    snprintf(a, sizeof a, "Authorization: Bearer %s", KEY);
-    h = curl_slist_append(h, a);
+    BUF b; bg(&b);
+    bf(&b, "Bearer %s", KEY);
+    hdr_add(&h, "Authorization", b.p);
+    bfree(&b);
   }
   return h;
 }
@@ -71,6 +76,7 @@ static void hc(const char *m, const char *p, const char *body, int w) {
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 600L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     if(body && *body) {
       curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
       curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
@@ -189,6 +195,7 @@ static void hcs(const char *m, const char *p, const char *body, int w) {
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 600L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     if(body && *body) {
       curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
       curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
