@@ -157,6 +157,13 @@ Each event is a JSON object string with a `type`:
 | `context_compacted` | `before`, `after`, `kept_from` | compaction ran |
 | `turn_end` | `status`, `model`, `duration`, `requests`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `reply` | end of every turn |
 
+Events of a running `subagent` are the display events above (`text`,
+`text_delta`, `text_end`, `reasoning`, `reasoning_end`, `tool_start`,
+`tool_end`, `notice`, `provider_error`, `context_compacted`) with an extra
+`sub` field holding the parent tool call id. Lifecycle events (`request`,
+`response_ready`, `stream_start`, `turn_end`) are never nested: they always
+describe the top-level turn.
+
 Engine events carry model/semantic data; rendering (colors, compact status
 lines, verbose blocks, truncation for display) belongs to the front end.
 
@@ -170,7 +177,7 @@ lines, verbose blocks, truncation for display) belongs to the front end.
 | `config` | `action`: show/path/schema/init | `text` (preformatted report) |
 | `new` | `name`? | `ok` |
 | `clear` | | `ok` |
-| `resume` | `id`? | `sessions` array, or `resumed` |
+| `resume` | `id`? | `sessions` array (rows carry `parent_session` for subagent sessions), or `resumed` |
 | `session_info` | | session_id, name, last_user, last_assistant |
 | `transcript` | | messages (role, content, reasoning, tool_calls, tool_call_id, images count; no system prompt, no image payloads), compaction (`first_kept_index`, `tokens_before`) when present |
 | `fork` | `name`? | session_id |

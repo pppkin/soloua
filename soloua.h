@@ -34,6 +34,10 @@ struct soloua_ctx {
   /* runtime */
   int session_pinned; /* soloua_attach(): save only to .soloua_sessions/<id>.json */
   volatile sig_atomic_t in;
+  const char *tool_id; /* tool call id of the running tool, for nested event tags */
+  int subagent_depth;  /* >0 inside a subagent run: no nested subagent tool */
+  char **tool_allow;   /* optional tool name allowlist (subagent `tools` arg) */
+  int ntool_allow;
   json_object *ssn;
   char **models;
   int nmodels;
@@ -97,6 +101,8 @@ typedef struct {
 int tool_catalog_count(void);
 int tool_catalog_get(int idx, TOOL_ENTRY *e);
 int tool_catalog_find(const char *name, TOOL_ENTRY *e);
+/* Honours the active context's tool scope (subagent depth and allowlist). */
+int tool_allowed(const char *name);
 json_object *tool_build_schema(void); /* new array of OpenAI tool objects */
 int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, double deadline);
 void tool_custom_load_layers(void);
@@ -139,6 +145,9 @@ void plugin_turn_end_hook(const char *status, const char *reply, long long durat
 int run_codemode_tool(json_object *args, TOOLRES *res);
 int run_custom_tool(json_object *def, json_object *args, TOOLRES *res, double deadline);
 char *codemode_declaration(const TOOL_DEF *d);
+
+/* Subagent (subagent.c): one forked engine turn on a pinned session. */
+int run_subagent_tool(json_object *args, TOOLRES *res, double deadline);
 
 /* Session save (session.c) */
 void session_save(void);

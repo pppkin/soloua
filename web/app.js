@@ -263,16 +263,39 @@ function toolNode(tool) {
   const args = typeof tool.args === "string" ? tool.args : JSON.stringify(tool.args || {});
   s.appendChild(el("span", "tool-args", " " + truncate(args, 140)));
   d.appendChild(s);
+  d.appendChild(el("div", "sub-log"));
   d.appendChild(el("pre", "tool-out"));
   tool._node = d;
   paintTool(tool);
   return d;
 }
 
+// Nested progress of a running subagent: one line per nested tool call or
+// notice. It disappears when the parent tool ends and its output takes over.
+function paintSub(tool) {
+  const box = tool._node && tool._node.querySelector(".sub-log");
+  if (!box) return;
+  const log = tool.sub || [];
+  box.hidden = !(tool.running && log.length);
+  if (box.hidden) return;
+  box.replaceChildren();
+  for (const entry of log) {
+    const line = el("div", "sub-line" + (entry.error ? " error" : ""));
+    if (entry.text !== undefined) {
+      line.textContent = entry.text;
+    } else {
+      const args = typeof entry.args === "string" ? entry.args : JSON.stringify(entry.args || {});
+      line.textContent = `${entry.name} ${truncate(args, 100)}`;
+    }
+    box.appendChild(line);
+  }
+}
+
 function paintTool(tool) {
   const d = tool._node;
   if (!d) return;
   d.className = "tool" + (tool.error ? " tool-error" : "") + (tool.running ? " tool-running" : "");
+  paintSub(tool);
   const out = d.querySelector(".tool-out");
   if (!out) return;
   out.textContent = tool.running ? "running..." : (tool.output === null || tool.output === undefined ? "" : tool.output);
@@ -396,7 +419,31 @@ function findTool(p, id, name) {
 // ---------------------------------------------------------------------------
 // Engine events
 
+// Events of a running subagent carry "sub": the parent tool call id. They
+// only decorate that tool item; pane-level state stays with the parent turn.
+function applySubEvent(p, ev) {
+  const tool = findTool(p, ev.sub);
+  if (!tool) return;
+  if (!tool.sub) tool.sub = [];
+  if (ev.type === "tool_start") {
+    tool.sub.push({ name: ev.name || "tool", args: ev.args || {}, running: true, error: false });
+  } else if (ev.type === "tool_end") {
+    const entry = [...tool.sub].reverse().find((e) => e.running && (!ev.name || e.name === ev.name));
+    if (entry) {
+      entry.running = false;
+      entry.error = !!ev.is_error;
+    }
+  } else if (ev.type === "notice") {
+    tool.sub.push({ text: ev.text || "" });
+  }
+  paintTool(tool);
+}
+
 function applyEvent(p, ev) {
+  if (ev.sub) {
+    applySubEvent(p, ev);
+    return;
+  }
   switch (ev.type) {
     case "request":
       p.cur = null;
@@ -1139,36 +1186,49 @@ async function openSessionsDialog(p) {
   dlg.querySelector(".dlg-hint").textContent = busy
     ? "A turn is running. Resume or start a session once it ends."
     : "Resume a saved session in this workspace, or start a new one.";
-  list.replaceChildren();
   let sessions = [];
+  let listErr = "";
   try {
     sessions = (await op(p, "resume", {})).sessions || [];
   } catch (e) {
-    list.appendChild(el("li", "error", String(e.message || e)));
+    listErr = String(e.message || e);
   }
-  for (const s of sessions) {
-    const li = el("li", (s.id === p.sessionId ? "current" : "") + (busy ? " busy" : ""));
-    const title = (s.name && s.name !== "-" ? s.name : String(s.id).slice(0, 8)) + ` · ${s.messages} msgs`;
-    li.appendChild(el("div", "s-title", title));
-    li.appendChild(el("div", "s-meta", `${s.date} · ${s.summary}`));
-    if (!busy) {
-      const resume = async () => {
-        try {
-          await op(p, "resume", { id: s.id });
-          dlg.close();
-          await syncPane(p);
-        } catch (e) {
-          pushItem(p, { kind: "error", text: String(e.message || e) });
-        }
-      };
-      li.tabIndex = 0;
-      li.onclick = resume;
-      li.onkeydown = (e) => {
-        if (e.key === "Enter") resume();
-      };
+  const showSub = $("show-subagents");
+  try { showSub.checked = localStorage.getItem("soloua.showSubagents") === "1"; } catch { /* ignore */ }
+  const render = () => {
+    list.replaceChildren();
+    if (listErr) list.appendChild(el("li", "error", listErr));
+    for (const s of sessions) {
+      if (s.parent_session && !showSub.checked) continue;
+      const li = el("li", (s.id === p.sessionId ? "current" : "") + (busy ? " busy" : ""));
+      const title = (s.name && s.name !== "-" ? s.name : String(s.id).slice(0, 8)) + ` · ${s.messages} msgs`;
+      if (s.parent_session) title += " · subagent";
+      li.appendChild(el("div", "s-title", title));
+      li.appendChild(el("div", "s-meta", `${s.date} · ${s.summary}`));
+      if (!busy) {
+        const resume = async () => {
+          try {
+            await op(p, "resume", { id: s.id });
+            dlg.close();
+            await syncPane(p);
+          } catch (e) {
+            pushItem(p, { kind: "error", text: String(e.message || e) });
+          }
+        };
+        li.tabIndex = 0;
+        li.onclick = resume;
+        li.onkeydown = (e) => {
+          if (e.key === "Enter") resume();
+        };
+      }
+      list.appendChild(li);
     }
-    list.appendChild(li);
-  }
+  };
+  showSub.onchange = () => {
+    try { localStorage.setItem("soloua.showSubagents", showSub.checked ? "1" : "0"); } catch { /* ignore */ }
+    render();
+  };
+  render();
   $("new-session").disabled = busy;
   $("new-session").onclick = async () => {
     try {

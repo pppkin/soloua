@@ -72,6 +72,13 @@ static const char CODEMODE_PARAMS[] =
   "{\"type\":\"object\",\"properties\":{"
   "\"code\":{\"type\":\"string\",\"description\":\"Raw Lua 5.1 (LuaJIT) source, not Python or Lua 5.2+ syntax: no //, &, |, ~, <<, >>, goto, or table.unpack; use /, bit.*, and global unpack.\"}},"
   "\"required\":[\"code\"]}";
+static const char SUBAGENT_PARAMS[] =
+  "{\"type\":\"object\",\"properties\":{"
+  "\"prompt\":{\"type\":\"string\",\"description\":\"Complete, self-contained task brief. The subagent starts with a fresh context and sees only this text.\"},"
+  "\"session\":{\"type\":\"string\",\"description\":\"Subagent session id (from a previous subagent result line `session: <id>`) to resume: its messages become the subagent's context.\"},"
+  "\"model\":{\"type\":\"string\",\"description\":\"Model id for the subagent. A fresh session without model uses the parent's model; a resumed session without model keeps the session's saved model. The choice persists in the session.\"},"
+  "\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Allowlist of tool names for this run only. Omit for every tool except subagent. Unknown names are an error.\"}},"
+  "\"required\":[\"prompt\"]}";
 static const char RECALL_PARAMS[] =
   "{\"type\":\"object\",\"properties\":{"
   "\"query\":{\"type\":\"string\",\"description\":\"Case-insensitive keyword to search in original messages and tool output\"},"
@@ -122,6 +129,9 @@ static const TOOL_DEF DEFS[] = {
   { "codemode", CODEMODE_DESC,
     "Use codemode to batch independent tool calls, chain them, or filter large output, instead of many separate calls.",
     CODEMODE_PARAMS, NULL },
+  { "subagent", "Delegate a self-contained task to a subagent: a fresh agent turn with its own system prompt, messages, compaction and pinned session file, whose progress streams back as nested events. Returns the subagent's final reply and a `session: <id>` line; pass that id as `session` to continue the same subagent later. A subagent can override model and tool scope per call but cannot call subagent itself.",
+    "Use subagent to keep a big side task out of your context and to pair a strong planning model with a cheaper model that iterates. Put the whole brief in prompt: the subagent sees nothing of this conversation. Resume its session id instead of restating the task when more iterations are needed.",
+    SUBAGENT_PARAMS, "string" },
   { "recall", "Read the original conversation history that was compacted out of the current context. Search with query, or read one message by index (#N from the summary/ledger); offset/limit page through a message. Only available after context compaction.",
     NULL, RECALL_PARAMS, "string" }
 };
@@ -467,12 +477,27 @@ static json_object *catalog_params(const TOOL_ENTRY *e) {
   return params;
 }
 
+/* The catalog is the full superset; a context's scope filters what it may
+   see and call: a subagent never gets the subagent tool, and an explicit
+   `tools` allowlist narrows the set further. */
+int tool_allowed(const char *name) {
+  if(!name || !*name) return 0;
+  if(!strcmp(name, "subagent") && SOLOUA_CUR && SOLOUA_CUR->subagent_depth > 0) return 0;
+  if(SOLOUA_CUR && SOLOUA_CUR->tool_allow) {
+    for(int i = 0; i < SOLOUA_CUR->ntool_allow; i++)
+      if(!strcmp(SOLOUA_CUR->tool_allow[i], name)) return 1;
+    return 0;
+  }
+  return 1;
+}
+
 json_object *tool_build_schema(void) {
   json_object *arr = json_object_new_array();
   int n = tool_catalog_count();
   for(int i = 0; i < n; i++) {
     TOOL_ENTRY e;
     if(!tool_catalog_get(i, &e)) continue;
+    if(!tool_allowed(e.name)) continue;
     if(!strcmp(e.name, "recall") && !tuck_has_compaction()) continue;
     schema_append(arr, e.name, e.description, catalog_params(&e));
   }
@@ -491,6 +516,8 @@ int tool_collect_callable(TOOL_DEF **defs_out, char ***owned_params_out) {
     TOOL_ENTRY e;
     if(!tool_catalog_get(i, &e)) continue;
     if(!strcmp(e.name, "codemode")) continue;
+    if(!strcmp(e.name, "subagent")) continue;
+    if(!tool_allowed(e.name)) continue;
     if(!strcmp(e.name, "recall") && !tuck_has_compaction()) continue;
     defs[k].name = e.name;
     defs[k].description = e.description;
@@ -1760,6 +1787,14 @@ int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, 
     terr(res, "Scripts cannot call codemode; use the other tools directly.");
     return 0;
   }
+  if(nested && !strcmp(name, "subagent")) {
+    terr(res, "Scripts cannot call subagent; call it directly.");
+    return 0;
+  }
+  if(!tool_allowed(name)) {
+    terr(res, "%s is not available in this subagent's tool list", name);
+    return 0;
+  }
   if(args && json_object_get_type(args) != json_type_object) {
     terr(res, "%s: tool arguments must be a JSON object", name);
     return 0;
@@ -1784,6 +1819,7 @@ int tool_execute(const char *name, json_object *args, TOOLRES *res, int nested, 
     else if(!strcmp(name, "ls")) tool_ls(args, res);
     else if(!strcmp(name, "define_tool")) tool_define_tool(args, res);
     else if(!strcmp(name, "codemode")) run_codemode_tool(args, res);
+    else if(!strcmp(name, "subagent")) run_subagent_tool(args, res, deadline);
     else if(!strcmp(name, "recall")) {
       if(!tuck_has_compaction()) terr(res, "No compacted history; recall is only available after context compaction.");
       else tuck_recall_tool(args, res);

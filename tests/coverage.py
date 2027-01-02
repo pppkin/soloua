@@ -19,8 +19,8 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRCS = ["main.c", "engine.c", "config.c", "provider.c", "session.c", "skills.c",
-        "agent.c", "ops.c", "util.c", "tools.c", "codemode.c", "tuck.c", "mcp.c",
-        "plugin.c"]
+        "agent.c", "ops.c", "util.c", "tools.c", "codemode.c", "subagent.c", "tuck.c",
+        "mcp.c", "plugin.c"]
 
 # Aggregate floors, in percent. Update deliberately when coverage changes.
 MIN_LINE = 90.0

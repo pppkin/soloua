@@ -62,7 +62,9 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
       A(ev, "args", json_object_get(args));
       if(id && *id) A(ev, "id", S(id));
       eng_emit(ev);
+      ctx->tool_id = id;
       tool_execute(name, args, &res, 0, 0);
+      ctx->tool_id = 0;
       if(res.dispatched) ran++;
       out_text = xstrdup(res.text ? res.text : "");
       json_object *ev2 = ev_new("tool_end");
@@ -99,6 +101,13 @@ static int execute_tool_calls(json_object *tc, int *ran_out) {
 
 /* ------------------------------------------------------------------------- */
 /* Agent loop                                                                */
+
+static void usage_totals(long long *pt, long long *ct, long long *tt) {
+  json_object *us = SSN ? G(SSN, "usage") : 0;
+  *pt = us ? jll(us, "prompt_tokens") : 0;
+  *ct = us ? jll(us, "completion_tokens") : 0;
+  *tt = us ? jll(us, "total_tokens") : 0;
+}
 
 int ask(const char *in, json_object *images) {
   soloua_ctx *ctx = SOLOUA_CUR;
@@ -188,7 +197,15 @@ int ask(const char *in, json_object *images) {
     session_save();
     if(tc && json_object_get_type(tc) == json_type_array && json_object_array_length(tc) > 0) {
       int ran = 0;
+      long long up0 = 0, uc0 = 0, ut0 = 0, up1 = 0, uc1 = 0, ut1 = 0;
+      usage_totals(&up0, &uc0, &ut0);
       rc = execute_tool_calls(tc, &ran);
+      /* Tools that spend tokens on our behalf (subagent) record them in the
+         session usage; count that delta in this turn's totals. */
+      usage_totals(&up1, &uc1, &ut1);
+      tpt += up1 - up0;
+      tct += uc1 - uc0;
+      ttt += ut1 - ut0;
       json_object_put(p);
       json_object_put(d);
       if(rc) break;

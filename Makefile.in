@@ -43,7 +43,7 @@ SHLIB_LDFLAGS = @SHLIB_LDFLAGS@
 RPATH = @RPATH@
 LIB_FLAGS = @LIB_FLAGS@
 SRCS = main.c engine.c config.c provider.c session.c skills.c agent.c ops.c \
-       util.c tools.c codemode.c tuck.c mcp.c plugin.c
+       util.c tools.c codemode.c subagent.c tuck.c mcp.c plugin.c
 WEB = soloua-web
 WEB_SRCS = web.c worker.c
 WEB_OBJS = web.o worker.o

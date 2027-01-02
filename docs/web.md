@@ -116,7 +116,12 @@ libsoloua
 ```
 
 A pane is one engine worker process owning one context, one pinned session
-(`soloua_attach`), and one working directory. The engine keeps module state in
+(`soloua_attach`), and one working directory. A `subagent` call runs inside
+that worker: the engine forks a child turn on its own pinned session, so the
+broker needs no subagent concept; it just forwards the nested events, which
+carry `"sub": "<parent tool call id>"`. The broker skips those for its pane
+turn state and live snapshot, and `app.js` renders them inside the running
+tool card until the parent tool output arrives. The engine keeps module state in
 process globals and forks for provider calls, sandboxed codemode, shell tools,
 MCP servers, and plugin hooks, so process-per-pane is the only concurrency
 model that needs no engine changes and gives crash isolation for free. The
@@ -253,6 +258,11 @@ ops.
 Panes whose transcript is empty have no active session on screen, so
 selecting or loading one opens the session list once when the workspace has
 saved sessions to offer, instead of leaving a blank chat view.
+
+Subagent sessions are ordinary sessions in `.soloua_sessions` with a
+`parent_session` field; `op resume` rows include it, the Sessions dialog hides
+them behind a "Show subagent sessions" checkbox by default, and any of them
+can be opened as a pane or resumed by the parent agent by id.
 
 Reloading the page reconnects to the panes the broker still has open and
 reloads their state; turns keep running in their worker regardless of the

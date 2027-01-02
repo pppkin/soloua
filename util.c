@@ -90,6 +90,79 @@ void read_fd_until(int fd, BUF *b, double deadline, int *status) {
   }
 }
 
+/* ------------------------------------------------------------------------- */
+/* Line-based JSON IPC for forked workers                                    */
+
+#define IPC_JSON (JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE)
+
+int ipc_send_json(int fd, json_object *o) {
+  const char *s = json_object_to_json_string_ext(o, IPC_JSON);
+  if(!s) return -1;
+  if(write_all(fd, s, strlen(s)) != 0) return -1;
+  return write_all(fd, "\n", 1);
+}
+
+int ipc_extract_line(BUF *acc, char **line) {
+  if(acc->n == 0) return 0;
+  char *nl = memchr(acc->p, '\n', acc->n);
+  if(!nl) return 0;
+  size_t len = (size_t)(nl - acc->p);
+  if(len > 0 && acc->p[len - 1] == '\r') len--;
+  *line = xstrndup(acc->p, len);
+  size_t consumed = (size_t)(nl - acc->p) + 1;
+  size_t rest = acc->n - consumed;
+  if(rest) memmove(acc->p, nl + 1, rest);
+  acc->n = rest;
+  if(acc->p) acc->p[acc->n] = 0;
+  return 1;
+}
+
+int ipc_read_line(int fd, BUF *acc, char **line, double deadline,
+                  volatile sig_atomic_t *cancel, int *status) {
+  *line = 0;
+  *status = IPC_LINE;
+  if(ipc_extract_line(acc, line)) return 0;
+  char tmp[65536];
+  for(;;) {
+    if(cancel && *cancel) { *status = IPC_INTERRUPTED; return -1; }
+    double wait = 0.1;
+    int timed = 0;
+    if(deadline > 0) {
+      timed = 1;
+      double rem = deadline - now_mono();
+      if(rem <= 0) { *status = IPC_TIMEOUT; return -1; }
+      if(rem < wait) wait = rem;
+    }
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    struct timeval tv;
+    tv.tv_sec = (time_t)wait;
+    tv.tv_usec = (suseconds_t)((wait - (double)tv.tv_sec) * 1000000.0);
+    if(tv.tv_usec < 0) tv.tv_usec = 0;
+    int sr = select(fd + 1, &rfds, 0, 0, (timed || cancel) ? &tv : 0);
+    if(sr < 0) {
+      if(errno == EINTR) continue;
+      *status = IPC_ERROR;
+      return -1;
+    }
+    if(sr == 0) continue;
+    ssize_t n = read(fd, tmp, sizeof tmp);
+    if(n < 0) {
+      if(errno == EINTR) continue;
+      *status = IPC_ERROR;
+      return -1;
+    }
+    if(n == 0) {
+      if(ipc_extract_line(acc, line)) return 0;
+      *status = IPC_EOF;
+      return -1;
+    }
+    ba(acc, tmp, (size_t)n);
+    if(ipc_extract_line(acc, line)) return 0;
+  }
+}
+
 static char *CFG_EXPLICIT_ARG = 0;
 
 void config_dir_set_explicit(const char *path) {

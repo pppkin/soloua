@@ -41,11 +41,14 @@ make dist        # requires a git checkout; distcheck builds and tests the tarba
 - `tools.c` — built-in tools, custom tool definitions/schema, bash runner.
 - `codemode.c` — LuaJIT sandbox, fork worker IPC, tool bridge, store, discovery, output format.
 - `mcp.c` — minimal MCP stdio/HTTP client: config discovery, initialize/tools/list/tools/call, exposed as `mcp__<server>__<tool>`.
+- `subagent.c` — the `subagent` tool: one forked engine turn on a pinned session, nested event forwarding, model and tool scope.
 - `tuck.c` — context window resolution, deterministic compaction summary, and the `recall` tool.
 - `plugin.c` — shared-library hook plugins: discovery, probe worker, C ABI vtable, `call_tool` bridge, event chains and failure policy; public ABI in `soloua_plugin.h`.
 - `soloua.h` — internal shared types/API and the engine context used by modules.
 - `docs/library.md` — `libsoloua` public API, events, operations, linking.
 - `docs/codemode.md` — codemode contract; keep it in sync with behavior.
+- `docs/subagent.md` — subagent delegation contract: sessions, model and tool scope.
+- `docs/config.md`, `docs/instructions.md`, `docs/skills.md`, `docs/mcp.md`, `docs/plugins.md` — user-facing feature guides.
 - `docs/web.md` — `soloua-web` architecture, worker protocol, HTTP/SSE API, security constraints.
 - `tests/soloua_tests.py` — end-to-end tests against a scripted mock server.
 - `tests/soloua_web_tests.py` — end-to-end tests for `soloua-web` against mock providers.

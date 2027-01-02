@@ -14,6 +14,7 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 | [`docs/mcp.md`](docs/mcp.md) | MCP stdio / Streamable HTTP servers and per-project configuration |
 | [`docs/plugins.md`](docs/plugins.md) | Shared-library hook plugins and the C ABI |
 | [`docs/codemode.md`](docs/codemode.md) | LuaJIT codemode, custom tools, limits, and sandbox contract |
+| [`docs/subagent.md`](docs/subagent.md) | `subagent` delegation: fresh context, resumable sessions, model and tool scope |
 | [`docs/library.md`](docs/library.md) | `libsoloua` shared/static engine library: API, events, operations, linking |
 | [`docs/web.md`](docs/web.md) | `soloua-web` browser front end: panes, sessions, worker protocol, HTTP API |
 
@@ -28,6 +29,7 @@ A minimal coding agent in C99: a readline REPL, an OpenAI-compatible chat provid
 - Agent Skills (`SKILL.md`), MCP servers (stdio and Streamable HTTP), and local C ABI hook plugins (`user_prompt`, `pre_tool`, `post_tool`, `turn_end`).
 - `define_tool` custom LuaJIT tools persisted in project or global `tools.json`.
 - Deterministic context compaction (no model call); full history is kept and `recall` retrieves compacted messages and tool outputs.
+- `subagent` delegation: a forked agent turn with its own context, resumable pinned session, model override and per-call tool allowlist (see [`docs/subagent.md`](docs/subagent.md)).
 
 ## Build
 
@@ -192,7 +194,9 @@ Implementation: [`plugin.c`](plugin.c) and [`soloua_plugin.h`](soloua_plugin.h);
 
 ## Tools and Codemode
 
-The model directly calls nine built-in tools (`read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`, `define_tool`, `codemode`) plus any custom and MCP tools; after a context cut, `recall` becomes available. Codemode scripts can call every tool except `codemode`. Tool definitions and execution are in [`tools.c`](tools.c).
+The model directly calls ten built-in tools (`read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`, `define_tool`, `codemode`, `subagent`) plus any custom and MCP tools; after a context cut, `recall` becomes available. Codemode scripts can call every tool except `codemode` and `subagent`. Tool definitions and execution are in [`tools.c`](tools.c).
+
+`subagent` runs one forked agent turn in a fresh context and pinned session, streams its progress as nested events (`"sub"` field), and returns the final reply plus `session: <id>`. Pass that id back as `session` to continue iterating; `model` and `tools` narrow the run (`tools` per call, never granting `subagent` itself). See [`docs/subagent.md`](docs/subagent.md); implementation in [`subagent.c`](subagent.c).
 
 ```lua
 -- codemode: filter inside the sandbox; only the return value reaches the model
@@ -214,7 +218,7 @@ return {count = #lines, lines = lines}
 
 ## Tests and Troubleshooting
 
-`make test` runs `tests/soloua_tests.py` against a local mock OpenAI endpoint, covering provider schema, REPL commands, sessions, tools, custom tools, codemode, compaction and recall, Skills, plugins, and MCP. No network or API key is required. `make coverage` includes fork children via gcov dumps and enforces aggregate floors of 90% line and 64% branch coverage.
+`make test` runs `tests/soloua_tests.py` against a local mock OpenAI endpoint, covering provider schema, REPL commands, sessions, tools, custom tools, codemode, subagent, compaction and recall, Skills, plugins, and MCP. No network or API key is required. `make coverage` includes fork children via gcov dumps and enforces aggregate floors of 90% line and 64% branch coverage.
 
 | Symptom | Cause / fix |
 | --- | --- |

@@ -416,7 +416,7 @@ def test_schemas_and_provider():
     check(len(r["requests"]) == 1, "one request sent")
     req = r["requests"][0]
     names = [t["function"]["name"] for t in req.get("tools", [])]
-    check(names == ["read", "write", "edit", "bash", "grep", "find", "ls", "define_tool", "codemode"],
+    check(names == ["read", "write", "edit", "bash", "grep", "find", "ls", "define_tool", "codemode", "subagent"],
           "all built-in tools declared to model", str(names))
     check(req.get("tool_choice") == "auto", "tool_choice auto")
     check(req.get("stream") is True, "stream true by default")
@@ -3618,9 +3618,9 @@ def test_tool_catalog_and_custom_edges():
     contains(msgs[8], 'parameters schema must have type "object"', "non-object parameter type rejected")
     tools = [x["function"] for x in r["requests"][-1].get("tools", [])]
     names = [x["name"] for x in tools]
-    check(names[:9] == ["read", "write", "edit", "bash", "grep", "find", "ls", "define_tool", "codemode"],
+    check(names[:10] == ["read", "write", "edit", "bash", "grep", "find", "ls", "define_tool", "codemode", "subagent"],
           "catalog keeps built-ins first", str(names))
-    check(names[9:] == ["noparams", "typeless", "FooBar"],
+    check(names[10:] == ["noparams", "typeless", "FooBar"],
           "catalog lists custom tools after built-ins in order", str(names))
     byname = {x["name"]: x for x in tools}
     check(byname["noparams"]["parameters"] == {"type": "object", "properties": {}},
@@ -4365,6 +4365,207 @@ def test_build_configuration():
     check(ds.returncode != 0 and not packed and "needs a git checkout" in ds.stdout + ds.stderr,
           "make dist fails outside a git checkout", ds.stdout + ds.stderr)
 
+def test_subagent_basic_and_scope():
+    r = run([
+        tool_call("subagent", {"prompt": "summarize", "model": "mock/other",
+                               "tools": ["read", "grep"]}),
+        {"role": "assistant", "content": "child reply"},
+        {"role": "assistant", "content": "parent final"},
+    ], files={"a.txt": "x"})
+    check(r["rc"] == 0, "subagent turn exits 0", str(r["rc"]))
+    result = last_tool(r)
+    lines = result.splitlines()
+    check(lines and lines[0].startswith("session: "), "result starts with the session id line", result)
+    sub_id = lines[0][len("session: "):].strip()
+    check("child reply" in result, "result carries the child's final reply", result)
+    check("mock/other, 1 request, tokens 15 (prompt 10, completion 5)" in result,
+          "result carries a subagent stats line", result)
+    check(len(r["requests"]) == 3, "parent, child, parent requests", str(len(r["requests"])))
+    child = r["requests"][1]
+    check(child.get("model") == "mock/other", "subagent model override reaches the provider",
+          str(child.get("model")))
+    names = [t["function"]["name"] for t in child.get("tools", [])]
+    check(names == ["read", "grep"], "tools allowlist is the child's whole schema", str(names))
+    msgs = child.get("messages", [])
+    check([m["role"] for m in msgs] == ["system", "user"] and msgs[1]["content"] == "summarize",
+          "subagent starts with a fresh context holding only the prompt", str(msgs)[:300])
+    sp = msgs[0]["content"]
+    check("You are a subagent" in sp, "subagent system prompt announces the role", sp[-300:])
+    check("only these tools are callable in this run: read, grep" in sp,
+          "subagent system prompt states the tool restriction", sp[-400:])
+    check("parent final" in r["out"], "parent turn finishes after the subagent", r["out"])
+
+    sdir = os.path.join(r["dir"], ".soloua_sessions")
+    parent = json.load(open(os.path.join(r["dir"], ".soloua_sess.json")))
+    parent_id = parent.get("session_id")
+    check(parent.get("usage", {}).get("total_tokens") == 45,
+          "parent session usage includes the subagent's tokens", str(parent.get("usage")))
+    check([m["role"] for m in parent.get("messages", [])] ==
+          ["system", "user", "assistant", "tool", "assistant"],
+          "parent transcript keeps only the subagent tool result", str([m["role"] for m in parent.get("messages", [])]))
+    check(any(m.get("role") == "tool" and m.get("content", "").startswith("session: ")
+              for m in parent["messages"]), "parent tool message holds the subagent result", str(parent)[:200])
+    sub_path = os.path.join(sdir, sub_id + ".json")
+    check(os.path.exists(sub_path), "subagent session is a pinned session file", sub_path)
+    subs = json.load(open(sub_path))
+    check(subs.get("parent_session") == parent_id, "subagent session records its parent session", str(subs.get("parent_session")))
+    check(subs.get("model") == "mock/other", "subagent session records the model choice", str(subs.get("model")))
+    check([t["function"]["name"] for t in subs.get("tools", [])] == ["read", "grep"],
+          "subagent session records its tool scope", str([t["function"]["name"] for t in subs.get("tools", [])]))
+
+
+def test_subagent_defaults_and_resume():
+    r = run([
+        tool_call("subagent", {"prompt": "explore"}),
+        {"role": "assistant", "content": "child reply"},
+        {"role": "assistant", "content": "parent final"},
+    ])
+    child = r["requests"][1]
+    names = [t["function"]["name"] for t in child.get("tools", [])]
+    check("subagent" not in names, "subagent tool is hidden from subagents", str(names))
+    check("read" in names and "codemode" in names, "default subagent gets the normal tools", str(names))
+    check(child.get("model") == r["requests"][0].get("model"),
+          "subagent inherits the parent's model by default", str(child.get("model")))
+    check("Use subagent to delegate" in child["messages"][0]["content"],
+          "system prompt explains subagent delegation", child["messages"][0]["content"][:300])
+
+    d = make_workdir()
+    sdir = os.path.join(d, ".soloua_sessions")
+    os.makedirs(sdir)
+    sid = "abc12345-0000-4000-8000-000000000001"
+    with open(os.path.join(sdir, sid + ".json"), "w") as f:
+        json.dump({
+            "session_id": sid, "model": "mock/other", "reasoning_effort": "high",
+            "temperature": 0.7, "stream": False,
+            "messages": [
+                {"role": "system", "content": "old prompt"},
+                {"role": "user", "content": "previous task"},
+                {"role": "assistant", "content": "previous answer"},
+            ],
+        }, f)
+    r2 = run([
+        tool_call("subagent", {"prompt": "keep going", "session": sid}),
+        {"role": "assistant", "content": "continued"},
+        {"role": "assistant", "content": "parent done"},
+    ], workdir=d)
+    check(r2["rc"] == 0, "resumed subagent turn exits 0", str(r2["rc"]))
+    result = last_tool(r2)
+    check(result.startswith("session: " + sid), "resume result repeats the session id", result)
+    check("continued" in result, "resume result carries the new reply", result)
+    req = r2["requests"][1]
+    check(req.get("model") == "mock/other", "resume without model keeps the session model",
+          str(req.get("model")))
+    msgs = req.get("messages", [])
+    check([m["role"] for m in msgs] == ["system", "user", "assistant", "user"] and
+          msgs[1]["content"] == "previous task" and msgs[3]["content"] == "keep going",
+          "resumed subagent continues its stored conversation", str(msgs))
+    check("You are a subagent" in msgs[0]["content"], "resumed subagent gets the subagent prompt",
+          msgs[0]["content"][-200:])
+    saved = json.load(open(os.path.join(sdir, sid + ".json")))
+    check([m["role"] for m in saved["messages"]] ==
+          ["system", "user", "assistant", "user", "assistant"],
+          "resumed subagent session file is updated", str([m["role"] for m in saved["messages"]]))
+    check(saved.get("parent_session") is None, "resuming an existing session does not rewrite lineage",
+          str(saved.get("parent_session")))
+
+    r3 = run([
+        tool_call("subagent", {"prompt": "next", "session": sid, "model": "mock/third",
+                               "tools": ["read"]}),
+        {"role": "assistant", "content": "third reply"},
+        {"role": "assistant", "content": "parent done"},
+    ], workdir=d)
+    req3 = r3["requests"][1]
+    check(req3.get("model") == "mock/third", "resume with model overrides the session model",
+          str(req3.get("model")))
+    check([t["function"]["name"] for t in req3.get("tools", [])] == ["read"],
+          "resume tool scope is per call", str([t["function"]["name"] for t in req3.get("tools", [])]))
+    saved = json.load(open(os.path.join(sdir, sid + ".json")))
+    check(saved.get("model") == "mock/third", "model override persists in the session",
+          str(saved.get("model")))
+
+
+def test_subagent_errors_events_and_cancel():
+    # Validation errors never fork or call the provider.
+    for args, needle in [
+        ({"prompt": ""}, 'subagent: "prompt" is required'),
+        ({"prompt": "x", "tools": ["nope"]}, 'subagent: unknown tool "nope" in "tools"'),
+        ({"prompt": "x", "tools": []}, 'subagent: "tools" must list at least one tool name'),
+        ({"prompt": "x", "tools": ["subagent"]}, 'subagent: "subagent" cannot be granted to a subagent'),
+        ({"prompt": "x", "tools": "read"}, 'subagent: "tools" must be an array of tool names'),
+        ({"prompt": "x", "session": "../evil"}, 'subagent: invalid session id "../evil"'),
+        ({"prompt": "x", "session": "missing-id"}, 'subagent: session "missing-id" not found'),
+        ({"prompt": "x", "model": 5}, 'subagent: "model" must be a model id string'),
+    ]:
+        r = run([tool_call("subagent", args), {"role": "assistant", "content": "final"}])
+        check(len(r["requests"]) == 2, "validation error does not start a subagent", str(args))
+        check(needle in (last_tool(r) or ""), "subagent reports " + needle, str(last_tool(r)))
+
+    # A subagent cannot resume its parent's own session.
+    parent_sess = {
+        "session_id": "parent-id-0000-4000-8000-000000000001",
+        "model": "model-id", "reasoning_effort": "high", "temperature": 0.7, "stream": False,
+        "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+    }
+    r = run([tool_call("subagent", {"prompt": "x", "session": parent_sess["session_id"]}),
+             {"role": "assistant", "content": "final"}],
+            files={".soloua_sess.json": json.dumps(parent_sess)}, args=["-r", "-p", "go"])
+    check("must not be this session's own id" in (last_tool(r) or ""),
+          "subagent refuses to resume its parent's session", str(last_tool(r)))
+
+    # Nested progress shows in the REPL as indented lines; child text stays out.
+    r = run([
+        tool_call("subagent", {"prompt": "read the file"}),
+        tool_call("read", {"path": "a.txt"}, call_id="s1"),
+        {"role": "assistant", "content": "child secret words"},
+        {"role": "assistant", "content": "parent final"},
+    ], files={"a.txt": "hi\n"})
+    check('  | read: {"path":"a.txt"}' in r["out"], "nested tool call shows in the REPL", r["out"])
+    check("child secret words" not in r["out"], "child text does not pollute the REPL transcript", r["out"])
+    check("child secret words" in last_tool(r), "child text reaches the parent as the tool result",
+          str(last_tool(r)))
+    tool_lines = [l for l in r["out"].splitlines() if "tool use" in l]
+    check(any("subagent" in l for l in tool_lines), "subagent is a normal tool in the status line",
+          str(tool_lines))
+
+    # An empty child reply still returns the session id and stats.
+    r = run([
+        tool_call("subagent", {"prompt": "silent"}),
+        {"role": "assistant", "content": ""},
+        {"role": "assistant", "content": "parent final"},
+    ])
+    res = last_tool(r)
+    check(r["rc"] == 0 and res.startswith("session: ") and "subagent: " in res,
+          "empty child reply still returns the session handle", res)
+
+    # Ctrl-C kills the subagent worker and reports the interruption.
+    srv = Server([tool_call("subagent", {"prompt": "sleep"}),
+                  tool_call("bash", {"command": "sleep 10"}, call_id="s1"),
+                  {"role": "assistant", "content": "child reply"},
+                  {"role": "assistant", "content": "parent final"}])
+    d = make_workdir()
+    scratch = tempfile.mkdtemp(prefix="soloua-test-tmp-")
+    TMP_ROOTS.append(scratch)
+    e = os.environ.copy()
+    e.update({"SOLOUA_ENDPOINT": f"http://127.0.0.1:{srv.port}/api", "SOLOUA_API_KEY": "test",
+              "NO_COLOR": "1", "SOLOUA_TMPDIR": scratch,
+              "SOLOUA_CONFIG": os.path.join(scratch, "no-such-config")})
+    p = subprocess.Popen([BIN, "-p", "go"], cwd=d, env=e, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    time.sleep(0.8)
+    p.send_signal(signal.SIGINT)
+    try:
+        out, err = p.communicate(timeout=5)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+        rc = "TIMEOUT"
+    srv.close()
+    check(rc == 130, "Ctrl-C during a subagent exits 130", str(rc))
+    check("subagent interrupted" in out, "Ctrl-C interrupts the subagent worker", out)
+    check("interrupted" in out, "parent turn reports interrupted", out)
+
+
 def main():
     tests = [
         test_schemas_and_provider,
@@ -4440,6 +4641,9 @@ def main():
         test_edit_validation_edges,
         test_codemode_options_and_json_edges,
         test_recall_validation_edges,
+        test_subagent_basic_and_scope,
+        test_subagent_defaults_and_resume,
+        test_subagent_errors_events_and_cancel,
         test_compaction_ledger_and_kept_read_edges,
         test_plugin_probe_parse_errors,
         test_mcp_config_env_and_transport_edges,

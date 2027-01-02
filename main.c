@@ -383,6 +383,40 @@ static void render_reason_end(void) {
   R.reason = RSN_DONE;
 }
 
+/* Subagent progress: nested events carry the parent tool call id in "sub".
+   The REPL shows the subagent's tool activity as gray `  | ` lines; its text
+   stays out of the transcript because the parent model gets the final reply
+   as the tool result. */
+static void nested_line(const char *text, int error) {
+  if(!text || !*text) return;
+  if(TTY) status_erase();
+  printf("%s  | %s%s\n", CLR ? (error ? RED : GRY) : "", text, CLR ? OF : "");
+  fflush(stdout);
+  if(TTY && (ST.tools > 0 || ST.reason_len > 0)) status_draw(1);
+}
+
+static void handle_nested_event(json_object *o, const char *type) {
+  char line[512], prev[300];
+  if(!strcmp(type, "tool_start")) {
+    const char *name = GS(o, "name");
+    json_object *args = G(o, "args");
+    const char *js = args ? json_object_to_json_string_ext(args, JSON_C_TO_STRING_PLAIN) : "";
+    oneline(prev, sizeof prev, js ? js : "", sizeof prev - 1);
+    snprintf(line, sizeof line, "%s: %s", name ? name : "tool", prev);
+    nested_line(line, 0);
+  } else if(!strcmp(type, "tool_end")) {
+    if(GB(o, "is_error", 0)) {
+      const char *name = GS(o, "name");
+      const char *out = GS(o, "output");
+      oneline(prev, sizeof prev, out ? out : "", sizeof prev - 1);
+      snprintf(line, sizeof line, "%s error: %s", name ? name : "tool", prev);
+      nested_line(line, 1);
+    }
+  } else if(!strcmp(type, "notice")) {
+    nested_line(GS(o, "text"), 0);
+  }
+}
+
 static void handle_event(void *ud, const char *ev) {
   (void)ud;
   json_object *o = ev && *ev ? json_tokener_parse(ev) : 0;
@@ -390,6 +424,11 @@ static void handle_event(void *ud, const char *ev) {
   if(!o || json_object_get_type(o) != json_type_object) { if(o) json_object_put(o); return; }
   type = GS(o, "type");
   if(!type) { json_object_put(o); return; }
+  if(GS(o, "sub")) {
+    handle_nested_event(o, type);
+    json_object_put(o);
+    return;
+  }
   if(!strcmp(type, "request")) {
     memset(&R, 0, sizeof R);
     if(R_VERBOSE) {

@@ -132,6 +132,15 @@ void normalize_name(const char *s, char *out, size_t n);
 enum { READ_OK = 0, READ_INTERRUPTED, READ_TIMEOUT };
 void read_fd_until(int fd, BUF *b, double deadline, int *status);
 
+/* Line-based JSON IPC over a pipe for forked workers (codemode, subagent). */
+int ipc_extract_line(BUF *acc, char **line);
+int ipc_send_json(int fd, json_object *o);
+enum { IPC_LINE = 0, IPC_EOF, IPC_TIMEOUT, IPC_INTERRUPTED, IPC_ERROR };
+/* Returns 0 when a line was read; otherwise -1 with *status set.
+   cancel is checked for Ctrl-C / soloua_cancel (NULL skips the check). */
+int ipc_read_line(int fd, BUF *acc, char **line, double deadline,
+                  volatile sig_atomic_t *cancel, int *status);
+
 /* Filesystem helpers */
 int mkdir_p(const char *path);
 void config_dir_set_explicit(const char *path);

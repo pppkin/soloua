@@ -191,6 +191,7 @@ static char *build_system_prompt(void) {
     "Use codemode (LuaJIT) to batch tool calls, chain them, or filter large output instead of many separate tool calls. "
     "Scripts call `tools.<name>(args)` with one Lua table per call, synchronously, and only what they emit with `text()`, `return`, or `print`/`console.*` reaches you. "
     "`return api(\"...\")` shows tool declarations; `tools.bash(args)` resolves to a table with `output`, `truncated`, `full_output_path?`, `full_output_error?`, `exit_code`, `wall_time_seconds`, while the other tools resolve to text strings.\n"
+    "Use subagent to delegate a self-contained side task: it runs a fresh agent turn in its own context and pinned session, with its own model and tool scope, streams its progress as nested events, and returns only its final reply plus its `session: <id>` line. Pass that id back as `session` to keep iterating in the same subagent; a strong model can plan while a cheaper model does the grunt work.\n"
     "Use `%s` (create it if missing) for all scratch files: logs, downloads, temp builds. "
     "Put permanent artifacts in the current working directory unless told otherwise. Write files with the write tool, not shell redirection, unless you need shell features.\n"
     "When writing code: two-space indent, no tabs (Makefiles excepted); no space between a keyword and `(` in C-like languages; fewest third-party dependencies; always test; no emojis; respect AGENTS.md.\n"
@@ -211,6 +212,17 @@ static char *build_system_prompt(void) {
   if(mcp_tool_count() > 0)
     bf(&b, "\n## MCP tools\n%d external MCP tool(s) are available as mcp__<server>__<tool> in your tool list and via codemode tools.*.\n",
        mcp_tool_count());
+  if(SOLOUA_CUR && SOLOUA_CUR->subagent_depth > 0) {
+    bs(&b, "\n## Subagent\nYou are a subagent: complete the task in the latest user message and reply with the result. Do not ask questions; make reasonable choices and report them.\n");
+    if(SOLOUA_CUR->tool_allow) {
+      bs(&b, "Tool restriction: only these tools are callable in this run: ");
+      for(int i = 0; i < SOLOUA_CUR->ntool_allow; i++) {
+        if(i) bs(&b, ", ");
+        bs(&b, SOLOUA_CUR->tool_allow[i]);
+      }
+      bs(&b, ". Ignore instructions about other tools.\n");
+    }
+  }
   return b.p ? b.p : xstrdup("You are Soloua.");
 }
 
@@ -462,6 +474,8 @@ json_object *sessions_list_at(const char *dir) {
         A(row, "name", S((nm && *nm) ? nm : "-"));
         A(row, "messages", N((int)json_object_array_length(ms)));
         A(row, "summary", S(*summary ? summary : "-"));
+        const char *ps = GS(o, "parent_session");
+        if(ps && *ps) A(row, "parent_session", S(ps));
         json_object_array_add(arr, row);
         free(tmp);
       }

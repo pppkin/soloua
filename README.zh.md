@@ -14,6 +14,7 @@
 | [`docs/mcp.md`](docs/mcp.md) | MCP stdio / Streamable HTTP servers 与项目级配置 |
 | [`docs/plugins.md`](docs/plugins.md) | 共享库 hook 插件与 C ABI |
 | [`docs/codemode.md`](docs/codemode.md) | LuaJIT codemode、自定义工具、限制与沙盒约定 |
+| [`docs/subagent.md`](docs/subagent.md) | `subagent` 委派：独立上下文、可恢复会话、模型与工具范围 |
 | [`docs/library.md`](docs/library.md) | `libsoloua` 共享/静态引擎库：API、事件、操作与链接方式 |
 | [`docs/web.md`](docs/web.md) | `soloua-web` 浏览器前端：pane、会话、worker 协议与 HTTP API |
 
@@ -28,6 +29,7 @@
 - Agent Skills（`SKILL.md`）、MCP servers（stdio 与 Streamable HTTP），以及本地 C ABI hook 插件（`user_prompt`、`pre_tool`、`post_tool`、`turn_end`）。
 - `define_tool` 自定义 LuaJIT 工具，持久化到项目或全局 `tools.json`。
 - 确定性的上下文压缩（不调用模型）；完整历史被保留，`recall` 可取回被压缩的消息和工具输出。
+- `subagent` 委派：fork 出的独立 agent turn，拥有自己的上下文、可恢复的 pinned 会话、模型覆盖与每次调用的工具白名单（见 [`docs/subagent.md`](docs/subagent.md)）。
 
 ## 构建
 
@@ -189,7 +191,9 @@ cp bark-notify.so raemote-notify.so ~/.config/soloua/plugins/
 
 ## 工具与 Codemode
 
-模型可直接调用九个内置工具（`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`、`define_tool`、`codemode`）以及自定义工具与 MCP 工具；上下文 cut 之后 `recall` 可用。Codemode 脚本可调用除 `codemode` 之外的所有工具。工具定义与执行位于 [`tools.c`](tools.c)。
+模型可直接调用十个内置工具（`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`、`define_tool`、`codemode`、`subagent`）以及自定义工具与 MCP 工具；上下文 cut 之后 `recall` 可用。Codemode 脚本可调用除 `codemode` 和 `subagent` 之外的所有工具。工具定义与执行位于 [`tools.c`](tools.c)。
+
+`subagent` 在独立上下文与 pinned 会话中运行一次 fork 出的 agent turn，把进度作为嵌套事件（带 `"sub"` 字段）流回，并返回最终回复与 `session: <id>`。把该 id 作为 `session` 传回即可在同一子会话中继续迭代；`model` 与 `tools` 用于收窄本次运行（`tools` 仅在本次调用生效，且永远不能授予 `subagent` 自身）。详见 [`docs/subagent.md`](docs/subagent.md)；实现位于 [`subagent.c`](subagent.c)。
 
 ```lua
 -- codemode：在沙盒内筛选；只有返回值进入模型上下文
@@ -211,7 +215,7 @@ return {count = #lines, lines = lines}
 
 ## 测试与故障排查
 
-`make test` 针对本地 mock OpenAI endpoint 运行 `tests/soloua_tests.py`，覆盖 provider schema、REPL 命令、会话、工具、自定义工具、codemode、压缩与 recall、Skills、插件与 MCP。不需要网络或 API key。`make coverage` 会通过 gcov 转储纳入 fork 子进程，并强制总行覆盖率不低于 90%、分支覆盖率不低于 64%。
+`make test` 针对本地 mock OpenAI endpoint 运行 `tests/soloua_tests.py`，覆盖 provider schema、REPL 命令、会话、工具、自定义工具、codemode、subagent、压缩与 recall、Skills、插件与 MCP。不需要网络或 API key。`make coverage` 会通过 gcov 转储纳入 fork 子进程，并强制总行覆盖率不低于 90%、分支覆盖率不低于 64%。
 
 | 现象 | 原因 / 处理 |
 | --- | --- |

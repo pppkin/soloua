@@ -1533,6 +1533,138 @@ def test_send_images():
         srv.close()
 
 
+def test_subagent_nested_events_and_session_list():
+    ws = make_dir({"a.txt": "hi\n"})
+    root = os.path.dirname(ws)
+    srv = RuleServer({
+        "go": [
+            tool_call("subagent", {"prompt": "do work"}),
+            {"role": "assistant", "content": "parent final"},
+        ],
+        "do work": [
+            tool_call("read", {"path": "a.txt"}, call_id="s1"),
+            {"role": "assistant", "content": "child reply"},
+        ],
+    })
+    web = Web(root, srv)
+    try:
+        st, created = web.create(ws)
+        base.check(st == 200, "pane created", str(created))
+        p = created["id"]
+        st, status = web.op(p, "status")
+        parent_sid = status.get("session_id", "")
+        st, j, events = web.send_turn(p, "go")
+        base.check(st == 200, "turn sent", str(j))
+        nested = [e for e in events if e.get("sub")]
+        base.check(nested, "nested subagent events stream to SSE", str(event_types(events)))
+        base.check(all(e.get("sub") == "c1" for e in nested),
+                   "nested events carry the parent tool call id", str(nested)[:200])
+        base.check(not any(e.get("type") in ("request", "response_ready", "turn_end", "stream_start")
+                           for e in nested),
+                   "child lifecycle events never reach the pane stream", str(event_types(nested)))
+        nested_start = [e for e in nested if e.get("type") == "tool_start"]
+        base.check(any(e.get("name") == "read" for e in nested_start),
+                   "child tool calls stream as nested events", str(nested_start))
+        ends = [e for e in events if e.get("type") == "tool_end" and e.get("name") == "subagent"]
+        base.check(ends and "child reply" in ends[0].get("output", "") and
+                   ends[0].get("output", "").startswith("session: "),
+                   "parent tool_end carries the subagent result", str(ends))
+        turns = [e for e in events if e.get("type") == "turn_end" and not e.get("sub")]
+        base.check(len(turns) == 1 and turns[0].get("status") == "ok",
+                   "exactly one parent turn_end streams", str(turns))
+
+        st, listed = web.op(p, "resume")
+        rows = listed.get("sessions", [])
+        base.check(len(rows) == 2, "subagent session is listed beside the parent", str(rows))
+        child_rows = [r for r in rows if r.get("parent_session") == parent_sid]
+        base.check(len(child_rows) == 1 and child_rows[0].get("summary") == "do work",
+                   "subagent session row names its parent", str(rows))
+        base.check(any(r.get("id") == parent_sid and not r.get("parent_session") for r in rows),
+                   "parent session row has no parent_session", str(rows))
+        st, tr = web.op(p, "transcript")
+        msgs = tr.get("messages", [])
+        base.check([m.get("role") for m in msgs] == ["user", "assistant", "tool", "assistant"],
+                   "parent transcript keeps only the subagent tool result", str([m.get("role") for m in msgs]))
+        check_child = child_rows[0]["id"] + ".json"
+        base.check(os.path.exists(os.path.join(ws, ".soloua_sessions", check_child)),
+                   "subagent session file lives in .soloua_sessions", check_child)
+
+        st, js = web.get("/app.js")
+        app_js = js.get("raw", "")
+        base.check("sub-log" in app_js and "show-subagents" in app_js,
+                   "UI renders nested events and the subagent session toggle", "")
+        st, html = web.get("/")
+        base.check("show-subagents" in html.get("raw", ""),
+                   "sessions dialog carries the subagent toggle", "")
+    finally:
+        web.close()
+        srv.close()
+
+
+def test_subagent_cancel_and_turn_state():
+    ws = make_dir()
+    root = os.path.dirname(ws)
+    srv = RuleServer({
+        "go": [
+            tool_call("subagent", {"prompt": "sleep"}),
+            {"role": "assistant", "content": "parent final"},
+        ],
+        "sleep": [
+            tool_call("bash", {"command": "sleep 10"}, call_id="s1"),
+            {"role": "assistant", "content": "child reply"},
+        ],
+    })
+    web = Web(root, srv)
+    try:
+        st, created = web.create(ws)
+        base.check(st == 200, "pane created", str(created))
+        p = created["id"]
+        events = []
+        saw_nested = threading.Event()
+
+        def read_events():
+            conn = http.client.HTTPConnection("127.0.0.1", web.port, timeout=15)
+            conn.request("GET", f"/api/panes/{p}/events?token={web.token}")
+            r = conn.getresponse()
+            try:
+                for line in r:
+                    line = line.decode(errors="replace").strip()
+                    if not line.startswith("data: "):
+                        continue
+                    ev = json.loads(line[6:])
+                    events.append(ev)
+                    if ev.get("sub") and ev.get("type") == "tool_start":
+                        saw_nested.set()
+                    if ev.get("type") == "turn_end":
+                        break
+            except Exception:
+                pass
+            conn.close()
+
+        t = threading.Thread(target=read_events)
+        t.start()
+        time.sleep(0.15)
+        st, j = web.send(p, "go")
+        base.check(st == 200, "turn sent", str(j))
+        base.check(saw_nested.wait(10), "nested tool_start arrives before cancel", str(event_types(events)))
+        st, canceled = web.post(f"/api/panes/{p}/cancel", {})
+        base.check(st == 200 and canceled.get("ok") is True, "cancel accepted", str(canceled))
+        t.join(15)
+        turns = [e for e in events if e.get("type") == "turn_end" and not e.get("sub")]
+        base.check(turns and turns[0].get("status") == "interrupted",
+                   "cancel interrupts the parent turn", str(turns))
+        ends = [e for e in events if e.get("type") == "tool_end" and e.get("name") == "subagent"]
+        base.check(ends and ends[0].get("is_error") and
+                   "subagent interrupted" in ends[0].get("output", ""),
+                   "parent tool result reports the interrupted subagent", str(ends))
+        st, status = web.op(p, "status")
+        base.check(st == 200 and status.get("workspace") == os.path.realpath(ws),
+                   "pane survives a cancel during a subagent", str(status))
+    finally:
+        web.close()
+        srv.close()
+
+
 def main():
     tests = [
         test_send_images,
@@ -1555,6 +1687,8 @@ def main():
         test_dead_pane_request_fails_fast,
         test_pane_ops_used_by_ui,
         test_plugin_worker_route,
+        test_subagent_nested_events_and_session_list,
+        test_subagent_cancel_and_turn_state,
     ]
     filters = [a for a in sys.argv[2:] if a]
     for t in tests:

@@ -60,7 +60,7 @@ return "done"
 
 ### Calling tools
 
-Tools available in `tools`: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `define_tool`, all custom tools, configured MCP tools, and `recall` after context compaction (`cut`).
+Tools available in `tools`: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `define_tool`, all custom tools, configured MCP tools, and `recall` after context compaction (`cut`). `codemode` itself and `subagent` are never offered to scripts; inside a `subagent` run the list is further narrowed by its `tools` allowlist.
 **`codemode` itself cannot be called from a script** (doing so raises an error). Tool names fall back to a loose match ignoring case/punctuation, e.g. `tools.Bash` equals `tools.bash`.
 
 Arguments are a Lua table with the same fields as the OpenAI tool schema:

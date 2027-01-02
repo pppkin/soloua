@@ -689,8 +689,10 @@ static void pane_line(PANE *p, const char *line) {
   }
   /* Track the reply currently streaming so a page reload mid-turn can
      show progress before the engine saves the assistant message. */
+  /* Nested subagent events carry "sub": they stay out of the pane's own
+     turn state and only stream to the browser. */
   const char *evtype = GS(o, "type");
-  if(evtype) {
+  if(evtype && !GS(o, "sub")) {
     if(!strcmp(evtype, "request") || !strcmp(evtype, "tool_start") ||
        !strcmp(evtype, "turn_end")) {
       p->live_text.n = 0;
