@@ -139,9 +139,11 @@ static inline pid_t waitpid_nointr(pid_t pid, int *status, int options) {
 }
 int is_json_number(json_object *v);
 void normalize_name(const char *s, char *out, size_t n);
-/* read_fd_until() outcome. EOF and I/O errors both finish with READ_OK. */
-enum { READ_OK = 0, READ_INTERRUPTED, READ_TIMEOUT };
-void read_fd_until(int fd, BUF *b, double deadline, int *status);
+/* read_fd_until() outcome. EOF and I/O errors both finish with READ_OK.
+   max_bytes caps the output (0 = unlimited); past it the status is
+   READ_TOO_LARGE and reading stops. */
+enum { READ_OK = 0, READ_INTERRUPTED, READ_TIMEOUT, READ_TOO_LARGE };
+void read_fd_until(int fd, BUF *b, double deadline, size_t max_bytes, int *status);
 
 /* Line-based JSON IPC over a pipe for forked workers (codemode, subagent). */
 int ipc_extract_line(BUF *acc, char **line);

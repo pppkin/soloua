@@ -16,7 +16,16 @@
 /* ------------------------------------------------------------------------- */
 /* HTTP provider shim (OpenAI-compatible /chat/completions and /models)      */
 
-static size_t wcb(void *c, size_t s, size_t n, void *u) { ba((BUF *)u, c, s * n); return s * n; }
+/* Total response bytes accepted from one provider call. */
+#define MAX_HTTP_BYTES ((size_t)64 * 1024 * 1024)
+
+static size_t wcb(void *c, size_t s, size_t n, void *u) {
+  BUF *b = u;
+  size_t len = s * n;
+  if(b->n + len > MAX_HTTP_BYTES) return 0; /* aborts the transfer */
+  ba(b, c, len);
+  return len;
+}
 
 static struct curl_slist *provider_headers(const char *accept) {
   struct curl_slist *h = 0;
@@ -204,7 +213,7 @@ static void hcs(const char *m, const char *p, const char *body, int w) {
 
 static int http_read(int fd, char **out, double dl, int *st) {
   BUF b; bg(&b);
-  read_fd_until(fd, &b, dl, st);
+  read_fd_until(fd, &b, dl, MAX_HTTP_BYTES, st);
   *out = b.p;
   return (int)b.n;
 }
@@ -238,7 +247,9 @@ static json_object *hq_to(const char *m, const char *p, const char *body, int ti
     r = json_object_new_object();
     A(r, "status", N(599));
     A(r, "success", B(0));
-    A(r, "error", S(st == READ_TIMEOUT ? "request timed out" : (st == READ_INTERRUPTED || IN) ? "request interrupted" : "no response"));
+    A(r, "error", S(st == READ_TIMEOUT ? "request timed out"
+                      : (st == READ_INTERRUPTED || IN) ? "request interrupted"
+                      : st == READ_TOO_LARGE ? "response too large" : "no response"));
     A(r, "content", S(""));
   }
   return r;
@@ -512,7 +523,9 @@ json_object *hq_chat(const char *body, int *live) {
     _exit(1);
   }
   close(f[1]);
-  while(!eof && !IN) {
+  size_t got = 0;
+  const char *cap_err = 0;
+  while(!eof && !IN && !cap_err) {
     fd_set fs;
     struct timeval tv = { 0, 100000 };
     int r;
@@ -522,8 +535,11 @@ json_object *hq_chat(const char *body, int *live) {
     if(r > 0 && FD_ISSET(f[0], &fs)) {
       char tmp[65536];
       ssize_t n = read(f[0], tmp, sizeof tmp);
-      if(n > 0) ba(&pend, tmp, (size_t)n);
-      else eof = 1;
+      if(n > 0) {
+        got += (size_t)n;
+        if(got > MAX_HTTP_BYTES) cap_err = "response too large";
+        else ba(&pend, tmp, (size_t)n);
+      } else eof = 1;
     } else if(r < 0 && errno != EINTR) eof = 1;
     if(hstate == HDR_WAIT) {
       char *nl = pend.n ? memchr(pend.p, '\n', pend.n) : 0;
@@ -562,7 +578,7 @@ json_object *hq_chat(const char *body, int *live) {
   }
   if(IN) st = 1;
   close(f[0]);
-  if(st == 1 || IN) kill(k, SIGKILL);
+  if(st == 1 || IN || cap_err) kill(k, SIGKILL);
   waitpid_nointr(k, 0, 0);
   bfree(&pend);
   if(hstate == HDR_SSE) {
@@ -577,6 +593,11 @@ json_object *hq_chat(const char *body, int *live) {
     A(d, "status", N(599));
     A(d, "success", B(0));
     A(d, "error", S("request interrupted"));
+    A(d, "content", S(""));
+  } else if(cap_err) {
+    A(d, "status", N(599));
+    A(d, "success", B(0));
+    A(d, "error", S(cap_err));
     A(d, "content", S(""));
   } else if(!hdr || json_object_get_type(hdr) != json_type_object) {
     A(d, "status", N(599));

@@ -73,7 +73,7 @@ void normalize_name(const char *s, char *out, size_t n) {
   out[j] = 0;
 }
 
-void read_fd_until(int fd, BUF *b, double deadline, int *status) {
+void read_fd_until(int fd, BUF *b, double deadline, size_t max_bytes, int *status) {
   char buf[65536];
   *status = READ_OK;
   for(;;) {
@@ -85,6 +85,10 @@ void read_fd_until(int fd, BUF *b, double deadline, int *status) {
     if(r > 0 && FD_ISSET(fd, &fs)) {
       ssize_t n = read(fd, buf, sizeof buf);
       if(n <= 0) return;
+      if(max_bytes && b->n + (size_t)n > max_bytes) {
+        *status = READ_TOO_LARGE;
+        return;
+      }
       ba(b, buf, (size_t)n);
     } else if(r < 0 && errno != EINTR) return;
   }
@@ -239,14 +243,38 @@ int mkdir_p(const char *path) {
   return 0;
 }
 
+/* A regular file larger than this is refused: the tools and config readers
+   take whole files into memory, and devices like /dev/zero never end. */
+#define READ_FILE_MAX ((size_t)64 * 1024 * 1024)
+
 char *read_file_all(const char *path, size_t *len_out, int *err_out) {
+  if(len_out) *len_out = 0;
+  struct stat st;
+  if(!path || stat(path, &st) != 0) {
+    if(err_out) *err_out = errno;
+    return 0;
+  }
+  if(!S_ISREG(st.st_mode)) {
+    if(err_out) *err_out = EINVAL;
+    return 0;
+  }
+  if(st.st_size > 0 && (size_t)st.st_size > READ_FILE_MAX) {
+    if(err_out) *err_out = EFBIG;
+    return 0;
+  }
   FILE *f = fopen(path, "rb");
-  if(!f) { if(err_out) *err_out = errno; if(len_out) *len_out = 0; return 0; }
+  if(!f) { if(err_out) *err_out = errno; return 0; }
   BUF b; bg(&b);
   char tmp[65536];
   for(;;) {
     size_t r = fread(tmp, 1, sizeof tmp, f);
     if(r == 0) break;
+    if(b.n + r > READ_FILE_MAX) {
+      fclose(f);
+      bfree(&b);
+      if(err_out) *err_out = EFBIG;
+      return 0;
+    }
     ba(&b, tmp, r);
   }
   int e = ferror(f) ? (errno ? errno : EIO) : 0;

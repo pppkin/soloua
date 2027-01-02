@@ -2189,6 +2189,20 @@ def test_find_grep_ls():
     contains(msgs[15], "Not a directory", "ls on file errors")
 
 
+def test_output_size_limits():
+    # Non-regular files and runaway command output must not grow memory forever
+    r = run([tool_call("read", {"path": "/dev/zero"}), {"role": "assistant", "content": "ok"}])
+    res = last_tool(r)
+    contains(res, "Could not read file: /dev/zero", "read refuses a non-regular file")
+    r = run([tool_call("bash", {"command": "cat /dev/zero"}), {"role": "assistant", "content": "ok"}],
+            timeout=30)
+    res = last_tool(r)
+    contains(res, "exceeded the size limit", "bash stops runaway output")
+    r = cm('local ok, err = pcall(function() return tools.bash({command="cat /dev/zero"}) end); '
+           'return {ok=ok, err=tostring(err)}', timeout=30)
+    contains(r["result"], '"ok":false', "codemode bash surfaces the output cap as an error")
+
+
 def test_bash_edges():
     # Timeout via tool argument
     r = run([tool_call("bash", {"command": "sleep 5", "timeout": 0.25}),
@@ -4672,6 +4686,7 @@ def main():
         test_image_read_attachments,
         test_image_read_edges_and_codemode,
         test_find_grep_ls,
+        test_output_size_limits,
         test_bash_edges,
         test_codemode_core,
         test_codemode_sandbox,

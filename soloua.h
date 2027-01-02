@@ -112,7 +112,8 @@ void tool_free_collected(TOOL_DEF *defs, char **owned_params, int n);
 typedef enum {
   SHELL_OK = 0,      /* ran to completion (rc holds the exit status) */
   SHELL_TIMED_OUT,   /* deadline expired and the process group was killed */
-  SHELL_INTERRUPTED  /* Ctrl-C / cancel interrupted the command */
+  SHELL_INTERRUPTED, /* Ctrl-C / cancel interrupted the command */
+  SHELL_TOO_LARGE    /* output hit the size cap and the process group was killed */
 } SHELL_OUTCOME;
 int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
                    SHELL_OUTCOME *outcome, double *wall);

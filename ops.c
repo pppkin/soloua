@@ -488,6 +488,7 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
     A(out, "exit_code", N(rc));
     A(out, "timed_out", B(outcome == SHELL_TIMED_OUT));
     A(out, "interrupted", B(outcome == SHELL_INTERRUPTED));
+    A(out, "output_limited", B(outcome == SHELL_TOO_LARGE));
     A(out, "timeout", N(TO));
     free(outp);
     ret = ret_json(out);

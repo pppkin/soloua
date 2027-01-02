@@ -580,6 +580,10 @@ static int env_name_sensitive(const char *entry) {
   return 0;
 }
 
+/* Cap on captured command output: a runaway producer is killed instead of
+   growing the engine's memory without bound. */
+#define SHELL_OUTPUT_MAX ((size_t)8 * 1024 * 1024)
+
 int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
                    SHELL_OUTCOME *outcome, double *wall) {
   int f[2];
@@ -632,9 +636,14 @@ int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
   close(f[1]);
   double deadline = timeout_secs > 0 ? started + timeout_secs : 0;
   int st = 0;
-  read_fd_until(f[0], &b, deadline, &st);
+  read_fd_until(f[0], &b, deadline, SHELL_OUTPUT_MAX, &st);
   close(f[0]);
-  if(st == READ_INTERRUPTED) {
+  if(st == READ_TOO_LARGE) {
+    if(outcome) *outcome = SHELL_TOO_LARGE;
+    *rc = 1;
+    kill(-k, SIGKILL);
+    waitpid_nointr(k, 0, 0);
+  } else if(st == READ_INTERRUPTED) {
     if(outcome) *outcome = SHELL_INTERRUPTED;
     *rc = 130;
     kill(-k, SIGKILL);
@@ -1581,6 +1590,7 @@ static void bash_format_output(const char *raw, size_t raw_len, int *exit_code,
   char status_buf[256];
   if(outcome == SHELL_TIMED_OUT) { snprintf(status_buf, sizeof status_buf, "Command timed out after %g seconds", timeout_secs); status = status_buf; }
   else if(outcome == SHELL_INTERRUPTED) status = "Command interrupted";
+  else if(outcome == SHELL_TOO_LARGE) status = "Command output exceeded the size limit and was stopped";
   else if(*exit_code != 0) { snprintf(status_buf, sizeof status_buf, "Command exited with code %d", *exit_code); status = status_buf; }
 
   TRUNC tr;
@@ -1614,7 +1624,7 @@ static void bash_format_output(const char *raw, size_t raw_len, int *exit_code,
     add_gap(&text);
     bs(&text, status);
   }
-  if(outcome == SHELL_TIMED_OUT || outcome == SHELL_INTERRUPTED) {
+  if(outcome == SHELL_TIMED_OUT || outcome == SHELL_INTERRUPTED || outcome == SHELL_TOO_LARGE) {
     /* pi throws on timeout/interruption, so codemode sees an error and no structured value. */
     res->is_error = 1;
     res->text = text.p ? text.p : xstrdup("");

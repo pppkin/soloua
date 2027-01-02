@@ -200,7 +200,7 @@ lines, verbose blocks, truncation for display) belongs to the front end.
 | `name` | `set`? | name |
 | `api_key` | `set`? or clear | set, length |
 | `endpoint` | `set`? | endpoint |
-| `shell` | `command` | output, exit_code, timed_out, interrupted, timeout |
+| `shell` | `command` | output, exit_code, timed_out, interrupted, output_limited, timeout |
 | `model_ids` | `refresh`? | cached models array (completion; fetched lazily) |
 | `session_ids` | | session file ids (completion) |
 
