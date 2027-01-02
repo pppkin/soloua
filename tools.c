@@ -568,18 +568,6 @@ static void tok(TOOLRES *r, char *text) {
 /* ------------------------------------------------------------------------- */
 /* Shell execution (used by bash tool and REPL !cmd)                         */
 
-static int env_name_sensitive(const char *entry) {
-  const char *eq = strchr(entry, '=');
-  size_t n = eq ? (size_t)(eq - entry) : strlen(entry);
-  static const char *const pats[] = { "KEY", "SECRET", "TOKEN", "PASSWORD", 0 };
-  for(int i = 0; pats[i]; i++) {
-    size_t l = strlen(pats[i]);
-    for(size_t j = 0; j + l <= n; j++)
-      if(!strncasecmp(entry + j, pats[i], l)) return 1;
-  }
-  return 0;
-}
-
 /* Cap on captured command output: a runaway producer is killed instead of
    growing the engine's memory without bound. */
 #define SHELL_OUTPUT_MAX ((size_t)8 * 1024 * 1024)

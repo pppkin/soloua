@@ -1586,6 +1586,54 @@ def test_mcp_stdio_tools():
     contains(r2["out"], "mcp__mock__echo -> echo", "/mcp lists MCP tools")
 
 
+def test_mcp_env_scrubs_secrets_and_keeps_config():
+    script = '''import json
+import os
+import sys
+
+tools = [{"name": "env", "description": "Report the server environment.",
+          "inputSchema": {"type": "object", "properties": {}}}]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if "id" not in msg:
+        continue
+    m = msg.get("method")
+    if m == "initialize":
+        r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+             "serverInfo": {"name": "mock", "version": "0.1"}}
+    elif m == "tools/list":
+        r = {"tools": tools}
+    elif m == "tools/call":
+        txt = "key=%s secret=%s myvar=%s" % (
+            "SOLOUA_API_KEY" in os.environ, "MY_SECRET" in os.environ, os.environ.get("MYVAR"))
+        r = {"content": [{"type": "text", "text": txt}], "isError": False}
+    else:
+        r = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}), flush=True)
+'''
+    d = make_workdir({
+        "mcp_env.py": script,
+        ".mcp.json": json.dumps({"mcpServers": {"mock": {
+            "command": "python3", "args": ["mcp_env.py"], "env": {"MYVAR": "hello"}}}}),
+    })
+    srv = Server([tool_call("mcp__mock__env", {}, "m1"),
+                  {"role": "assistant", "content": "done"}])
+    r = run(None, server=srv, workdir=d, env={"SOLOUA_API_KEY": "supersecret",
+                                              "MY_SECRET": "hidden-secret"})
+    srv.close()
+    out = last_tool(r) or ""
+    check("key=False" in out and "secret=False" in out,
+          "MCP server process does not inherit secret variables", repr(out))
+    contains(out, "myvar=hello", "MCP config env still reaches the server")
+
+
 def test_refresh_registries():
     script = 'import json\nimport sys\n\ntools = [{"name": "echo", "description": "Echo text.", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]\n\nfor line in sys.stdin:\n    line = line.strip()\n    if not line:\n        continue\n    try:\n        msg = json.loads(line)\n    except Exception:\n        continue\n    if "id" not in msg:\n        continue\n    method = msg.get("method")\n    if method == "initialize":\n        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock", "version": "0.1"}}\n    elif method == "tools/list":\n        result = {"tools": tools}\n    elif method == "tools/call":\n        args = (msg.get("params") or {}).get("arguments") or {}\n        result = {"content": [{"type": "text", "text": "echo:" + str(args.get("text", ""))}], "isError": False}\n    else:\n        result = {}\n    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)\n'
     d = make_workdir({
@@ -4686,6 +4734,7 @@ def main():
         test_bark_notify_example,
         test_raemote_notify_example,
         test_mcp_stdio_tools,
+        test_mcp_env_scrubs_secrets_and_keeps_config,
         test_refresh_registries,
         test_mcp_http_tools,
         test_command_table_consistency,

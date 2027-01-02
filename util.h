@@ -138,6 +138,8 @@ static inline pid_t waitpid_nointr(pid_t pid, int *status, int options) {
   }
 }
 int is_json_number(json_object *v);
+/* True when an environment entry looks like a secret (KEY/SECRET/TOKEN/PASSWORD). */
+int env_name_sensitive(const char *entry);
 void normalize_name(const char *s, char *out, size_t n);
 /* read_fd_until() outcome. EOF and I/O errors both finish with READ_OK.
    max_bytes caps the output (0 = unlimited); past it the status is

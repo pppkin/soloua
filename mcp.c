@@ -663,6 +663,18 @@ static int start_server(MSRV *s) {
     dup2(pout[1], 1);
     close(pin[0]);
     close(pout[1]);
+    /* Same rule as the shell tool: credentials in the engine's environment
+       must not reach an MCP server. */
+    extern char **environ;
+    for(int guard = 0; environ && guard < 4096; guard++) {
+      const char *hit = 0;
+      for(size_t i = 0; environ[i]; i++)
+        if(env_name_sensitive(environ[i])) { hit = environ[i]; break; }
+      if(!hit) break;
+      char *nm = xstrndup(hit, strcspn(hit, "="));
+      unsetenv(nm);
+      free(nm);
+    }
     for(int i = 0; i < s->nenv; i++) {
       char *eq = strchr(s->env[i], '=');
       if(eq) {

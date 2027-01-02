@@ -14,6 +14,7 @@
 #include <sys/select.h>
 #include <dirent.h>
 #include <ctype.h>
+#include <strings.h>
 #include <math.h>
 
 int is_json_number(json_object *v) {
@@ -61,6 +62,18 @@ int write_all(int fd, const char *p, size_t n) {
     if(w > 0) { p += w; n -= (size_t)w; }
     else if(w < 0 && errno == EINTR) continue;
     else return -1;
+  }
+  return 0;
+}
+
+int env_name_sensitive(const char *entry) {
+  const char *eq = strchr(entry, '=');
+  size_t n = eq ? (size_t)(eq - entry) : strlen(entry);
+  static const char *const pats[] = { "KEY", "SECRET", "TOKEN", "PASSWORD", 0 };
+  for(int i = 0; pats[i]; i++) {
+    size_t l = strlen(pats[i]);
+    for(size_t j = 0; j + l <= n; j++)
+      if(!strncasecmp(entry + j, pats[i], l)) return 1;
   }
   return 0;
 }
