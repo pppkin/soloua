@@ -84,6 +84,38 @@ static json_object *transcript_json(void) {
   }
   json_object *out = json_object_new_object();
   A(out, "messages", arr);
+  json_object *co = SSN ? G(SSN, "compaction") : 0;
+  if(co && json_object_get_type(co) == json_type_object) {
+    json_object *c = json_object_new_object();
+    A(c, "first_kept_index", N(GN(co, "first_kept_index", 0)));
+    A(c, "tokens_before", N(GN(co, "tokens_before", 0)));
+    A(out, "compaction", c);
+  }
+  return out;
+}
+
+/* Everything a front end needs to show one session, in a single round trip. */
+static json_object *status_json(void) {
+  json_object *out = json_object_new_object();
+  A(out, "endpoint", S(EP ? EP : ""));
+  A(out, "model", S(MOD ? MOD : ""));
+  A(out, "reasoning", S(RSN ? RSN : ""));
+  A(out, "temperature", D(TEMP));
+  A(out, "stream", B(STREAM));
+  A(out, "verbose", B(VERBOSE));
+  A(out, "no_color", B(CFG_NO_COLOR));
+  A(out, "reasoning_color", N(REASONING_COLOR));
+  A(out, "tool_color", N(TOOL_COLOR));
+  A(out, "timeout", N(SOLOUA_CUR->to));
+  A(out, "session_file", S(SF ? SF : ""));
+  A(out, "workspace", S(SOLOUA_CUR->workspace ? SOLOUA_CUR->workspace : ""));
+  char *cfgdir = config_dir();
+  A(out, "config_dir", S(cfgdir ? cfgdir : ""));
+  free(cfgdir);
+  A(out, "session_id", S(GS(SSN, "session_id") ? GS(SSN, "session_id") : ""));
+  A(out, "session_name", S(GS(SSN, "name") ? GS(SSN, "name") : ""));
+  A(out, "version", S(SOLOUA_VERSION));
+  A(out, "abi", N(SOLOUA_ABI_VERSION));
   return out;
 }
 
@@ -209,26 +241,15 @@ char *soloua_op(soloua_ctx *ctx, const char *op, const char *args_json) {
   const char *s;
 
   if(!strcmp(op, "status")) {
-    A(out, "endpoint", S(EP ? EP : ""));
-    A(out, "model", S(MOD ? MOD : ""));
-    A(out, "reasoning", S(RSN ? RSN : ""));
-    A(out, "temperature", D(TEMP));
-    A(out, "stream", B(STREAM));
-    A(out, "verbose", B(VERBOSE));
-    A(out, "no_color", B(CFG_NO_COLOR));
-    A(out, "reasoning_color", N(REASONING_COLOR));
-    A(out, "tool_color", N(TOOL_COLOR));
-    A(out, "timeout", N(SOLOUA_CUR->to));
-    A(out, "session_file", S(SF ? SF : ""));
-    A(out, "workspace", S(SOLOUA_CUR->workspace ? SOLOUA_CUR->workspace : ""));
-    char *cfgdir = config_dir();
-    A(out, "config_dir", S(cfgdir ? cfgdir : ""));
-    free(cfgdir);
-    A(out, "session_id", S(GS(SSN, "session_id") ? GS(SSN, "session_id") : ""));
-    A(out, "session_name", S(GS(SSN, "name") ? GS(SSN, "name") : ""));
-    A(out, "version", S(SOLOUA_VERSION));
-    A(out, "abi", N(SOLOUA_ABI_VERSION));
-    ret = ret_json(out);
+    json_object_put(out);
+    ret = ret_json(status_json());
+  } else if(!strcmp(op, "state")) {
+    json_object_put(out);
+    json_object *st = json_object_new_object();
+    A(st, "status", status_json());
+    A(st, "context", context_info_json());
+    A(st, "transcript", transcript_json());
+    ret = ret_json(st);
   } else if(!strcmp(op, "config")) {
     const char *act = GS(a, "action");
     if(!act || !*act) act = "show";

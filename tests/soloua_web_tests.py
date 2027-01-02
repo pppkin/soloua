@@ -355,6 +355,32 @@ def test_http_auth_fs_and_static():
                    "mobile layout follows the on-screen keyboard", html[:200])
         base.check(js.count("p.alive = false") == 1,
                    "a transient SSE failure never marks the pane dead", str(js.count("p.alive = false")))
+        base.check(js.count("promptForSession(p)") == 3 and "p.prompted" in js,
+                   "a pane with no active session opens the session list",
+                   str(js.count("promptForSession(p)")))
+        base.check("/api/events?token=" in js and "cursorQuery" in js and
+                   'msg.type === "reset"' in js and "resyncAfterReconnect" not in js,
+                   "one multiplexed stream resumes every pane from its seq",
+                   js[:200])
+        base.check("STREAM_SILENCE_MS" in js and 'msg.type === "ping"' in js,
+                   "a silent stream is noticed and resynced", js[:200])
+        base.check('case "user_message"' in js and "/unqueue" in js and
+                   'p.queued' in js,
+                   "the composer queues messages while a turn runs", js[:200])
+        base.check('id="picker-new"' in html and 'id="picker-new-name"' in html,
+                   "picker dialog has a new-folder control", html[:200])
+        base.check("// Open now: api_key and model_ids queue behind a running turn" in js and
+                   'if (!dlg.open) dlg.showModal();' in js and
+                   js.index('if (!dlg.open) dlg.showModal();') <
+                   js.index('const key = await op(p, "api_key")'),
+                   "settings dialog opens before the blocking ops", js[:200])
+        base.check("tr.compaction" in js and "compaction.tokens_before" in js and
+                   'c.compaction ? " · compacted"' in js,
+                   "front end renders compaction notices and badge", js[:200])
+        base.check("/api/fs/mkdir" in js and "createPickerFolder" in js,
+                   "picker creates folders via /api/fs/mkdir", js[:200])
+        base.check('= p.draft || ""' in js and "p.draft = $(" in js,
+                   "each pane keeps its own composer draft", js[:200])
         st, _ = web.get("/style.css", token=False)
         base.check(st == 200, "style.css served")
         st, _ = web.get("/nope.js", token=False)
@@ -386,6 +412,25 @@ def test_http_auth_fs_and_static():
         base.check(st == 400, "fs on a file is 400")
         st, _ = web.get("/api/fs?path=" + root + "/missing")
         base.check(st == 404, "fs on a missing path is 404")
+        st, mk = web.post("/api/fs/mkdir", {"path": root + "/ws", "name": "fresh"})
+        base.check(st == 200 and mk.get("path") == root + "/ws/fresh" and
+                   os.path.isdir(root + "/ws/fresh"), "fs mkdir creates a folder", str(mk))
+        st, sub = web.get("/api/fs?path=" + root + "/ws")
+        base.check(any(d["name"] == "fresh" for d in sub.get("dirs", [])),
+                   "fs mkdir shows in the listing", str(sub))
+        for bad in ("", ".", "..", "a/b", "../x", " two", "a\tb"):
+            st, _ = web.post("/api/fs/mkdir", {"path": root + "/ws", "name": bad})
+            base.check(st == 400, f"fs mkdir rejects bad name {bad!r}", str(_))
+        st, _ = web.post("/api/fs/mkdir", {"path": root + "/ws", "name": "fresh"})
+        base.check(st == 409, "fs mkdir on an existing name is 409", str(_))
+        st, _ = web.post("/api/fs/mkdir", {"path": "/etc", "name": "nope"})
+        base.check(st == 403, "fs mkdir outside root is 403", str(_))
+        st, _ = web.post("/api/fs/mkdir", {"path": root + "/ws/a.txt", "name": "nope"})
+        base.check(st == 400, "fs mkdir in a file is 400", str(_))
+        st, _ = web.post("/api/fs/mkdir", {"path": root + "/missing", "name": "nope"})
+        base.check(st == 404, "fs mkdir in a missing dir is 404", str(_))
+        st, _ = web.get("/api/fs/mkdir")
+        base.check(st == 405, "fs mkdir GET is 405", str(_))
         st, _ = web.create(outside)
         base.check(st == 403, "creating a pane outside root is 403")
         st, info = web.get("/api/info")
@@ -862,13 +907,489 @@ def test_sse_keepalive():
             text = line.decode(errors="replace").strip()
             if text.startswith("retry:"):
                 saw_retry = True
-            if text == ": ping":
+            if text.startswith("data: ") and json.loads(text[6:]).get("type") == "ping":
                 saw_ping = True
         conn.close()
         base.check(saw_retry, "SSE stream carries a retry hint")
-        base.check(saw_ping, "SSE stream sends idle keepalive pings")
+        base.check(saw_ping, "SSE stream sends keepalive events the client can see")
     finally:
         web.close()
+
+
+class FloodStreamHandler(base.Handler):
+    """Streams 300 content chunks so the per-pane event ring wraps."""
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n) if n else b""
+        self.server.requests.append(json.loads(raw))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+        def chunk(delta, finish=None):
+            o = {"id": "flood", "object": "chat.completion.chunk", "model": "mock/model",
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            self.wfile.write(("data: " + json.dumps(o) + "\n\n").encode())
+
+        chunk({"role": "assistant"})
+        for _ in range(300):
+            chunk({"content": "x"})
+        chunk({}, finish="stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+class FloodServer(RuleServer):
+    def __init__(self):
+        self.httpd = start_httpd(FloodStreamHandler)
+        self.thread = threading.Thread(
+            target=lambda: self.httpd.serve_forever(poll_interval=0.02), daemon=True)
+        self.thread.start()
+
+
+def read_sse_events(web, pane_path, count=1, headers=None):
+    """Reads SSE messages as (id or None, parsed data) pairs."""
+    conn = http.client.HTTPConnection("127.0.0.1", web.port, timeout=10)
+    conn.request("GET", pane_path, headers=headers or {})
+    r = conn.getresponse()
+    out = []
+    cur_id = None
+    deadline = time.time() + 6
+    try:
+        while time.time() < deadline and len(out) < count:
+            line = r.readline()
+            if not line:
+                break
+            text = line.decode(errors="replace").strip()
+            if text.startswith("id: "):
+                cur_id = int(text[4:])
+            elif text.startswith("data: "):
+                out.append((cur_id, json.loads(text[6:])))
+                cur_id = None
+    except Exception:
+        pass
+    conn.close()
+    return out
+
+
+def test_state_snapshot_and_event_replay():
+    ws = make_dir({})
+    srv = RuleServer({"hello": [{"role": "assistant", "content": "hi back"}]})
+    web = Web(os.path.dirname(ws), srv)
+    try:
+        st, created = web.create(ws)
+        p = created["id"]
+        st, state = web.get(f"/api/panes/{p}/state")
+        base.check(st == 200 and state.get("seq") == 0 and state.get("busy") is False,
+                   "fresh pane state starts at seq 0 and idle", str(state))
+        base.check(state.get("status", {}).get("session_id") and "context" in state and
+                   state.get("transcript", {}).get("messages") == [],
+                   "state carries status, context and an empty transcript", str(state)[:200])
+
+        st, j, events = web.send_turn(p, "hello", timeout=15)
+        base.check(st == 200 and j.get("queued") is True, "turn queued for snapshot test", str(j))
+        base.check(any(e.get("type") == "turn_end" for e in events), "turn ended", str(events)[:200])
+        st, state = web.get(f"/api/panes/{p}/state")
+        seq = state.get("seq", 0)
+        base.check(st == 200 and seq >= 4, "state seq counts the events", str(seq))
+        base.check(state.get("busy") is False,
+                   "state reports idle after the turn", str(state)[:200])
+        base.check(any(m.get("content") == "hi back" for m in state.get("transcript", {}).get("messages", [])),
+                   "state transcript holds the reply", str(state)[:300])
+
+        got = read_sse_events(web, f"/api/panes/{p}/events?token={web.token}&since={seq - 2}", 2)
+        base.check([i for i, _ in got] == [seq - 1, seq],
+                   "since replays the missed events with their ids", str([i for i, _ in got]))
+
+        got_hdr = read_sse_events(web, f"/api/panes/{p}/events?token={web.token}", 1,
+                                  headers={"Last-Event-ID": str(seq - 1)})
+        base.check([i for i, _ in got_hdr] == [seq],
+                   "Last-Event-ID resumes the stream where the browser left off", str(got_hdr))
+
+        got_live = read_sse_events(web, f"/api/panes/{p}/events?token={web.token}&since={seq}", 1)
+        base.check(len(got_live) == 1 and got_live[0][0] is None and
+                   got_live[0][1].get("type") == "ping",
+                   "a current cursor only gets live events and pings", str(got_live))
+    finally:
+        web.close()
+        srv.close()
+
+
+def test_event_log_reset_on_gap():
+    ws = make_dir({})
+    srv = FloodServer()
+    web = Web(os.path.dirname(ws), srv)
+    try:
+        st, created = web.create(ws)
+        p = created["id"]
+        st, j, events = web.send_turn(p, "flood", timeout=25)
+        base.check(st == 200, "flood turn queued", str(j))
+        st, state = web.get(f"/api/panes/{p}/state")
+        seq = state.get("seq", 0)
+        base.check(seq > 260, "a long turn fills the event ring", str(seq))
+        got = read_sse_events(web, f"/api/panes/{p}/events?token={web.token}&since=0", 1)
+        base.check(len(got) == 1 and got[0][1].get("type") == "reset",
+                   "a cursor older than the ring asks the client for a snapshot", str(got))
+        base.check(got[0][0] is None, "the reset is not numbered", str(got))
+        got_near = read_sse_events(web, f"/api/panes/{p}/events?token={web.token}&since={seq - 1}", 1)
+        base.check([i for i, _ in got_near] == [seq], "a recent cursor still replays",
+                   str(got_near))
+    finally:
+        web.close()
+        srv.close()
+
+
+class MuxReader:
+    """Background reader for the multiplexed pane stream."""
+
+    def __init__(self, web, since):
+        self.events = []
+        self.conn = http.client.HTTPConnection("127.0.0.1", web.port, timeout=20)
+        self.conn.request("GET", f"/api/events?token={web.token}&since={since}")
+        self.r = self.conn.getresponse()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            while True:
+                line = self.r.readline()
+                if not line:
+                    break
+                text = line.decode(errors="replace").strip()
+                if text.startswith("data: "):
+                    self.events.append(json.loads(text[6:]))
+        except Exception:
+            pass
+
+    def wait_for(self, pred, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if any(pred(e) for e in list(self.events)):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def close(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+
+class QueueGateHandler(base.Handler):
+    """Holds the first turn open until released; later turns answer at once."""
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n) if n else b""
+        self.server.requests.append(json.loads(raw))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+        def chunk(delta, finish=None):
+            o = {"id": "q", "object": "chat.completion.chunk", "model": "mock/model",
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            self.wfile.write(("data: " + json.dumps(o) + "\n\n").encode())
+            self.wfile.flush()
+
+        chunk({"role": "assistant"})
+        if not self.server.released:
+            self.server.gate.set()
+            self.server.release.wait(10)
+            self.server.released = True
+            text = "first reply"
+        else:
+            text = "second reply"
+        chunk({"content": text}, "stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+class QueueGateServer(RuleServer):
+    def __init__(self):
+        self.httpd = start_httpd(QueueGateHandler)
+        self.httpd.gate = threading.Event()
+        self.httpd.release = threading.Event()
+        self.httpd.released = False
+        self.thread = threading.Thread(
+            target=lambda: self.httpd.serve_forever(poll_interval=0.02), daemon=True)
+        self.thread.start()
+
+
+def test_queued_sends_and_unqueue():
+    ws = make_dir({})
+    srv = QueueGateServer()
+    web = Web(os.path.dirname(ws), srv)
+    mux = None
+    try:
+        st, created = web.create(ws)
+        p = created["id"]
+        mux = MuxReader(web, f"{p}:0")
+        time.sleep(0.2)
+        st, r1 = web.send(p, "first prompt")
+        base.check(st == 200 and r1.get("queued") is True and r1.get("pending") == 0,
+                   "an idle send starts right away", str(r1))
+        base.check(srv.httpd.gate.wait(5), "the first turn reached the provider")
+        st, r2 = web.send(p, "queued prompt")
+        base.check(st == 200 and r2.get("pending") == 1,
+                   "a send during a turn is queued", str(r2))
+        st, r3 = web.send(p, "dropped prompt")
+        base.check(st == 200 and r3.get("pending") == 2,
+                   "queue depth counts waiting sends", str(r3))
+        st, state = web.get(f"/api/panes/{p}/state")
+        base.check(state.get("busy") is True and
+                   [q.get("text") for q in state.get("queued", [])] ==
+                   ["queued prompt", "dropped prompt"],
+                   "state exposes the pending sends while busy", str(state)[:300])
+        st, removed = web.post(f"/api/panes/{p}/unqueue", {"index": 1})
+        base.check(st == 200 and [q.get("text") for q in removed.get("queued", [])] ==
+                   ["queued prompt"], "unqueue drops one pending send", str(removed))
+        st, bad = web.post(f"/api/panes/{p}/unqueue", {"index": 5})
+        base.check(st == 404, "unqueue rejects an unknown index", str(bad))
+        srv.httpd.release.set()
+        ok = mux.wait_for(lambda e: e.get("pane") == p and
+                          e.get("ev", {}).get("type") == "turn_end" and
+                          len([x for x in mux.events if x.get("pane") == p and
+                               x.get("ev", {}).get("type") == "turn_end"]) >= 2, 15)
+        base.check(ok, "the queued turn runs after the first ends",
+                   str([e.get("ev", {}).get("type") for e in mux.events])[:300])
+        kinds = [e.get("ev", {}).get("type") for e in mux.events if e.get("pane") == p]
+        ums = [e.get("ev") for e in mux.events
+               if e.get("pane") == p and e.get("ev", {}).get("type") == "user_message"]
+        base.check(len(ums) == 1 and ums[0].get("text") == "queued prompt" and
+                   ums[0].get("queued") == 0 and ums[0].get("images") == 0,
+                   "only the queued send announces itself with user_message", str(ums))
+        if "turn_end" in kinds and "user_message" in kinds:
+            first_end = kinds.index("turn_end")
+            base.check(kinds.index("user_message") > first_end,
+                       "user_message arrives when the queued turn starts", str(kinds))
+            req_after = "request" in kinds[kinds.index("user_message"):]
+            base.check(req_after, "the queued turn's request follows it", str(kinds))
+        deadline = time.time() + 5
+        state = {}
+        while time.time() < deadline:
+            st, state = web.get(f"/api/panes/{p}/state")
+            if state.get("busy") is False and not state.get("queued"):
+                break
+            time.sleep(0.05)
+        users = [m.get("content") for m in state.get("transcript", {}).get("messages", [])
+                 if m.get("role") == "user"]
+        base.check(users == ["first prompt", "queued prompt"],
+                   "only queued and dropped messages never reach the transcript",
+                   str(users))
+        base.check(state.get("queued") == [], "the queue is empty once idle", str(state)[:200])
+        base.check(state.get("transcript", {}).get("messages", [])[-1].get("content") == "second reply",
+                   "the queued turn completes", str(state)[:300])
+    finally:
+        if mux:
+            mux.close()
+        web.close()
+        srv.close()
+
+
+def test_compaction_event_and_state():
+    ws = make_dir({})
+    srv = RuleServer({})
+    web = Web(os.path.dirname(ws), srv, extra_env={
+        "SOLOUA_CONTEXT_WINDOW": "20000",
+        "SOLOUA_RESERVE_TOKENS": "1000",
+        "SOLOUA_CUT_AT": "0.1",
+    })
+    try:
+        st, created = web.create(ws)
+        p = created["id"]
+        st, _, ev1 = web.send_turn(p, "alpha " * 1200)
+        base.check(any(e.get("type") == "turn_end" for e in ev1),
+                   "first large turn finishes without compaction", str(ev1)[:200])
+
+        events = []
+        conn = http.client.HTTPConnection("127.0.0.1", web.port, timeout=15)
+        conn.request("GET", f"/api/panes/{p}/events?token={web.token}")
+        r = conn.getresponse()
+        st, j = web.post(f"/api/panes/{p}/send", {"text": "beta " * 1200})
+        base.check(st == 200, "second large send queues", str(j))
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            line = r.readline()
+            if not line:
+                break
+            line = line.decode(errors="replace").strip()
+            if not line.startswith("data: "):
+                continue
+            ev = json.loads(line[6:])
+            events.append(ev)
+            if ev.get("type") == "turn_end":
+                break
+        conn.close()
+        comp = [e for e in events if e.get("type") == "context_compacted"]
+        base.check(len(comp) == 1 and comp[0].get("before", 0) > comp[0].get("after", 0) > 0
+                   and comp[0].get("kept_from", 0) >= 1,
+                   "compaction streams a context_compacted event", str(comp))
+        base.check(event_types(events).index("context_compacted") <
+                   event_types(events).index("turn_end"),
+                   "compaction event arrives during the turn", str(event_types(events)))
+
+        st, state = web.get(f"/api/panes/{p}/state")
+        cx = state.get("context", {})
+        base.check(cx.get("compaction") and cx["compaction"].get("tokens_before", 0) > 0,
+                   "context reports the compaction", str(cx))
+        tr = state.get("transcript", {})
+        trc = tr.get("compaction") or {}
+        base.check(trc.get("tokens_before") == cx["compaction"]["tokens_before"] and
+                   trc.get("first_kept_index") == cx["compaction"]["first_kept_index"],
+                   "transcript carries compaction for reload rendering", str(trc))
+
+        st, state = web.get(f"/api/panes/{p}/state")
+        base.check(state.get("transcript", {}).get("compaction"),
+                   "state after compaction keeps it", str(state)[:200])
+    finally:
+        web.close()
+        srv.close()
+
+
+def test_compaction_in_busy_snapshot():
+    ws = make_dir({})
+    srv = GatedStreamServer()
+    web = Web(os.path.dirname(ws), srv, extra_env={
+        "SOLOUA_CONTEXT_WINDOW": "20000",
+        "SOLOUA_RESERVE_TOKENS": "1000",
+        "SOLOUA_CUT_AT": "0.1",
+    })
+    try:
+        st, created = web.create(ws)
+        p = created["id"]
+        st, j = web.post(f"/api/panes/{p}/send", {"text": "alpha " * 1200})
+        base.check(st == 200 and srv.httpd.partial_sent.wait(10),
+                   "first gated turn reaches the provider", str(j))
+        srv.httpd.release.set()
+        deadline = time.time() + 10
+        busy = True
+        while time.time() < deadline:
+            st, state = web.get(f"/api/panes/{p}/state")
+            busy = bool(state.get("busy"))
+            if not busy and any(m.get("role") == "assistant"
+                                for m in state.get("transcript", {}).get("messages", [])):
+                break
+            time.sleep(0.05)
+        base.check(not busy, "first gated turn ends", str(state)[:200])
+        st, sid = web.op(p, "status")
+        base.check(st == 200 and sid.get("session_id"),
+                   "pane knows its pinned session id", str(sid)[:200])
+
+        srv.httpd.partial_sent.clear()
+        srv.httpd.release.clear()
+        st, j = web.post(f"/api/panes/{p}/send", {"text": "beta " * 1200})
+        base.check(st == 200 and srv.httpd.partial_sent.wait(10),
+                   "second gated turn reaches the provider", str(j))
+        st, state = web.get(f"/api/panes/{p}/state")
+        base.check(state.get("busy") is True, "state is a snapshot while busy", str(state)[:200])
+        trc = state.get("transcript", {}).get("compaction") or {}
+        base.check(trc.get("tokens_before", 0) > 0 and trc.get("first_kept_index", 0) >= 1,
+                   "busy snapshot reads compaction from the session file", str(trc))
+        srv.httpd.release.set()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            st, state = web.get(f"/api/panes/{p}/state")
+            if not state.get("busy"):
+                break
+            time.sleep(0.05)
+        base.check(not state.get("busy"), "second gated turn ends", str(state)[:200])
+    finally:
+        web.close()
+        srv.close()
+
+
+def test_mux_stream_carries_all_panes():
+    wa = make_dir({})
+    wb = make_dir({})
+    root = make_dir({})
+    root = os.path.dirname(wa)
+    srv = RuleServer({"one": [{"role": "assistant", "content": "reply one"}],
+                      "two": [{"role": "assistant", "content": "reply two"}]})
+    web = Web(root, srv)
+    mux = None
+    try:
+        st, pa = web.create(wa)
+        st2, pb = web.create(wb)
+        a, b = pa["id"], pb["id"]
+        st, sa = web.get(f"/api/panes/{a}/state")
+        st, sb = web.get(f"/api/panes/{b}/state")
+        mux = MuxReader(web, f"{a}:{sa.get('seq', 0)},{b}:{sb.get('seq', 0)}")
+        time.sleep(0.2)
+        st, sent_a = web.send(a, "one")
+        st, sent_b = web.send(b, "two")
+        base.check(sent_a.get("queued") is True and sent_b.get("queued") is True,
+                   "both panes take a turn at once", f"{sent_a} {sent_b}")
+        ok_a = mux.wait_for(lambda e: e.get("pane") == a and
+                            e.get("ev", {}).get("type") == "turn_end", 15)
+        ok_b = mux.wait_for(lambda e: e.get("pane") == b and
+                            e.get("ev", {}).get("type") == "turn_end", 15)
+        base.check(ok_a and ok_b, "one stream carries events for every pane",
+                   str([(e.get("pane"), e.get("ev", {}).get("type")) for e in mux.events])[:300])
+        a_seqs = [e.get("seq") for e in mux.events if e.get("pane") == a and "seq" in e]
+        base.check(a_seqs == sorted(a_seqs) and len(set(a_seqs)) == len(a_seqs),
+                   "pane events carry increasing seqs", str(a_seqs))
+        ok_ping = mux.wait_for(lambda e: e.get("type") == "ping", 6)
+        base.check(ok_ping and all("pane" not in e for e in mux.events
+                                   if e.get("type") == "ping"),
+                   "mux pings are unaddressed", str(mux.events[-3:]))
+
+        # Closing a pane streams pane_exit for it while the stream stays open.
+        st, _ = web.post(f"/api/panes/{b}/close", {})
+        base.check(st == 200, "pane closes while mux stream is open", str(st))
+        ok_exit = mux.wait_for(lambda e: e.get("pane") == b and
+                               e.get("ev", {}).get("type") == "pane_exit", 5)
+        base.check(ok_exit, "pane_exit arrives on the shared stream", str(mux.events)[-300:])
+        mux.close()
+
+        # Replay with per-pane cursors only re-sends what that pane missed.
+        st, sa = web.get(f"/api/panes/{a}/state")
+        seq_a = sa.get("seq", 0)
+        replay = MuxReader(web, f"{a}:{seq_a - 1}")
+        seen = replay.wait_for(lambda e: e.get("pane") == a and e.get("seq") == seq_a, 5)
+        base.check(seen, "a per-pane cursor replays the missed event", str(replay.events))
+        base.check(all(e.get("type") == "ping" or e.get("pane") == a for e in replay.events),
+                   "unlisted panes are not replayed", str(replay.events)[:200])
+        replay.close()
+    finally:
+        if mux:
+            mux.close()
+        web.close()
+        srv.close()
+
+
+def test_mux_stream_reset_and_auth():
+    ws = make_dir({})
+    srv = FloodServer()
+    web = Web(os.path.dirname(ws), srv)
+    mux = None
+    try:
+        st, _ = web.get("/api/events?since=", token=False)
+        base.check(st == 401, "the mux stream still requires the token", str(st))
+        st, created = web.create(ws)
+        p = created["id"]
+        st, j, events = web.send_turn(p, "flood", timeout=25)
+        st, state = web.get(f"/api/panes/{p}/state")
+        seq = state.get("seq", 0)
+        base.check(seq > 260, "flood turn wraps the event ring", str(seq))
+        mux = MuxReader(web, f"{p}:0")
+        ok_reset = mux.wait_for(lambda e: e.get("type") == "reset" and e.get("pane") == p, 5)
+        base.check(ok_reset, "an old cursor resets just that pane on the mux stream",
+                   str(mux.events[:3]))
+        ok_ping = mux.wait_for(lambda e: e.get("type") == "ping", 6)
+        base.check(ok_ping, "the mux stream stays open after a per-pane reset",
+                   str(mux.events[:4]))
+        mux.close()
+    finally:
+        if mux:
+            mux.close()
+        web.close()
+        srv.close()
 
 
 def test_transcript_during_running_turn():
@@ -1016,9 +1537,16 @@ def main():
     tests = [
         test_send_images,
         test_http_auth_fs_and_static,
+        test_compaction_event_and_state,
+        test_compaction_in_busy_snapshot,
         test_public_url_for_reverse_proxy,
         test_public_url_wildcards,
         test_sse_keepalive,
+        test_state_snapshot_and_event_replay,
+        test_event_log_reset_on_gap,
+        test_mux_stream_carries_all_panes,
+        test_mux_stream_reset_and_auth,
+        test_queued_sends_and_unqueue,
         test_chat_tools_and_pinned_session,
         test_resume_new_and_attach_pane,
         test_parallel_panes,

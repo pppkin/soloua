@@ -25,6 +25,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -43,6 +44,8 @@
 #define MAX_CONNS 128
 #define SSE_PING_SECONDS 2
 #define MAX_PANES 32
+#define EVLOG_MAX 256
+#define EVLOG_BYTES (2 * 1024 * 1024)
 
 typedef struct conn CONN;
 typedef struct pane PANE;
@@ -51,7 +54,10 @@ typedef struct cmd CMD;
 struct cmd {
   int id;
   int send;
+  int announce;  /* queued send: emit user_message when it starts */
   char *op;
+  char *text;    /* queued send text, for /state and unqueue */
+  int images;    /* image count of a queued send */
   CONN *waiter;
   char *line;
   CMD *next;
@@ -64,6 +70,13 @@ typedef enum {
   PANE_DEAD,         /* was ready, worker exited (kept in the pane list) */
   PANE_FAILED        /* never became ready (reaped, no ghost pane) */
 } PANE_STATE;
+
+/* One engine event kept for SSE replay; the ring holds the newest events. */
+typedef struct {
+  long long seq;
+  char *line;
+  size_t len;
+} EVLOG;
 
 struct pane {
   char id[8];
@@ -80,6 +93,10 @@ struct pane {
   BUF live_text, live_reason; /* current streaming reply not yet saved */
   char *last_status;  /* last status result for busy-page snapshots */
   char *last_context; /* last context result for busy-page snapshots */
+  long long seq;      /* newest event sequence number */
+  EVLOG *ev;          /* replay ring, oldest first from ev_head */
+  size_t ev_cap, ev_len, ev_head, ev_bytes;
+  long long ev_oldest; /* seq of the oldest event still in the ring */
   PANE *next;
 };
 
@@ -298,6 +315,92 @@ static int pane_alive(const PANE *p) {
   return p && (p->state == PANE_STARTING || p->state == PANE_READY);
 }
 
+/* True while a turn is running or queued: the worker is (or will be) inside
+   soloua_send() and cannot answer ops until the turn ends. */
+static int pane_streaming(const PANE *p) {
+  if(!p) return 0;
+  if(p->busy && p->cur && p->cur->send) return 1;
+  for(CMD *k = p->head; k; k = k->next)
+    if(k->send) return 1;
+  return 0;
+}
+
+static void pane_log_event(PANE *p, long long seq, const char *line, size_t len) {
+  if(len > EVLOG_BYTES / 2) {
+    /* Too large to replay: drop the ring so clients fall back to a snapshot. */
+    for(size_t i = 0; i < p->ev_len; i++)
+      free(p->ev[(p->ev_head + i) % p->ev_cap].line);
+    p->ev_len = p->ev_bytes = 0;
+    p->ev_head = 0;
+    p->ev_oldest = seq + 1;
+    return;
+  }
+  while(p->ev_len && (p->ev_len >= EVLOG_MAX || p->ev_bytes + len > EVLOG_BYTES)) {
+    EVLOG *e = &p->ev[p->ev_head];
+    p->ev_bytes -= e->len;
+    free(e->line);
+    p->ev_head = (p->ev_head + 1) % p->ev_cap;
+    p->ev_len--;
+    p->ev_oldest++;
+  }
+  if(p->ev_len == p->ev_cap) {
+    size_t ncap = p->ev_cap ? p->ev_cap * 2 : 32;
+    if(ncap > EVLOG_MAX) ncap = EVLOG_MAX;
+    EVLOG *ne = calloc(ncap, sizeof *ne);
+    if(!ne) {
+      p->ev_oldest = seq + 1;
+      return;
+    }
+    for(size_t i = 0; i < p->ev_len; i++)
+      ne[i] = p->ev[(p->ev_head + i) % p->ev_cap];
+    free(p->ev);
+    p->ev = ne;
+    p->ev_cap = ncap;
+    p->ev_head = 0;
+  }
+  if(!p->ev_len) p->ev_oldest = seq;
+  EVLOG *e = &p->ev[(p->ev_head + p->ev_len) % p->ev_cap];
+  e->seq = seq;
+  e->len = len;
+  e->line = malloc(len + 1);
+  if(!e->line) {
+    p->ev_oldest = seq + 1;
+    return;
+  }
+  memcpy(e->line, line, len);
+  e->line[len] = 0;
+  p->ev_len++;
+  p->ev_bytes += len;
+}
+
+/* SSE frame with the sequence number as its id, so the browser's
+   Last-Event-ID and reconnect logic resume exactly where it left off. */
+static void conn_send_event(CONN *c, long long seq, const char *line) {
+  BUF b; bg(&b);
+  bf(&b, "id: %lld\ndata: %s\n\n", seq, line);
+  conn_append(c, b.p, b.n);
+  bfree(&b);
+}
+
+/* Multiplexed stream frame: names the pane and its event seq in the payload,
+   so one browser connection carries every pane. */
+static void conn_send_mux_event(CONN *c, const char *pane_id, long long seq, const char *line) {
+  BUF b; bg(&b);
+  bf(&b, "data: {\"pane\":\"%s\",\"seq\":%lld,\"ev\":%s}\n\n", pane_id, seq, line);
+  conn_append(c, b.p, b.n);
+  bfree(&b);
+}
+
+static void pane_broadcast_event(PANE *p, const char *line) {
+  long long seq = ++p->seq;
+  pane_log_event(p, seq, line, strlen(line));
+  for(CONN *k = CONNS; k; k = k->next) {
+    if(!k->sse) continue;
+    if(k->pane == p) conn_send_event(k, seq, line);
+    else if(!k->pane) conn_send_mux_event(k, p->id, seq, line);
+  }
+}
+
 static PANE *pane_by_fd(int fd, int write_end) {
   for(PANE *p = PANES; p; p = p->next) {
     if(!pane_alive(p)) continue;
@@ -309,6 +412,7 @@ static PANE *pane_by_fd(int fd, int write_end) {
 static void cmd_free(CMD *c) {
   if(!c) return;
   free(c->op);
+  free(c->text);
   free(c->line);
   free(c);
 }
@@ -341,16 +445,36 @@ static void pane_died(PANE *p, const char *why) {
   A(ev, "type", S("pane_exit"));
   A(ev, "reason", S(why ? why : ""));
   const char *line = json_object_to_json_string_ext(ev, JSON_C_TO_STRING_PLAIN);
-  BUF b; bg(&b);
-  bf(&b, "data: %s\n\n", line ? line : "{}");
+  long long seq = ++p->seq;
   for(CONN *k = CONNS; k; k = k->next) {
-    if(k->sse && k->pane == p) {
-      conn_append(k, b.p, b.n);
+    if(!k->sse) continue;
+    if(k->pane == p) {
+      conn_send_event(k, seq, line ? line : "{}");
       k->close_after = 1;
+    } else if(!k->pane) {
+      conn_send_mux_event(k, p->id, seq, line ? line : "{}");
     }
   }
-  bfree(&b);
   json_object_put(ev);
+}
+
+static int pane_send_count(const PANE *p) {
+  int n = 0;
+  for(const CMD *k = p ? p->head : 0; k; k = k->next)
+    if(k->send) n++;
+  return n;
+}
+
+static json_object *pane_queued_json(const PANE *p) {
+  json_object *arr = json_object_new_array();
+  for(const CMD *k = p ? p->head : 0; k; k = k->next) {
+    if(!k->send) continue;
+    json_object *o = json_object_new_object();
+    A(o, "text", S(k->text ? k->text : ""));
+    A(o, "images", N(k->images));
+    json_object_array_add(arr, o);
+  }
+  return arr;
 }
 
 static void pane_pump(PANE *p) {
@@ -361,6 +485,17 @@ static void pane_pump(PANE *p) {
     c->next = 0;
     p->cur = c;
     p->busy = 1;
+    if(c->send && c->announce) {
+      c->announce = 0;
+      json_object *ev = json_object_new_object();
+      A(ev, "type", S("user_message"));
+      A(ev, "text", S(c->text ? c->text : ""));
+      A(ev, "images", N(c->images));
+      A(ev, "queued", N(pane_send_count(p)));
+      const char *j = json_object_to_json_string_ext(ev, JSON_C_TO_STRING_PLAIN);
+      if(j) pane_broadcast_event(p, j);
+      json_object_put(ev);
+    }
     bs(&p->out, c->line);
     bs(&p->out, "\n");
   }
@@ -384,6 +519,13 @@ static void pane_enqueue(PANE *p, CONN *waiter, json_object *cmd) {
   const char *kind = GS(cmd, "cmd");
   const char *op = GS(cmd, "op");
   c->send = kind && !strcmp(kind, "send");
+  if(c->send) {
+    const char *t = GS(cmd, "text");
+    c->text = xstrdup(t ? t : "");
+    json_object *imgs = G(cmd, "images");
+    if(imgs && json_object_get_type(imgs) == json_type_array)
+      c->images = (int)json_object_array_length(imgs);
+  }
   if(op) c->op = xstrdup(op);
   const char *s = json_object_to_json_string_ext(cmd, JSON_C_TO_STRING_PLAIN);
   c->id = id;
@@ -395,6 +537,9 @@ static void pane_enqueue(PANE *p, CONN *waiter, json_object *cmd) {
   } else p->head = p->tail = c;
   json_object_put(cmd);
   pane_pump(p);
+  /* A send that did not start right away waits in the queue and announces
+     itself with a user_message event when its turn begins. */
+  if(c->send && p->cur != c) c->announce = 1;
 }
 
 static PANE *pane_spawn(CONN *waiter, const char *workspace, const char *sid) {
@@ -491,27 +636,45 @@ static void pane_line(PANE *p, const char *line) {
       p->cur = 0;
       p->busy = 0;
       json_object *result = G(o, "result");
-      const char *rj = result && json_object_get_type(result) == json_type_object
-                     ? json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN) : 0;
-      if(result && json_object_get_type(result) == json_type_object) {
+      int robject = result && json_object_get_type(result) == json_type_object;
+      int ok = GB(o, "ok", 0);
+      const char *rj = 0;
+      if(robject) {
         const char *rsid = GS(result, "session_id");
         if(rsid && sid_ok(rsid)) snprintf(p->session_id, sizeof p->session_id, "%s", rsid);
       }
-      if(GB(o, "ok", 0) && c->op) {
-        if(!strcmp(c->op, "status") && rj) {
+      if(ok && c->op) {
+        if(!strcmp(c->op, "status") && robject) {
           free(p->last_status);
-          p->last_status = xstrdup(rj);
-        } else if(!strcmp(c->op, "context") && rj) {
+          p->last_status = xstrdup(json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN));
+        } else if(!strcmp(c->op, "context") && robject) {
           free(p->last_context);
-          p->last_context = xstrdup(rj);
+          p->last_context = xstrdup(json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN));
+        } else if(!strcmp(c->op, "state") && robject) {
+          json_object *st = G(result, "status");
+          json_object *cx = G(result, "context");
+          if(st && json_object_get_type(st) == json_type_object) {
+            free(p->last_status);
+            p->last_status = xstrdup(json_object_to_json_string_ext(st, JSON_C_TO_STRING_PLAIN));
+          }
+          if(cx && json_object_get_type(cx) == json_type_object) {
+            free(p->last_context);
+            p->last_context = xstrdup(json_object_to_json_string_ext(cx, JSON_C_TO_STRING_PLAIN));
+          }
+          /* The snapshot reflects every event up to here, so a client that
+             applies it and then streams from this seq misses nothing. */
+          A(result, "seq", json_object_new_int64(p->seq));
+          A(result, "busy", B(0));
+          A(result, "queued", pane_queued_json(p));
         } else if(!strcmp(c->op, "clear") || !strcmp(c->op, "new") ||
                   !strcmp(c->op, "resume") || !strcmp(c->op, "fork")) {
           free(p->last_status); p->last_status = 0;
           free(p->last_context); p->last_context = 0;
         }
       }
+      if(robject) rj = json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN);
       if(c->waiter) {
-        if(GB(o, "ok", 0) && result) {
+        if(ok && result) {
           conn_json(c->waiter, 200, rj ? rj : "{}");
         } else {
           const char *msg = GS(o, "error");
@@ -542,12 +705,9 @@ static void pane_line(PANE *p, const char *line) {
       if(t) bs(&p->live_reason, t);
     }
   }
-  /* Engine events stream to pane subscribers. */
-  BUF b; bg(&b);
-  bf(&b, "data: %s\n\n", line);
-  for(CONN *k = CONNS; k; k = k->next)
-    if(k->sse && k->pane == p) conn_append(k, b.p, b.n);
-  bfree(&b);
+  /* Engine events get a sequence number, enter the replay ring and stream to
+     pane subscribers. */
+  pane_broadcast_event(p, line);
   json_object_put(o);
 }
 
@@ -624,6 +784,9 @@ static void pane_free(PANE *p) {
   bfree(&p->out);
   bfree(&p->live_text);
   bfree(&p->live_reason);
+  for(size_t i = 0; i < p->ev_len; i++)
+    free(p->ev[(p->ev_head + i) % p->ev_cap].line);
+  free(p->ev);
   free(p->last_status);
   free(p->last_context);
   free(p->workspace);
@@ -770,6 +933,69 @@ static void handle_fs(CONN *c, const char *query) {
   const char *j = json_object_to_json_string_ext(out, JSON_C_TO_STRING_PLAIN);
   conn_json(c, 200, j);
   json_object_put(out);
+}
+
+static json_object *parse_body(const char *body, size_t len);
+
+/* POST /api/fs/mkdir {"path": dir, "name": folder} */
+static void handle_fs_mkdir(CONN *c, const char *body, size_t len) {
+  json_object *req = parse_body(body, len);
+  const char *path = GS(req, "path");
+  const char *name = GS(req, "name");
+  if(!path || !*path || !name || !*name) {
+    conn_error(c, 400, "bad request");
+    json_object_put(req);
+    return;
+  }
+  size_t nl = strlen(name);
+  int plain = nl < 256 && strcmp(name, ".") && strcmp(name, "..") &&
+              name[0] != ' ' && name[nl - 1] != ' ';
+  for(size_t i = 0; plain && i < nl; i++) {
+    unsigned char ch = (unsigned char)name[i];
+    if(ch == '/' || ch < 0x20) plain = 0;
+  }
+  if(!plain) {
+    conn_error(c, 400, "bad folder name");
+    json_object_put(req);
+    return;
+  }
+  char resolved[PATH_MAX];
+  if(!realpath(path, resolved)) {
+    conn_error(c, 404, "path not found");
+    json_object_put(req);
+    return;
+  }
+  if(!is_dir(resolved)) {
+    conn_error(c, 400, "not a directory");
+    json_object_put(req);
+    return;
+  }
+  if(!under_root(resolved)) {
+    conn_error(c, 403, "outside root");
+    json_object_put(req);
+    return;
+  }
+  char *full = join_path(resolved, name);
+  if(strlen(full) >= PATH_MAX) {
+    free(full);
+    conn_error(c, 400, "path too long");
+    json_object_put(req);
+    return;
+  }
+  if(mkdir(full, 0755) != 0) {
+    int e = errno;
+    free(full);
+    conn_error(c, e == EEXIST ? 409 : 400,
+               e == EEXIST ? "already exists" : strerror(e));
+    json_object_put(req);
+    return;
+  }
+  json_object *out = json_object_new_object();
+  A(out, "path", S(full));
+  const char *j = json_object_to_json_string_ext(out, JSON_C_TO_STRING_PLAIN);
+  conn_json(c, 200, j);
+  json_object_put(out);
+  free(full);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1016,6 +1242,15 @@ static json_object *pane_transcript_snapshot(PANE *p) {
     live = "tool";
   }
   A(out, "live", S(live));
+  if(ssn && json_object_get_type(ssn) == json_type_object) {
+    json_object *co = G(ssn, "compaction");
+    if(co && json_object_get_type(co) == json_type_object) {
+      json_object *c = json_object_new_object();
+      A(c, "first_kept_index", N(GN(co, "first_kept_index", 0)));
+      A(c, "tokens_before", N(GN(co, "tokens_before", 0)));
+      A(out, "compaction", c);
+    }
+  }
   if(ssn) json_object_put(ssn);
   return out;
 }
@@ -1033,8 +1268,91 @@ static void respond_pane_status(CONN *c, PANE *p) {
   json_object_put(o);
 }
 
+/* Snapshot while a turn runs: the worker cannot answer, so the pane state
+   comes from the cached status/context plus the session file and live reply. */
+static json_object *pane_state_snapshot(PANE *p) {
+  json_object *out = json_object_new_object();
+  A(out, "seq", json_object_new_int64(p->seq));
+  A(out, "busy", B(pane_streaming(p) ? 1 : 0));
+  json_object *st = p->last_status ? json_tokener_parse(p->last_status) : 0;
+  if(!st || json_object_get_type(st) != json_type_object) {
+    if(st) json_object_put(st);
+    st = json_object_new_object();
+    A(st, "workspace", S(p->workspace));
+    A(st, "session_id", S(p->session_id));
+  }
+  A(out, "status", st);
+  json_object *cx = p->last_context ? json_tokener_parse(p->last_context) : 0;
+  if(!cx || json_object_get_type(cx) != json_type_object) {
+    if(cx) json_object_put(cx);
+    cx = json_object_new_object();
+  }
+  A(out, "context", cx);
+  A(out, "transcript", pane_transcript_snapshot(p));
+  A(out, "queued", pane_queued_json(p));
+  return out;
+}
+
+/* One SSE stream for every pane: `?since=p1:N,p2:M` replays each pane's
+   missed events (or resets that pane) and then streams all panes live. */
+static void handle_global_events(CONN *c, const char *query) {
+  struct { char id[16]; long long since; } cur[MAX_PANES];
+  size_t ncur = 0;
+  char sv[2048];
+  if(query_param(query, "since", sv, sizeof sv) && *sv) {
+    char *s = sv;
+    for(;;) {
+      char *comma = strchr(s, ',');
+      if(comma) *comma = 0;
+      char *colon = strchr(s, ':');
+      if(colon && ncur < MAX_PANES) {
+        *colon = 0;
+        char *end = 0;
+        long long v = strtoll(colon + 1, &end, 10);
+        if(*s && strlen(s) < sizeof cur[ncur].id && end && !*end && v >= 0) {
+          snprintf(cur[ncur].id, sizeof cur[ncur].id, "%s", s);
+          cur[ncur].since = v;
+          ncur++;
+        }
+      }
+      if(!comma) break;
+      s = comma + 1;
+    }
+  }
+  const char *hdr =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/event-stream\r\n"
+    "Cache-Control: no-cache\r\n"
+    "Connection: keep-alive\r\n"
+    "Transfer-Encoding: chunked\r\n"
+    "X-Accel-Buffering: no\r\n\r\n";
+  conn_append(c, hdr, strlen(hdr));
+  c->sse = 1;
+  c->pane = 0; /* every pane */
+  c->pinged = time(0);
+  conn_append(c, "retry: 2000\n\n", strlen("retry: 2000\n\n"));
+  for(size_t i = 0; i < ncur; i++) {
+    PANE *p = pane_find(cur[i].id);
+    if(!p || !pane_alive(p)) continue;
+    long long since = cur[i].since;
+    if(since >= p->seq) continue;
+    if(p->ev_len && since + 1 >= p->ev_oldest) {
+      for(size_t j = 0; j < p->ev_len; j++) {
+        EVLOG *e = &p->ev[(p->ev_head + j) % p->ev_cap];
+        if(e->seq > since) conn_send_mux_event(c, p->id, e->seq, e->line);
+      }
+    } else {
+      char reset[128];
+      snprintf(reset, sizeof reset,
+               "data: {\"type\":\"reset\",\"pane\":\"%s\"}\n\n", p->id);
+      conn_append(c, reset, strlen(reset));
+    }
+  }
+}
+
 static void handle_pane_action(CONN *c, const char *method, const char *id, const char *action,
-                               const char *body, size_t len) {
+                               const char *body, size_t len, const char *query,
+                               const char *last_event_id) {
   PANE *p = pane_find(id);
   if(!p) {
     conn_error(c, 404, "no such pane");
@@ -1047,6 +1365,19 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
         conn_error(c, 410, "pane exited");
         return;
       }
+      long long since = -1;
+      if(last_event_id && *last_event_id) {
+        char *end = 0;
+        long long v = strtoll(last_event_id, &end, 10);
+        if(end && !*end && v >= 0) since = v;
+      }
+      char sv[32];
+      if(since < 0 && query_param(query, "since", sv, sizeof sv) && *sv) {
+        char *end = 0;
+        long long v = strtoll(sv, &end, 10);
+        if(end && !*end && v >= 0) since = v;
+      }
+      if(since < 0) since = p->seq; /* no cursor given: stream live events only */
       const char *hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
@@ -1056,12 +1387,47 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
         "X-Accel-Buffering: no\r\n\r\n";
       conn_append(c, hdr, strlen(hdr));
       c->sse = 1;
-      conn_append(c, "retry: 2000\n\n", 14);
-      c->pane = p;
       c->pinged = time(0);
+      conn_append(c, "retry: 2000\n\n", strlen("retry: 2000\n\n"));
+      if(since < p->seq) {
+        if(p->ev_len && since + 1 >= p->ev_oldest) {
+          c->pane = p;
+          for(size_t i = 0; i < p->ev_len; i++) {
+            EVLOG *e = &p->ev[(p->ev_head + i) % p->ev_cap];
+            if(e->seq > since) conn_send_event(c, e->seq, e->line);
+          }
+        } else {
+          /* The ring no longer covers the gap: ask the client for a snapshot. */
+          const char *reset = "data: {\"type\":\"reset\"}\n\n";
+          conn_append(c, reset, strlen(reset));
+          c->close_after = 1;
+        }
+      } else c->pane = p;
       return;
     }
     conn_error(c, 405, "method not allowed");
+    return;
+  }
+  if(!strcmp(action, "state")) {
+    if(strcmp(method, "GET") != 0) {
+      conn_error(c, 405, "method not allowed");
+      return;
+    }
+    if(!pane_alive(p)) {
+      conn_error(c, 410, "pane exited");
+      return;
+    }
+    if(pane_streaming(p)) {
+      json_object *snap = pane_state_snapshot(p);
+      const char *j = json_object_to_json_string_ext(snap, JSON_C_TO_STRING_PLAIN);
+      conn_json(c, 200, j ? j : "{}");
+      json_object_put(snap);
+      return;
+    }
+    json_object *cmd = json_object_new_object();
+    A(cmd, "cmd", S("op"));
+    A(cmd, "op", S("state"));
+    pane_enqueue(p, c, cmd);
     return;
   }
   if(!is_post) {
@@ -1100,9 +1466,46 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
       A(cmd, "images", json_object_get(imgs));
     json_object_put(req);
     /* Answer right away: a turn can run for minutes and reverse proxies time
-       out waiting for response headers. The outcome streams as turn_end. */
+       out waiting for response headers. The outcome streams as turn_end.
+       A send arriving while the pane is busy waits in the pane queue; pending
+       says how many sends are waiting, including this one. */
     pane_enqueue(p, 0, cmd);
-    conn_json(c, 200, "{\"queued\":true}");
+    char okline[64];
+    snprintf(okline, sizeof okline, "{\"queued\":true,\"pending\":%d}", pane_send_count(p));
+    conn_json(c, 200, okline);
+    return;
+  }
+  if(!strcmp(action, "unqueue")) {
+    json_object *req = parse_body(body, len);
+    int idx = GN(req, "index", -1);
+    json_object_put(req);
+    int seen = -1, removed = 0;
+    CMD **pp = &p->head;
+    while(*pp) {
+      CMD *k = *pp;
+      if(k->send && ++seen == idx) {
+        *pp = k->next;
+        if(p->tail == k) p->tail = 0;
+        cmd_free(k);
+        removed = 1;
+        break;
+      }
+      pp = &k->next;
+    }
+    if(!removed) {
+      conn_error(c, 404, "no such queued message");
+      return;
+    }
+    if(!p->head) p->tail = 0;
+    else if(!p->tail) {
+      for(CMD *k = p->head; k; k = k->next) p->tail = k;
+    }
+    json_object *out = json_object_new_object();
+    A(out, "ok", B(1));
+    A(out, "queued", pane_queued_json(p));
+    const char *oj = json_object_to_json_string_ext(out, JSON_C_TO_STRING_PLAIN);
+    conn_json(c, 200, oj ? oj : "{}");
+    json_object_put(out);
     return;
   }
   if(!strcmp(action, "op")) {
@@ -1162,7 +1565,7 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
 
 static void dispatch(CONN *c, const char *method, const char *target,
                      const char *body, size_t len, const char *host,
-                     const char *origin, const char *htoken) {
+                     const char *origin, const char *htoken, const char *lseid) {
   if(!host_ok(host)) {
     conn_error(c, 403, "bad host");
     return;
@@ -1219,6 +1622,22 @@ static void dispatch(CONN *c, const char *method, const char *target,
     handle_fs(c, query);
     return;
   }
+  if(!strcmp(path, "/api/fs/mkdir")) {
+    if(!is_post) {
+      conn_error(c, 405, "method not allowed");
+      return;
+    }
+    handle_fs_mkdir(c, body, len);
+    return;
+  }
+  if(!strcmp(path, "/api/events")) {
+    if(!is_get) {
+      conn_error(c, 405, "method not allowed");
+      return;
+    }
+    handle_global_events(c, query);
+    return;
+  }
   if(!strcmp(path, "/api/panes")) {
     if(is_get) handle_panes_list(c);
     else if(is_post) handle_pane_create(c, body, len);
@@ -1237,7 +1656,7 @@ static void dispatch(CONN *c, const char *method, const char *target,
     if(n >= sizeof id) n = sizeof id - 1;
     memcpy(id, rest, n);
     id[n] = 0;
-    handle_pane_action(c, method, id, slash + 1, body, len);
+    handle_pane_action(c, method, id, slash + 1, body, len, query, lseid);
     return;
   }
   conn_error(c, 404, "not found");
@@ -1277,7 +1696,7 @@ static void conn_try_dispatch(CONN *c) {
   if(tlen >= sizeof target) tlen = sizeof target - 1;
   memcpy(target, sp1 + 1, tlen);
   /* Headers of interest. */
-  char host[256] = "", origin[256] = "", htoken[256] = "";
+  char host[256] = "", origin[256] = "", htoken[256] = "", lseid[64] = "";
   size_t clen = 0;
   const char *p = strstr(s, "\r\n") + 2;
   while(p < end) {
@@ -1289,6 +1708,7 @@ static void conn_try_dispatch(CONN *c) {
     if(hl > 5 && !strncasecmp(p, "host:", 5)) { v = p + 5; vlen = hl - 5; snprintf(host, sizeof host, "%.*s", (int)vlen, v); }
     else if(hl > 7 && !strncasecmp(p, "origin:", 7)) { v = p + 7; vlen = hl - 7; snprintf(origin, sizeof origin, "%.*s", (int)vlen, v); }
     else if(hl > 14 && !strncasecmp(p, "x-soloua-token:", 15)) { v = p + 15; vlen = hl - 15; snprintf(htoken, sizeof htoken, "%.*s", (int)vlen, v); }
+    else if(hl > 14 && !strncasecmp(p, "last-event-id:", 14)) { v = p + 14; vlen = hl - 14; snprintf(lseid, sizeof lseid, "%.*s", (int)vlen, v); }
     else if(hl > 15 && !strncasecmp(p, "content-length:", 15)) {
       char num[32];
       size_t n = hl - 15;
@@ -1301,8 +1721,8 @@ static void conn_try_dispatch(CONN *c) {
     p = eol + 2;
   }
   /* Trim leading spaces in captured header values. */
-  const char *vals[] = { host, origin, htoken };
-  for(int i = 0; i < 3; i++) {
+  const char *vals[] = { host, origin, htoken, lseid };
+  for(int i = 0; i < 4; i++) {
     char *v = (char *)vals[i];
     size_t k = 0;
     while(v[k] == ' ' || v[k] == '\t') k++;
@@ -1318,7 +1738,7 @@ static void conn_try_dispatch(CONN *c) {
   if(c->in.n < hdr_len + clen) return; /* body incomplete */
   const char *body = c->in.p + hdr_len;
   c->dispatched = 1;
-  dispatch(c, method, target, body, clen, host, origin, htoken);
+  dispatch(c, method, target, body, clen, host, origin, htoken, lseid);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1414,8 +1834,10 @@ static void loop(int listen_fd) {
     time_t now = time(0);
     for(CONN *c = CONNS; c; c = c->next) {
       if(!c->sse || c->dead || now - c->pinged < SSE_PING_SECONDS) continue;
-      /* Comment line keeps proxies and idle timers from dropping the stream. */
-      conn_append(c, ": ping\n\n", 8);
+      /* A real event, not a comment: the browser ignores comments, and the
+         client needs visible traffic to detect a half-open dead connection. */
+      const char *ping = "data: {\"type\":\"ping\"}\n\n";
+      conn_append(c, ping, strlen(ping));
       c->pinged = now;
     }
     for(size_t i = 0; i < nw; i++) {

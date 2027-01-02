@@ -1002,6 +1002,7 @@ int tuck_compact(int force) {
   free(summary);
   free(stable);
   session_tools_changed();
+  session_save();
   eng_event_compacted(before, after, boundary);
   return 1;
 }

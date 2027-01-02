@@ -172,7 +172,7 @@ lines, verbose blocks, truncation for display) belongs to the front end.
 | `clear` | | `ok` |
 | `resume` | `id`? | `sessions` array, or `resumed` |
 | `session_info` | | session_id, name, last_user, last_assistant |
-| `transcript` | | messages (role, content, reasoning, tool_calls, tool_call_id, images count; no system prompt, no image payloads) |
+| `transcript` | | messages (role, content, reasoning, tool_calls, tool_call_id, images count; no system prompt, no image payloads), compaction (`first_kept_index`, `tokens_before`) when present |
 | `fork` | `name`? | session_id |
 | `export` | `path`? | ok, path |
 | `usage` | | counters, or `none` |

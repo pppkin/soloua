@@ -34,8 +34,9 @@ asks for the token and keeps it in the browser's `localStorage`, so later
 visits to the same origin do not ask again; the token never reaches browser
 history or server logs.
 The SSE stream is `Transfer-Encoding: chunked`, sends a `retry:` hint, and
-emits a `: ping` comment every 2 seconds, so reverse proxies and idle timers
-keep the connection open while a turn is thinking or a tool is running.
+emits a `data: {"type":"ping"}` event every 2 seconds, so reverse proxies and
+idle timers keep the connection open while a turn is thinking or a tool is
+running, and the browser can tell a live stream from a half-open one.
 All `/api` requests need the token in an `X-Soloua-Token` header (the SSE
 stream uses `?token=` because `EventSource` cannot set headers), and the broker
 rejects unknown `Host`/`Origin` headers.
@@ -153,13 +154,45 @@ Every response is `Connection: close` except the SSE stream. Errors are JSON
 | `GET /`, `/app.js`, `/style.css` | | static assets (no auth) |
 | `GET /api/info` | | `root`, `version` |
 | `GET /api/fs?path=` | | `root`, `path`, `parent`, `dirs` (`name`, `git`, `sessions`) |
+| `POST /api/fs/mkdir` | `path`, `name` | `path` of the new folder under `path` |
 | `GET /api/panes` | | `panes` (`id`, `workspace`, `session_id`, `alive`, `busy`) |
 | `POST /api/panes` | `path`, `session_id`? | `id`, `workspace`, `session_id` (waits for worker ready) |
 | `POST /api/panes/<id>/op` | `op`, `args`? | the engine op result |
-| `POST /api/panes/<id>/send` | `text`, optional `images` | `queued` (returns at once; outcome streams as `turn_end`) |
+| `POST /api/panes/<id>/send` | `text`, optional `images` | `queued`, `pending` (returns at once; `pending` counts waiting sends; outcome streams as `turn_end`) |
+| `POST /api/panes/<id>/unqueue` | `index` | `ok`, `queued` (drops one waiting send) |
 | `POST /api/panes/<id>/cancel` | | `ok` (`SIGUSR1` to the worker) |
 | `POST /api/panes/<id>/close` | | `ok` |
-| `GET /api/panes/<id>/events` | | SSE stream of engine events (`data: {...}`) |
+| `GET /api/panes/<id>/state` | | `seq`, `busy`, `status`, `context`, `transcript` (`messages`, `compaction`?), `queued` (one coherent snapshot) |
+| `GET /api/events` | `?since=p1:N,p2:M` | one SSE stream for every pane: `data: {"pane","seq","ev"}` (replayed per pane) or `{"type":"ping"}` |
+| `GET /api/panes/<id>/events` | `?since=N`, or `Last-Event-ID` | single-pane SSE stream (`id: N`, `data: {...}`), replayed from `N` |
+
+Every engine event gets a per-pane sequence number. The broker keeps a bounded
+ring of recent events (256 events, 2 MiB) and a subscriber passes its cursors
+to resume: `GET /api/events?since=p1:N,p2:M` replays every listed pane from its
+cursor and then streams all panes live, while a single-pane subscriber uses
+`?since=N` or `Last-Event-ID: N`. If a cursor is older than the ring, the
+broker answers `{"type":"reset","pane":"pN"}` for that pane and keeps the
+shared stream open (the single-pane endpoint closes it) so the client
+refetches only that pane's `/state`. That makes the pane state a single
+resumable log: `GET /state` carries the seq of the last event folded into it,
+and a client always applies "snapshot, then events with a higher seq", so a
+reconnect can miss neither events nor ordering.
+
+The browser uses the multiplexed `/api/events` endpoint with one EventSource
+per page, so any number of panes share a single streaming connection and the
+HTTP/1.1 per-origin six-connection limit never applies to panes.
+
+While a turn is running the worker is blocked in `soloua_send()` and cannot
+answer ops; `/state` then builds the snapshot in the broker from cached
+`status`/`context`, the pinned session file, and the streamed partial reply,
+with `busy: true`.
+
+Commands already queue per pane, so `POST /send` during a turn just waits its
+turn: the broker starts the next send when `soloua_send()` returns, without
+touching the engine. `busy`/`streaming` counts queue depth (`pending`), `/state`
+lists waiting sends as `queued` (`text`, `images`), `unqueue` drops one, and a
+queued send that did not start immediately announces itself with a broker event
+`{"type":"user_message","text","images","queued"}` when its turn begins.
 
 The picker only serves directories under `--root` (resolved with `realpath`)
 and marks those holding `.git` or `.soloua_sessions`. Its path bar is an input:
@@ -176,15 +209,29 @@ stats) and renders incrementally while events stream; switching panes
 re-renders from the model. Model text and tool output always go through
 `textContent`, never `innerHTML`. The transcript op feeds
 `transcriptToItems` on load and after a session switch; live events mutate
-the same item shapes.
+the same item shapes. A compaction is announced twice: `context_compacted`
+streams a chat notice when it happens, and `transcript.compaction`
+(`first_kept_index`, `tokens_before`, also in the busy-state snapshot) makes
+`transcriptToItems` reinsert that notice after a reload; the context badge
+shows `· compacted` while a session has a compaction.
 
 `POST /send` only queues a turn, so a slow turn never leaves an HTTP request
 open past a reverse proxy timeout; the composer and pane dot follow `turn_end`
-over SSE instead. If the event stream drops and reopens, the client asks
-`/api/panes` whether the pane is still busy: when idle it reloads status,
-transcript, and context, and when a turn is running it waits for `turn_end`
-and then reloads the transcript, so missed events cannot leave a turn looking
-unfinished.
+over SSE instead. The Settings dialog opens immediately from the cached
+pane status and loads the API-key hint and model list asynchronously, so it
+stays responsive while a turn occupies the worker. While a turn runs, Send becomes Queue: the message waits in
+the broker's pane queue, shows as a removable chip above the composer, and its
+user bubble appears when the queued turn starts (or from `queued` on a page
+reload). Each pane keeps its own unsent composer draft, so switching panes
+never carries typed text into another workspace. The pane model is rebuilt from `GET /state` (status,
+transcript, context at seq S) and then kept current from the shared SSE
+stream: every event names its pane and seq, so duplicates are dropped and
+replays apply exactly once. A silent stream is detected by the missing
+2-second pings: EventSource cannot see SSE comments and a half-open TCP
+connection never fires `onerror`, so the client reconnects the stream from its
+current per-pane cursors after 7 seconds of silence. A `reset` event resyncs
+only the named pane from `/state`. There are no other recovery paths or
+client-side stream buffers.
 
 Panels: sidebar pane list (state dot, close), header (workspace, session,
 model, context usage, Sessions/Settings dialogs), chat, composer with Attach,
@@ -203,17 +250,19 @@ through `op resume` / `op clear`; Settings uses the existing `model`,
 `reasoning`, `stream`, `temperature`, `endpoint`, `api_key`, and `model_ids`
 ops.
 
+Panes whose transcript is empty have no active session on screen, so
+selecting or loading one opens the session list once when the workspace has
+saved sessions to offer, instead of leaving a blank chat view.
+
 Reloading the page reconnects to the panes the broker still has open and
-reloads their transcripts; turns keep running in their worker regardless of
-the browser. While a turn is running the worker is blocked in `soloua_send()`,
-so the broker answers `status`, `transcript`, and `context` from its cached
-status/context and a snapshot of the pinned session file plus the streamed
-partial reply, and the session list (`op resume` without an `id`) from the
-workspace session directory through `soloua_sessions()`; on `turn_end` the
-client resyncs the saved transcript. The Sessions dialog stays browsable during
-a turn but disables resume and "Start new session" until it ends, since
-switching sessions needs the busy worker. Events emitted while a tab was
-disconnected are not replayed.
+reloads their state; turns keep running in their worker regardless of the
+browser. While a turn is running the broker also answers the older `status`,
+`transcript`, and `context` ops from its cached status/context and a snapshot
+of the pinned session file plus the streamed partial reply, and the session
+list (`op resume` without an `id`) from the workspace session directory through
+`soloua_sessions()`. The Sessions dialog stays browsable during a turn but
+disables resume and "Start new session" until it ends, since switching sessions
+needs the busy worker.
 A `?workspace=...&session=...` deep link is applied once after login: it
 focuses the matching pane or opens one pinned to that session.
 

@@ -124,9 +124,8 @@ function makePane(info) {
     alive: info.alive !== false,
     items: [],
     images: [],
-    es: null,
-    buffering: true,
-    pending: [],
+    queued: [],
+    draft: "",
     running: !!info.busy,
     cur: null,
     status: null,
@@ -134,9 +133,12 @@ function makePane(info) {
     sessionName: "",
     model: "",
     reasoning: "",
-    esOpen: false,
-    needsResync: false,
-    resyncing: false,
+    loaded: false,
+    prompted: false,
+    seq: 0,
+    lastSynced: Date.now(),
+    turnEndSeq: 0,
+    syncing: false,
   };
   state.panes.set(p.id, p);
   return p;
@@ -151,7 +153,8 @@ function paneDead(p, reason) {
   p.alive = false;
   p.running = false;
   p.cur = null;
-  if (p.es) { p.es.close(); p.es = null; }
+  p.queued = [];
+  if (state.active === p.id) renderQueue(p);
   pushItem(p, { kind: "error", text: `engine exited${reason ? ": " + reason : ""}` });
   renderPaneList();
   updateComposer(p);
@@ -212,8 +215,14 @@ for (const ev of ["pointerdown", "touchstart", "touchend", "click", "keydown"]) 
 // ---------------------------------------------------------------------------
 // Item model and rendering
 
-function transcriptToItems(messages) {
+function transcriptToItems(messages, compaction) {
   const items = [];
+  if (compaction) {
+    items.push({
+      kind: "notice",
+      text: `context compacted: ${compaction.tokens_before || 0} tokens summarized, kept from #${compaction.first_kept_index || 0}`,
+    });
+  }
   const toolsById = new Map();
   for (const m of messages || []) {
     if (m.role === "user") {
@@ -391,7 +400,24 @@ function applyEvent(p, ev) {
   switch (ev.type) {
     case "request":
       p.cur = null;
+      if (!p.running) {
+        p.running = true;
+        updateComposer(p);
+        renderPaneList();
+      }
       break;
+    case "user_message": {
+      // A queued send reached the front of the pane queue and its turn began.
+      const remaining = Number(ev.queued) || 0;
+      p.queued = remaining > 0 ? p.queued.slice(-remaining) : [];
+      renderQueue(p);
+      p.running = true;
+      p.cur = null;
+      updateComposer(p);
+      pushItem(p, { kind: "user", text: ev.text || "", imageCount: Number(ev.images) || 0 });
+      renderPaneList();
+      break;
+    }
     case "reasoning": {
       const a = ensureAssistant(p);
       a.reasoning += ev.text || "";
@@ -447,10 +473,14 @@ function applyEvent(p, ev) {
       break;
     }
     case "context_compacted":
-      pushItem(p, { kind: "notice", text: `context compacted: ${ev.before} -> ${ev.after} tokens` });
+      pushItem(p, {
+        kind: "notice",
+        text: `context compacted: ${ev.before} -> ${ev.after} tokens` +
+          (ev.kept_from !== undefined ? `, kept from #${ev.kept_from}` : ""),
+      });
       break;
     case "turn_end": {
-      p.running = false;
+      p.running = p.queued.length > 0;
       const a = lastAssistant(p);
       if (a && ev.reply && a.text !== ev.reply) {
         a.text = ev.reply;
@@ -463,15 +493,13 @@ function applyEvent(p, ev) {
       if (ev.status && ev.status !== "ok") bits.push(ev.status);
       if (bits.length) pushItem(p, { kind: "stats", text: bits.join(" · ") });
       p.cur = null;
+      p.turnEndSeq = p.seq;
       updateComposer(p);
       renderPaneList();
       if ($("sessions").open && state.active === p.id) {
         openSessionsDialog(p).catch(() => {});
       }
-      if (p.needsResync) {
-        p.needsResync = false;
-        reloadTranscript(p).catch(() => {}).then(() => refreshContext(p));
-      } else refreshContext(p);
+      refreshContext(p);
       break;
     }
     case "pane_exit":
@@ -482,81 +510,141 @@ function applyEvent(p, ev) {
   }
 }
 
-function connectEvents(p) {
-  if (p.es) p.es.close();
-  const es = new EventSource(`/api/panes/${p.id}/events?token=${encodeURIComponent(TOKEN)}`);
-  p.es = es;
-  es.onopen = () => {
-    if (p.es !== es) return;
-    if (!p.esOpen) { p.esOpen = true; return; }
-    resyncAfterReconnect(p);
-  };
+// ---------------------------------------------------------------------------
+// Pane state stream
+//
+// The broker is the single source of truth: GET /state returns one pane
+// (status, transcript, context) at event seq S, and one multiplexed SSE stream
+// per page (/api/events?since=p1:N,p2:M) replays each pane's missed events and
+// streams every pane live. A pane state is always "snapshot, then events with a
+// higher seq", so reconnecting can miss neither events nor ordering, and the
+// browser needs a single streaming connection for any number of panes.
+
+const STREAM_SILENCE_MS = 7000;
+
+let stream = null;
+let streamSeen = 0;
+
+function closeStream() {
+  if (stream) { stream.close(); stream = null; }
+}
+
+function cursorQuery() {
+  const parts = [];
+  for (const p of state.panes.values()) {
+    if (p.loaded && p.alive) parts.push(`${p.id}:${p.seq}`);
+  }
+  return parts.join(",");
+}
+
+function connectStream() {
+  closeStream();
+  const since = cursorQuery();
+  if (!since) return;
+  const es = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}&since=${since}`);
+  stream = es;
+  streamSeen = Date.now();
   es.onmessage = (m) => {
-    let ev;
-    try { ev = JSON.parse(m.data); } catch { return; }
-    if (p.buffering) {
-      p.pending.push(ev);
+    if (stream !== es) return;
+    streamSeen = Date.now();
+    let msg;
+    try { msg = JSON.parse(m.data); } catch { return; }
+    if (msg.type === "ping") return;
+    if (msg.type === "reset") {
+      const p = msg.pane ? state.panes.get(msg.pane) : null;
+      if (p) resyncPane(p);
       return;
     }
-    applyEvent(p, ev);
+    if (!msg.pane || !msg.ev) return;
+    const p = state.panes.get(msg.pane);
+    if (!p || !p.alive) return;
+    const seq = Number(msg.seq) || 0;
+    if (seq && seq <= p.seq) return;
+    if (seq) p.seq = seq;
+    applyEvent(p, msg.ev);
   };
   es.onerror = () => {
-    if (p.es !== es) return;
-    if (!p.alive) {
-      es.close();
-      p.es = null;
-      return;
-    }
-    // EventSource reconnects by itself; the API check only notices a pane that
-    // really went away. A transient network failure (screen lock, mobile data
-    // switch) must not close the stream or mark the pane dead, or the pane
-    // stays frozen until the page reloads.
+    if (stream !== es) return;
+    // A network drop reconnects on its own with the same cursors; already seen
+    // seqs are ignored. Only a stream the browser gave up on needs a liveness
+    // check and a fresh subscription.
+    if (es.readyState !== 2) return;
     api("/api/panes").then((r) => {
-      if (p.es !== es) return;
-      const row = (r.panes || []).find((x) => x.id === p.id);
-      if (!row || row.alive === false) paneDead(p, row ? "engine exited" : "pane closed");
+      if (stream !== es) return;
+      for (const p of state.panes.values()) {
+        if (!p.alive) continue;
+        const row = (r.panes || []).find((x) => x.id === p.id);
+        if (!row || row.alive === false) paneDead(p, row ? "engine exited" : "pane closed");
+      }
+      connectStream();
     }).catch(() => {});
   };
 }
 
-// A proxy drop can lose events emitted during the gap. When the stream comes
-// back, ask the broker whether a turn is still running and rebuild the pane
-// state; while a turn runs, defer the transcript reload until turn_end.
-async function resyncAfterReconnect(p) {
-  if (p.resyncing) return;
-  p.resyncing = true;
-  let row = null;
-  try {
-    const r = await api("/api/panes");
-    row = (r.panes || []).find((x) => x.id === p.id) || null;
-  } catch { /* broker unreachable; retry on next open */ }
-  p.resyncing = false;
-  if (!row) return;
-  if (row.alive === false) {
-    paneDead(p, "engine exited");
-    return;
+function applyState(p, st) {
+  p.seq = Number(st.seq) || 0;
+  // A stale busy flag cannot win over a turn_end already applied at this seq.
+  if (st.busy !== undefined) p.running = !!st.busy && p.seq > p.turnEndSeq;
+  applyStatus(p, st.status || {});
+  const tr = st.transcript || {};
+  p.items = transcriptToItems(tr.messages || [], tr.compaction);
+  p.cur = (tr.live === "text" || tr.live === "tool") ? lastAssistant(p) : null;
+  const last = lastAssistant(p);
+  if (p.running && last && last.tools && last.tools.length) {
+    const tool = last.tools[last.tools.length - 1];
+    if (tool.output === null) tool.running = true;
   }
-  if (row.busy) {
-    p.running = true;
-    p.needsResync = true;
+  p.ctx = st.context || null;
+  p.queued = (st.queued || []).map((q) => ({ text: q.text || "", images: Number(q.images) || 0 }));
+  p.loaded = true;
+  if (state.active === p.id) {
+    renderChat(p);
+    renderContext(p);
+    renderQueue(p);
     updateComposer(p);
-    renderPaneList();
+    renderAttachments();
+  }
+  renderPaneList();
+  promptForSession(p).catch(() => {});
+}
+
+async function syncPane(p) {
+  if (p.syncing || !p.alive) return;
+  p.syncing = true;
+  p.lastSynced = Date.now();
+  closeStream();
+  try {
+    const st = await api(`/api/panes/${p.id}/state`);
+    if (state.panes.has(p.id)) applyState(p, st);
+  } finally {
+    p.syncing = false;
+  }
+  if (state.panes.has(p.id)) connectStream();
+}
+
+function resyncPane(p) {
+  syncPane(p).catch((e) => {
+    if (e.status === 404 || e.status === 410) paneDead(p, "pane closed");
+  });
+}
+
+// A half-open connection never fires onerror, so watch the stream heartbeat:
+// pings arrive every 2s and silence means reconnecting from the current cursors.
+setInterval(() => {
+  const now = Date.now();
+  if (stream) {
+    if (stream.readyState !== 0 && now - streamSeen > STREAM_SILENCE_MS) connectStream();
     return;
   }
-  p.running = false;
-  p.buffering = true;
-  try {
-    applyStatus(p, await op(p, "status"));
-    await reloadTranscript(p);
-    await refreshContext(p);
-  } catch { /* pane may be gone */ }
-  p.buffering = false;
-  const pending = p.pending;
-  p.pending = [];
-  for (const ev of pending) applyEvent(p, ev);
-  updateComposer(p);
-  renderPaneList();
-}
+  let reopen = false;
+  for (const p of state.panes.values()) {
+    if (!p.alive || p.syncing) continue;
+    if (!p.loaded) {
+      if (now - p.lastSynced > STREAM_SILENCE_MS) resyncPane(p);
+    } else reopen = true;
+  }
+  if (reopen) connectStream();
+}, 1000);
 
 // ---------------------------------------------------------------------------
 // Engine operations
@@ -585,44 +673,29 @@ async function refreshContext(p) {
   } catch { /* pane may be gone */ }
 }
 
-async function reloadTranscript(p) {
-  const tr = await op(p, "transcript");
-  p.items = transcriptToItems(tr.messages || []);
-  p.cur = null;
-  if (tr.live) {
-    p.needsResync = true;
-    if (tr.live === "text" || tr.live === "tool") p.cur = lastAssistant(p);
+async function openPane(p) {
+  try {
+    await syncPane(p);
+  } catch (e) {
+    if (e.status === 404 || e.status === 410) paneDead(p, "pane closed");
+    else pushItem(p, { kind: "error", text: String(e.message || e) });
   }
-  const last = lastAssistant(p);
-  if (p.running && last && last.tools && last.tools.length) {
-    const tool = last.tools[last.tools.length - 1];
-    if (tool.output === null) tool.running = true;
-  }
-  if (state.active === p.id) renderChat(p);
 }
 
-async function openPane(p, pickSession) {
-  connectEvents(p);
-  try {
-    applyStatus(p, await op(p, "status"));
-    await reloadTranscript(p);
-    if (p.running) {
-      updateComposer(p);
-      renderPaneList();
-    }
-    await refreshContext(p);
-    if (pickSession && p.items.length === 0) {
-      const list = await op(p, "resume", {});
-      if ((list.sessions || []).length) openSessionsDialog(p);
-    }
-  } catch (e) {
-    pushItem(p, { kind: "error", text: String(e.message || e) });
+// A pane with an empty transcript has no active session to show: open the
+// session list once so the user picks a saved session instead of facing a
+// blank page. Only when the workspace has sessions to offer.
+async function promptForSession(p) {
+  if (p.prompted || !p.loaded || !p.alive || p.running || p.items.length) return;
+  if (state.active !== p.id || $("sessions").open || $("picker").open || $("settings").open) return;
+  let list;
+  try { list = await op(p, "resume", {}); } catch { return; }
+  if (state.active !== p.id || $("sessions").open || !p.alive || p.running || p.items.length) return;
+  if (!(list.sessions || []).length) {
+    p.prompted = true;
+    return;
   }
-  // Always start applying live events, even if the initial load failed.
-  p.buffering = false;
-  const pending = p.pending;
-  p.pending = [];
-  for (const ev of pending) applyEvent(p, ev);
+  openSessionsDialog(p);
 }
 
 // ---------------------------------------------------------------------------
@@ -643,7 +716,8 @@ function renderContext(p) {
     e.textContent = "";
     return;
   }
-  e.textContent = `ctx ${fmtTokens(c.estimated)}/${fmtTokens(c.window)}`;
+  e.textContent = `ctx ${fmtTokens(c.estimated)}/${fmtTokens(c.window)}` +
+    (c.compaction ? " · compacted" : "");
 }
 
 function renderPaneList() {
@@ -675,10 +749,11 @@ function renderPaneList() {
 function updateComposer(p) {
   if (state.active !== p.id) return;
   const alive = p.alive;
-  $("send").disabled = !alive || p.running;
+  $("send").disabled = !alive;
+  $("send").textContent = p.running || p.queued.length ? "Queue" : "Send";
   $("stop").hidden = !p.running;
   $("input").disabled = !alive;
-  $("btn-attach").disabled = !alive || p.running;
+  $("btn-attach").disabled = !alive;
   $("btn-sessions").disabled = !alive;
   $("btn-settings").disabled = !alive;
   syncWakeLock();
@@ -690,15 +765,21 @@ function selectPane(id) {
   const p = state.panes.get(id);
   if (!p) {
     showEmpty(true);
+    $("input").value = "";
     return;
   }
   showEmpty(false);
+  // Each pane keeps its own unsent draft.
+  $("input").value = p.draft || "";
+  autoGrow();
   renderHeader(p);
   renderChat(p);
   renderContext(p);
+  renderQueue(p);
   updateComposer(p);
   renderAttachments();
   renderPaneList();
+  promptForSession(p).catch(() => {});
 }
 
 function showEmpty(empty) {
@@ -718,9 +799,9 @@ function closeDrawer() {
 
 async function closePane(p) {
   try { await api(`/api/panes/${p.id}/close`, {}); } catch { /* ignore */ }
-  if (p.es) { p.es.close(); p.es = null; }
   state.panes.delete(p.id);
   state.order = state.order.filter((id) => id !== p.id);
+  if (!state.panes.size) closeStream();
   if (state.active === p.id) {
     state.active = null;
     syncWakeLock();
@@ -810,38 +891,111 @@ async function addImages(files) {
   renderAttachments();
 }
 
+function renderQueue(p) {
+  if (state.active !== p.id) return;
+  const box = $("queue");
+  box.replaceChildren();
+  const items = p.alive ? p.queued : [];
+  box.hidden = !items.length;
+  items.forEach((q, i) => {
+    const chip = el("div", "queue-chip");
+    const label = q.text ? truncate(q.text, 80) : "image";
+    const extra = q.images ? ` (${q.images} image${q.images > 1 ? "s" : ""})` : "";
+    chip.appendChild(el("span", "queue-text", "queued: " + label + extra));
+    const x = el("button", null, "\u00d7");
+    x.type = "button";
+    x.title = "Remove queued message";
+    x.onclick = () => unqueue(p, i);
+    chip.appendChild(x);
+    box.appendChild(chip);
+  });
+}
+
+async function unqueue(p, index) {
+  try {
+    const r = await api(`/api/panes/${p.id}/unqueue`, { index });
+    p.queued = (r.queued || []).map((q) => ({ text: q.text || "", images: Number(q.images) || 0 }));
+    renderQueue(p);
+    updateComposer(p);
+    renderPaneList();
+  } catch (e) {
+    pushItem(p, { kind: "error", text: String(e.message || e) });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Sending messages
 
+function startUserTurn(p, text, imgs) {
+  p.running = true;
+  p.cur = null;
+  updateComposer(p);
+  renderPaneList();
+  const item = { kind: "user", text, images: imgs.map((i) => i.url) };
+  pushItem(p, item);
+  return item;
+}
+
+function restoreInput(p, text, imgs, e) {
+  p.images = imgs.concat(p.images);
+  renderAttachments();
+  const input = $("input");
+  input.value = text;
+  p.draft = text;
+  autoGrow();
+  pushItem(p, { kind: "error", text: String(e.message || e) });
+  updateComposer(p);
+  renderPaneList();
+}
+
 async function sendMessage() {
   const p = activePane();
-  if (!p || !p.alive || p.running) return;
+  if (!p || !p.alive) return;
   const input = $("input");
   const text = input.value.trim();
   const imgs = p.images.slice();
   if (!text && !imgs.length) return;
   input.value = "";
   autoGrow();
+  p.draft = "";
   p.images = [];
   renderAttachments();
-  p.running = true;
-  p.cur = null;
-  updateComposer(p);
-  renderPaneList();
-  pushItem(p, { kind: "user", text, images: imgs.map((i) => i.url) });
+  const payload = { text, images: imgs.map(({ mime_type, data }) => ({ mime_type, data })) };
+  if (p.running || p.queued.length) {
+    // Queued while a turn runs: the broker starts it when its turn comes and
+    // streams a user_message event then.
+    try {
+      const r = await api(`/api/panes/${p.id}/send`, payload);
+      if (r.pending > 0) {
+        p.queued.push({ text, images: imgs.length });
+        renderQueue(p);
+        updateComposer(p);
+      } else startUserTurn(p, text, imgs);
+    } catch (e) {
+      restoreInput(p, text, imgs, e);
+    }
+    return;
+  }
+  const item = startUserTurn(p, text, imgs);
   try {
-    await api(`/api/panes/${p.id}/send`, {
-      text,
-      images: imgs.map(({ mime_type, data }) => ({ mime_type, data })),
-    });
+    const r = await api(`/api/panes/${p.id}/send`, payload);
+    if (r.pending > 0) {
+      // Race: the broker was still busy, so it queued the send and will
+      // announce the user message itself when the turn begins.
+      const i = p.items.indexOf(item);
+      if (i >= 0) p.items.splice(i, 1);
+      p.queued.push({ text, images: imgs.length });
+      if (state.active === p.id) renderChat(p);
+      renderQueue(p);
+      updateComposer(p);
+    }
   } catch (e) {
-    p.running = false;
+    p.running = p.queued.length > 0;
     p.cur = null;
-    p.images = imgs.concat(p.images);
-    renderAttachments();
-    pushItem(p, { kind: "error", text: String(e.message || e) });
-    updateComposer(p);
-    renderPaneList();
+    const i = p.items.indexOf(item);
+    if (i >= 0) p.items.splice(i, 1);
+    if (state.active === p.id) renderChat(p);
+    restoreInput(p, text, imgs, e);
   }
 }
 
@@ -867,8 +1021,30 @@ let fsState = null;
 async function openPicker() {
   const err = $("picker-error");
   err.textContent = "";
+  $("picker-mkdir").hidden = true;
+  $("picker-new-name").value = "";
   $("picker").showModal();
   await loadFs("");
+}
+
+async function createPickerFolder() {
+  if (!fsState) return;
+  const err = $("picker-error");
+  err.textContent = "";
+  const nameIn = $("picker-new-name");
+  const name = nameIn.value.trim();
+  if (!name) {
+    err.textContent = "folder name is empty";
+    return;
+  }
+  try {
+    await api("/api/fs/mkdir", { path: fsState.path, name });
+    nameIn.value = "";
+    $("picker-mkdir").hidden = true;
+    await loadFs(fsState.path);
+  } catch (e) {
+    err.textContent = String(e.message || e);
+  }
 }
 
 async function loadFs(path) {
@@ -895,6 +1071,20 @@ async function loadFs(path) {
     if (fsState.parent) loadFs(fsState.parent);
   };
   $("picker-choose").onclick = choosePickerPath;
+  $("picker-new").onclick = () => {
+    $("picker-mkdir").hidden = false;
+    $("picker-new-name").focus();
+  };
+  $("picker-new-create").onclick = createPickerFolder;
+  $("picker-new-name").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      createPickerFolder();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      $("picker-mkdir").hidden = true;
+    }
+  };
   const list = $("picker-list");
   list.replaceChildren();
   if (!(fsState.dirs || []).length) {
@@ -932,7 +1122,7 @@ async function choosePickerPath() {
     state.order.push(p.id);
     renderPaneList();
     selectPane(p.id);
-    await openPane(p, true);
+    await openPane(p);
   } catch (e) {
     err.textContent = String(e.message || e);
   }
@@ -942,6 +1132,7 @@ async function choosePickerPath() {
 // Sessions dialog
 
 async function openSessionsDialog(p) {
+  p.prompted = true;
   const dlg = $("sessions");
   const list = $("sessions-list");
   const busy = p.running;
@@ -965,9 +1156,7 @@ async function openSessionsDialog(p) {
         try {
           await op(p, "resume", { id: s.id });
           dlg.close();
-          await reloadTranscript(p);
-          applyStatus(p, await op(p, "status"));
-          await refreshContext(p);
+          await syncPane(p);
         } catch (e) {
           pushItem(p, { kind: "error", text: String(e.message || e) });
         }
@@ -985,11 +1174,7 @@ async function openSessionsDialog(p) {
     try {
       await op(p, "clear");
       dlg.close();
-      p.items = [];
-      p.cur = null;
-      if (state.active === p.id) renderChat(p);
-      applyStatus(p, await op(p, "status"));
-      await refreshContext(p);
+      await syncPane(p);
     } catch (e) {
       pushItem(p, { kind: "error", text: String(e.message || e) });
     }
@@ -1003,24 +1188,27 @@ async function openSessionsDialog(p) {
 async function openSettingsDialog(p) {
   const dlg = $("settings");
   $("settings-error").textContent = "";
+  const st = p.status || {};
+  $("set-model").value = st.model || "";
+  $("set-reasoning").value = st.reasoning || "";
+  $("set-stream").checked = !!st.stream;
+  $("set-temperature").value = st.temperature !== undefined ? st.temperature : "";
+  $("set-endpoint").value = st.endpoint || "";
+  $("set-apikey").value = "";
+  $("set-apikey").placeholder = "loading\u2026";
+  // Open now: api_key and model_ids queue behind a running turn, so awaiting
+  // them first would freeze the dialog for minutes.
+  if (!dlg.open) dlg.showModal();
   try {
-    const st = await op(p, "status");
-    applyStatus(p, st);
-    $("set-model").value = st.model || "";
-    $("set-reasoning").value = st.reasoning || "";
-    $("set-stream").checked = !!st.stream;
-    $("set-temperature").value = st.temperature !== undefined ? st.temperature : "";
-    $("set-endpoint").value = st.endpoint || "";
     const key = await op(p, "api_key");
-    $("set-apikey").value = "";
-    $("set-apikey").placeholder = key.set ? `configured (${key.length} chars)` : "not set";
+    if (dlg.open) {
+      $("set-apikey").placeholder = key.set ? `configured (${key.length} chars)` : "not set";
+    }
     const ids = await op(p, "model_ids");
     fillModels(ids.models || []);
   } catch (e) {
-    $("settings-error").textContent = String(e.message || e);
+    if (dlg.open) $("settings-error").textContent = String(e.message || e);
   }
-  if (dlg.open) dlg.close();
-  dlg.showModal();
 }
 
 function fillModels(ids) {
@@ -1063,8 +1251,7 @@ async function applySettings(p) {
     const apikey = $("set-apikey").value;
     if (apikey) await op(p, "api_key", { set: apikey });
     $("settings").close();
-    applyStatus(p, await op(p, "status"));
-    await refreshContext(p);
+    await syncPane(p);
   } catch (e) {
     err.textContent = String(e.message || e);
   }
@@ -1101,7 +1288,11 @@ function wire() {
     e.target.value = "";
     await addImages(files);
   };
-  $("input").addEventListener("input", autoGrow);
+  $("input").addEventListener("input", () => {
+    autoGrow();
+    const p = activePane();
+    if (p) p.draft = $("input").value;
+  });
   $("input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -1186,7 +1377,7 @@ async function openDeepLink() {
     state.order.push(p.id);
     renderPaneList();
     selectPane(p.id);
-    await openPane(p, false);
+    await openPane(p);
   } catch (e) {
     showEmpty(true);
     $("empty").textContent = `cannot open link: ${e.message || e}`;
@@ -1219,7 +1410,7 @@ async function loadPanes() {
   if (state.order.length) {
     const p = state.panes.get(state.order[0]);
     selectPane(p.id);
-    await openPane(p, false);
+    await openPane(p);
   } else {
     showEmpty(true);
   }

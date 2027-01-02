@@ -42,6 +42,7 @@
       </header>
       <div id="chat" class="chat"></div>
       <footer id="composer">
+        <div id="queue" class="queue" hidden></div>
         <div id="attachments" class="attachments" hidden></div>
         <button id="btn-attach" title="Attach image">Attach</button>
         <input id="file" type="file" accept="image/*" multiple hidden>
@@ -58,7 +59,12 @@
   <input id="picker-path" class="crumbs" spellcheck="false" autocomplete="off" placeholder="absolute path">
   <div class="picker-actions">
     <button id="picker-up">Up</button>
+    <button id="picker-new">New folder</button>
     <button id="picker-choose" class="primary">Use this directory</button>
+  </div>
+  <div id="picker-mkdir" class="picker-actions" hidden>
+    <input id="picker-new-name" class="crumbs" spellcheck="false" autocomplete="off" placeholder="folder name">
+    <button id="picker-new-create" class="primary">Create</button>
   </div>
   <div id="picker-error" class="picker-error"></div>
   <ul id="picker-list" class="picker-list"></ul>
