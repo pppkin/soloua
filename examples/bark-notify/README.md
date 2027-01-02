@@ -1,8 +1,8 @@
 # bark-notify
 
 Turn-end Bark push notification plugin for Soloua.
-It notifies your phone when a turn ends and Soloua is waiting for
-your next input.
+It notifies your phone when a main-agent turn ends and Soloua is waiting for
+your next input. Subagent child turns are ignored.
 
 ## Build and install
 

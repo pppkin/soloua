@@ -4,8 +4,8 @@
 
   bark-notify for Soloua.
 
-  Sends a Bark push notification when a turn ends, so you know the agent is
-  waiting for your next input. Ported from the pi extension of the same name,
+  Sends a Bark push notification when a main-agent turn ends, so you know the
+  agent is waiting for your next input. Subagent turn_end hooks are ignored. Ported from the pi extension of the same name,
   reduced to the turn_end hook (Soloua has no ask_question tool).
 
   Build:
@@ -32,7 +32,7 @@
 
 const soloua_plugin_desc soloua_plugin = {
   SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc),
-  "bark-notify", "send a Bark push notification when a turn ends",
+  "bark-notify", "send a Bark push notification when a main-agent turn ends",
   0, 10000
 };
 
@@ -264,6 +264,14 @@ static const char *json_str(json_object *o, const char *key, const char *def) {
   return def;
 }
 
+static int json_flag(json_object *o, const char *key, int def) {
+  json_object *v = 0;
+  if(o && json_object_object_get_ex(o, key, &v) && v &&
+     json_object_get_type(v) == json_type_boolean)
+    return json_object_get_boolean(v) ? 1 : 0;
+  return def;
+}
+
 static double json_num(json_object *o, const char *key, double def) {
   json_object *v = 0;
   if(o && json_object_object_get_ex(o, key, &v) && v &&
@@ -367,6 +375,11 @@ int soloua_hook_turn_end(const soloua_api *api, const char *ctx_json) {
     return 0;
   }
   json_object *ctx = json_tokener_parse(ctx_json ? ctx_json : "{}");
+  if(json_flag(ctx, "subagent", 0)) {
+    if(ctx) json_object_put(ctx);
+    cfg_free(&cfg);
+    return 0;
+  }
   const char *status = json_str(ctx, "status", "ok");
   const char *reply = json_str(ctx, "reply", "");
   const char *cwd = json_str(ctx, "cwd", "");

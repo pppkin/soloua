@@ -2,9 +2,10 @@
 
 Turn-end Raemote push notification plugin for Soloua.
 
-It notifies your phone through the local Raemote webhook and makes the tap
-target open the `soloua` catalog app in Raemote at the active session, so
-unlocking the phone lands on the waiting conversation in `soloua-web`.
+It notifies your phone through the local Raemote webhook when a main-agent
+turn ends (subagent child turns are ignored) and makes the tap target open the
+`soloua` catalog app in Raemote at the active session, so unlocking the phone
+lands on the waiting conversation in `soloua-web`.
 
 ## Build and install
 

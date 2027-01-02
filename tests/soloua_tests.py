@@ -3781,6 +3781,20 @@ def test_bark_notify_example():
               "bark body is cleaned reply summary", str(payload))
         contains(payload.get("subtitle", ""), d_real,
                  "bark subtitle includes cwd", str(payload))
+    base_posts = len(posts)
+    srv_sub = Server([tool_call("subagent", {"prompt": "child"})] +
+                     [{"role": "assistant", "content": "child reply"},
+                      {"role": "assistant", "content": "parent final"}])
+    r_sub = run(None, args=["-p", "go"], server=srv_sub, workdir=d,
+                env={"SOLOUA_BARK_CONFIG": cfgpath,
+                     "SOLOUA_CONFIG": os.path.join(cfgdir, "config")})
+    srv_sub.close()
+    check(r_sub["rc"] == 0, "bark subagent run exits 0", r_sub)
+    check(len(posts) == base_posts + 1, "bark ignores subagent turn_end notifications",
+          str(posts))
+    if len(posts) > base_posts:
+        check(posts[-1][2].get("body") == "parent final",
+              "bark notifies only the parent turn end", str(posts[-1]))
     write_cfg(3600)
     srv2 = Server([{"role": "assistant", "content": "too quick"}])
     r2 = run(None, args=["-p", "go"], server=srv2, workdir=d,
@@ -3790,7 +3804,7 @@ def test_bark_notify_example():
     bark.shutdown()
     bark.server_close()
     check(r2["rc"] == 0, "bark filtered run exits 0", r2)
-    check(len(posts) == 1, "bark minRunSeconds skips quick turns", str(posts))
+    check(len(posts) == base_posts + 1, "bark minRunSeconds skips quick turns", str(posts))
 
 
 def test_raemote_notify_example():
@@ -3868,6 +3882,21 @@ def test_raemote_notify_example():
               "raemote notify title announces turn end", str(payload))
         check(payload.get("content") == "all done here read it",
               "raemote notify content is cleaned reply summary", str(payload))
+    base_posts = len(posts)
+    srv_sub = Server([tool_call("subagent", {"prompt": "child"})] +
+                     [{"role": "assistant", "content": "child reply"},
+                      {"role": "assistant", "content": "parent final"}])
+    r_sub = run(None, args=["-p", "go"], server=srv_sub, workdir=d,
+                env={"SOLOUA_RAEMOTE_CONFIG": raemote_cfg,
+                     "SOLOUA_RAEMOTE_NOTIFY_CONFIG": plugin_cfg,
+                     "SOLOUA_CONFIG": os.path.join(cfgdir, "config")})
+    srv_sub.close()
+    check(r_sub["rc"] == 0, "raemote notify subagent run exits 0", r_sub)
+    check(len(posts) == base_posts + 1,
+          "raemote notify ignores subagent turn_end notifications", str(posts))
+    if len(posts) > base_posts:
+        check(posts[-1][3].get("content") == "parent final",
+              "raemote notify notifies only the parent turn end", str(posts[-1]))
     write_cfg(3600)
     srv2 = Server([{"role": "assistant", "content": "too quick"}])
     r2 = run(None, args=["-p", "go"], server=srv2, workdir=d,
@@ -3878,7 +3907,8 @@ def test_raemote_notify_example():
     hook.shutdown()
     hook.server_close()
     check(r2["rc"] == 0, "raemote notify filtered run exits 0", r2)
-    check(len(posts) == 1, "raemote notify minRunSeconds skips quick turns", str(posts))
+    check(len(posts) == base_posts + 1, "raemote notify minRunSeconds skips quick turns",
+          str(posts))
 
 
 def test_tool_catalog_and_custom_edges():
