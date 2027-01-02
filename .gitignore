@@ -49,5 +49,9 @@ Thumbs.db
 SOLOUA_API_KEY
 SOLOUA_SYSPROMPT.local
 
-# Release tarballs.
+# Coverage and release tarballs.
+*.gcda
+*.gcno
+*.gcov
+/coverage/
 /soloua-*.tar.gz
