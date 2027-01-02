@@ -598,6 +598,17 @@ int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
     close_extra_fds(f[0], f[1]);
     close(f[0]);
     close(f[1]);
+    /* The command gets an empty stdin (never the engine's own input, which in
+       a web pane is the broker command pipe) and default signal dispositions
+       (the engine ignores SIGPIPE, and execve keeps ignored signals). */
+    int dn = open("/dev/null", O_RDONLY);
+    if(dn >= 0) {
+      dup2(dn, 0);
+      if(dn > 2) close(dn);
+    }
+    signal(SIGPIPE, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGQUIT, SIG_DFL);
     extern char **environ;
     char **envp = 0;
     if(environ) {

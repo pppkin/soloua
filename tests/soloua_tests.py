@@ -1269,6 +1269,19 @@ def test_tool_shell_scrubs_sensitive_env():
           and "hidden-token" not in out, "tool shell scrubs sensitive environment variables", repr(out))
 
 
+def test_tool_shell_child_io_and_signals():
+    # Commands get an empty stdin, never the engine's own input stream
+    r = run([tool_call("bash", {"command": "read x; echo rc=$? x=[$x]"}),
+             {"role": "assistant", "content": "done"}], input_text="secret-line\n")
+    res = last_tool(r)
+    check("rc=1 x=[]" in res, "tool shell stdin is /dev/null", repr(res))
+    # A command that reads stdin must not consume the engine's input
+    r = run([tool_call("bash", {"command": "cat; echo done"}), {"role": "assistant", "content": "done"}],
+            input_text="secret-line\n", timeout=10)
+    check(r["rc"] == 0 and "done" in last_tool(r) and "secret-line" not in last_tool(r),
+          "tool shell does not consume engine stdin", repr(last_tool(r)))
+
+
 def test_tool_call_display():
     srv = Server([
         tool_call("bash", {"command": "echo display-marker"}, "call_secret_id"),
@@ -4593,6 +4606,7 @@ def main():
         test_context_agents_and_custom_commands,
         test_usage_and_session_management,
         test_tool_shell_scrubs_sensitive_env,
+        test_tool_shell_child_io_and_signals,
         test_tool_call_display,
         test_verbose_and_minimal_modes,
         test_compact_status_resets_and_truncates,
