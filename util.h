@@ -165,6 +165,7 @@ char *find_git_root(const char *cwd);
 void strip_trailing_slashes(char *path);
 char *read_file_all(const char *path, size_t *len_out, int *err_out);
 int write_file_all(const char *path, const char *data, size_t len, int mkparents);
+int write_file_atomic(const char *path, const char *data, size_t len, int mkparents, mode_t mode);
 int path_exists(const char *path);
 int path_is_dir(const char *path);
 char *path_join(const char *a, const char *b);

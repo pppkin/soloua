@@ -291,7 +291,9 @@ static int custom_write_file(const char *path, json_object *arr, char **err_out)
     if(err_out) *err_out = xstrdup("cannot serialize custom tools");
     return 0;
   }
-  int ok = write_file_all(path, j, strlen(j), 1) == 0;
+  /* Atomic replace: a crash mid-write must not leave corrupt JSON. Concurrent
+     panes defining tools follow last-writer-wins. */
+  int ok = write_file_atomic(path, j, strlen(j), 1, 0) == 0;
   if(!ok && err_out) {
     int e = errno;
     BUF b; bg(&b);

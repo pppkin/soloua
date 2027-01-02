@@ -319,6 +319,34 @@ int write_file_all(const char *path, const char *data, size_t len, int mkparents
   return 0;
 }
 
+/* Writes through a temp file in the same directory and renames it into
+   place, so a crash or a concurrent reader never sees a partial file.
+   mode 0 keeps the process default permissions. */
+int write_file_atomic(const char *path, const char *data, size_t len, int mkparents, mode_t mode) {
+  if(!path) return -1;
+  BUF t; bg(&t);
+  bf(&t, "%s.tmp.%ld", path, (long)getpid());
+  if(write_file_all(t.p, data, len, mkparents) != 0) {
+    int e = errno;
+    remove(t.p);
+    bfree(&t);
+    errno = e;
+    return -1;
+  }
+  if(mode && chmod(t.p, mode) != 0) {
+    /* Permissions failed: still publish the data, the temp is private. */
+  }
+  if(rename(t.p, path) != 0) {
+    int e = errno;
+    remove(t.p);
+    bfree(&t);
+    errno = e;
+    return -1;
+  }
+  bfree(&t);
+  return 0;
+}
+
 int path_exists(const char *path) {
   struct stat st;
   return path && stat(path, &st) == 0;

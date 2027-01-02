@@ -29,14 +29,13 @@ static int session_has_conversation(json_object *o) {
   return 0;
 }
 
-/* Writes a session file through a temp file so a crash or a concurrent
-   reader never sees a truncated session. */
+/* Transcripts hold whatever the user pasted, so session files are private to
+   the user and written through a temp file (never a truncated session). */
+#define SESSION_FILE_MODE 0600
+#define SESSION_DIR_MODE 0700
+
 static void session_write(const char *path, const char *data, size_t len) {
-  BUF t; bg(&t);
-  bf(&t, "%s.tmp.%ld", path, (long)getpid());
-  if(write_file_all(t.p, data, len, 1) == 0) rename(t.p, path);
-  else remove(t.p);
-  bfree(&t);
+  if(write_file_atomic(path, data, len, 1, SESSION_FILE_MODE) != 0) return;
 }
 
 /* A session id names a file in .soloua_sessions and travels in a provider
@@ -56,6 +55,7 @@ static void session_save_file(const char *dir, const char *sid, const char *j) {
   if(!mp) return;
   sprintf(mp, "%s/%s.json", dir, sid);
   mkdir_p(dir);
+  chmod(dir, SESSION_DIR_MODE);
   session_write(mp, j, strlen(j));
   free(mp);
 }

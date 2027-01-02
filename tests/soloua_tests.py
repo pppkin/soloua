@@ -2526,6 +2526,33 @@ def test_codemode_errors_and_failures():
     contains(r["result"], "ls (ok)", "failure summary shows ok status")
 
 
+def test_private_session_files_and_atomic_writes():
+    srv = Server([
+        tool_call("define_tool", {"name": "t1", "description": "d", "code": "return 1"}),
+        {"role": "assistant", "content": "ok"},
+    ])
+    r = run(None, server=srv)
+    srv.close()
+    d = r["dir"]
+    sid = session(r).get("session_id")
+    sdir = os.path.join(d, ".soloua_sessions")
+    sf = os.path.join(sdir, sid + ".json")
+    check(os.path.isfile(sf), "session file saved", sf)
+    check(os.stat(sf).st_mode & 0o777 == 0o600, "session file is private", oct(os.stat(sf).st_mode))
+    check(os.stat(sdir).st_mode & 0o777 == 0o700, "session directory is private",
+          oct(os.stat(sdir).st_mode))
+    cur = os.path.join(d, ".soloua_sess.json")
+    check(os.stat(cur).st_mode & 0o777 == 0o600, "current session file is private",
+          oct(os.stat(cur).st_mode))
+    tj = os.path.join(d, ".soloua", "tools.json")
+    check(os.path.isfile(tj), "custom tool saved to project tools.json", tj)
+    with open(tj) as f:
+        names = [t.get("name") for t in json.load(f)]
+    check(names == ["t1"], "tools.json is valid JSON after the atomic write", str(names))
+    leftovers = [n for n in os.listdir(os.path.dirname(tj)) if ".tmp." in n]
+    check(not leftovers, "atomic write leaves no temp file behind", str(leftovers))
+
+
 def test_dynamic_tools():
     defn = {
         "name": "word_count",
@@ -4755,6 +4782,7 @@ def main():
         test_codemode_discovery,
         test_codemode_options_and_limits,
         test_codemode_errors_and_failures,
+        test_private_session_files_and_atomic_writes,
         test_dynamic_tools,
         test_malformed_and_dead_rounds,
         test_context_config_and_api,
