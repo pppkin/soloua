@@ -25,7 +25,7 @@ Options:
 | `--root DIR` | filesystem picker root (default `$HOME`) |
 | `--web-root DIR` | directory with `index.html`, `app.js`, `style.css` |
 | `--config FILE` | soloua config file passed to every engine worker |
-| `--token T` | access token (default: random 16 bytes, printed at startup) |
+| `--token T` | access token: 1-100 printable characters, no spaces (default: random 16 bytes, printed at startup) |
 | `--public-url URL` | reverse-proxy URL in front of the broker (repeatable), e.g. `https://me.example` |
 
 The broker prints the listen URL and the access token on separate lines; the

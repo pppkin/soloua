@@ -1356,6 +1356,16 @@ static void handle_global_events(CONN *c, const char *query) {
   }
 }
 
+/* Length-checked compare for the access token, without early exit. */
+static int token_eq(const char *a, const char *b) {
+  if(!a || !b) return 0;
+  size_t la = strlen(a), lb = strlen(b);
+  if(la != lb) return 0;
+  unsigned char diff = 0;
+  for(size_t i = 0; i < la; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
 static void handle_pane_action(CONN *c, const char *method, const char *id, const char *action,
                                const char *body, size_t len, const char *query,
                                const char *last_event_id) {
@@ -1602,10 +1612,10 @@ static void dispatch(CONN *c, const char *method, const char *target,
     return;
   }
   /* All API routes require the startup token: header or ?token= (for SSE). */
-  int authed = htoken && TOKEN && !strcmp(htoken, TOKEN);
+  int authed = token_eq(htoken, TOKEN);
   if(!authed && query[0]) {
     char qt[128];
-    if(query_param(query, "token", qt, sizeof qt) && TOKEN && !strcmp(qt, TOKEN)) authed = 1;
+    if(query_param(query, "token", qt, sizeof qt) && token_eq(qt, TOKEN)) authed = 1;
   }
   if(!authed) {
     conn_error(c, 401, "unauthorized");
@@ -2026,6 +2036,18 @@ int web_broker_main(int argc, char **argv) {
   }
   SELF_EXE = resolve_self(argv[0]);
   if(resolve_dirs(root, webroot) != 0) return 2;
+  if(token_arg && *token_arg) {
+    /* The token travels in a header and a query string, and the broker matches
+       it from fixed-size buffers: keep it short and printable. */
+    size_t tn = strlen(token_arg);
+    int bad = tn > 100;
+    for(const char *t = token_arg; !bad && *t; t++)
+      if((unsigned char)*t <= 0x20 || (unsigned char)*t >= 0x7f) bad = 1;
+    if(bad) {
+      fprintf(stderr, "soloua-web: --token must be 1-100 printable characters without spaces\n");
+      return 2;
+    }
+  }
   TOKEN = token_arg && *token_arg ? xstrdup(token_arg) : random_token();
   if(!TOKEN) return 2;
 

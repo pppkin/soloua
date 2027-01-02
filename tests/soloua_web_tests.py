@@ -441,6 +441,31 @@ def test_http_auth_fs_and_static():
         srv.close()
 
 
+def test_token_option_is_validated():
+    root = make_dir()
+    srv = RuleServer({})
+    try:
+        for bad, label in [("x" * 101, "too long"), ("bad token", "with a space"), ("a\x01b", "control char")]:
+            p = subprocess.run([WEB, "--port", "0", "--root", root, "--token", bad],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+            base.check(p.returncode == 2 and "--token" in p.stderr,
+                       f"token {label} is rejected", f"{p.returncode} {p.stderr!r}")
+        token = "ab" * 40  # 80 chars: long but inside the limit
+        web = Web(root, srv, args=["--token", token])
+        try:
+            base.check(web.token == token, "custom token is used", web.token)
+            st, _ = web.get("/api/info")
+            base.check(st == 200, "long token authorizes the header path", str(st))
+            st, _ = web.get(f"/api/info?token={token}", token=False)
+            base.check(st == 200, "long token authorizes the query path", str(st))
+            st, _ = web.get("/api/info", headers={"X-Soloua-Token": token + "z"}, token=False)
+            base.check(st == 401, "a wrong long token is unauthorized", str(st))
+        finally:
+            web.close()
+    finally:
+        srv.close()
+
+
 def test_public_url_for_reverse_proxy():
     root = make_dir({"ws/.git/HEAD": "ref: refs/heads/main\n"})
     srv = RuleServer({})
@@ -1810,6 +1835,7 @@ def main():
         test_http_auth_fs_and_static,
         test_compaction_event_and_state,
         test_compaction_in_busy_snapshot,
+        test_token_option_is_validated,
         test_public_url_for_reverse_proxy,
         test_public_url_wildcards,
         test_sse_keepalive,
