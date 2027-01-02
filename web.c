@@ -1926,7 +1926,6 @@ static int resolve_dirs(const char *root_arg, const char *web_arg) {
   const char *web = web_arg;
   if(!web || !*web) web = getenv("SOLOUA_WEB_ROOT");
   const char *cands[2] = { 0, 0 };
-  BUF a; bg(&a);
   char *exe_dir = strdup(SELF_EXE ? SELF_EXE : ".");
   if(exe_dir) {
     char *slash = strrchr(exe_dir, '/');
@@ -1948,7 +1947,6 @@ static int resolve_dirs(const char *root_arg, const char *web_arg) {
     if(realpath(c1, buf) && path_is_dir(buf)) WEB_ROOT = xstrdup(buf);
     else if(realpath(c2, buf) && path_is_dir(buf)) WEB_ROOT = xstrdup(buf);
   }
-  bfree(&a);
   free(c1);
   free(c2);
   if(!WEB_ROOT) {

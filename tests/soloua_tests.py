@@ -1810,6 +1810,18 @@ def test_command_table_consistency():
           "hidden command alias is not shown in greeting or help",
           f"{sorted(greet_names)} {sorted(help_names)}")
     contains(r["out"], "reasoning_effort = low", "hidden command alias still executes")
+    # skills.c reserves every CLI command name so a custom command file cannot
+    # shadow one; keep the two lists from drifting apart.
+    with open(os.path.join(REPO, "main.c")) as f:
+        main_src = f.read()
+    m = re.search(r"static const CMD CMDS\[\] = \{(.*?)\n\};", main_src, re.S)
+    cli_names = set(re.findall(r'\{\s*"([a-z_]+)"', m.group(1))) if m else set()
+    with open(os.path.join(REPO, "skills.c")) as f:
+        skills_src = f.read()
+    k = re.search(r"command_name_reserved\(const char \*name\) \{(.*?)\n\}", skills_src, re.S)
+    reserved = set(re.findall(r'"([a-z_]+)"', k.group(1))) if k else set()
+    check(bool(cli_names) and cli_names == reserved,
+          "skills reserve every CLI command name", str(sorted(cli_names ^ reserved)))
 
 
 def test_provider_errors_reported():
