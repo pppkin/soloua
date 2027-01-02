@@ -57,7 +57,7 @@ Malformed lines, invalid values, and unknown keys print a diagnostic to stderr a
 | `session_header` | `SOLOUA_SESSION_HEADER` | `x-opencode-session` | Header carrying the session UUID; an empty value disables it; must be a valid header name |
 | `context_window` | `SOLOUA_CONTEXT_WINDOW` | `auto` | Model context window in tokens; `k`/`m` suffixes supported. `auto` reads `/models` and falls back to `128000` |
 | `reserve_tokens` | `SOLOUA_RESERVE_TOKENS` | `16384` | Tokens reserved for the model reply when budgeting context compaction |
-| `cut_at` | `SOLOUA_CUT_AT` | `1.0` | Compaction trigger ratio; must satisfy `0 < cut_at <= 1` |
+| `cut_at` | `SOLOUA_CUT_AT` | `0.9` | Compaction trigger ratio; must satisfy `0 < cut_at <= 1` |
 | `shell` | `SOLOUA_SHELL` | automatic | Executable path used by the `bash` tool; validated as executable. If unset: `/bin/bash`, then `$SHELL`, then `/bin/sh` |
 | `no_color` | `NO_COLOR` | `false` | Boolean (`true/false/yes/no/on/off/1/0`). Any non-empty `NO_COLOR` variable forces color off |
 | `reasoning_color` | `SOLOUA_REASONING_COLOR` | `2` | ANSI 256-color index (`0..255`) for the compact reasoning status line; `2` is green. Ignored when color is disabled |

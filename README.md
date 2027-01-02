@@ -117,7 +117,7 @@ Settings are read from a line-oriented `key = value` file selected by `-c/--conf
 | `session_header` | `SOLOUA_SESSION_HEADER` | `x-opencode-session` |
 | `context_window` | `SOLOUA_CONTEXT_WINDOW` | `auto` (reads `/models`, fallback `128000`) |
 | `reserve_tokens` | `SOLOUA_RESERVE_TOKENS` | `16384` |
-| `cut_at` | `SOLOUA_CUT_AT` | `1.0` |
+| `cut_at` | `SOLOUA_CUT_AT` | `0.9` |
 | `shell` | `SOLOUA_SHELL` | automatic |
 | `no_color` | `NO_COLOR` | `false` |
 | `reasoning_color` | `SOLOUA_REASONING_COLOR` | `2` |
@@ -194,7 +194,7 @@ Implementation: [`plugin.c`](plugin.c) and [`soloua_plugin.h`](soloua_plugin.h);
 
 ## Tools and Codemode
 
-The model directly calls ten built-in tools (`read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`, `define_tool`, `codemode`, `subagent`) plus any custom and MCP tools; after a context cut, `recall` becomes available. Codemode scripts can call every tool except `codemode` and `subagent`. Tool definitions and execution are in [`tools.c`](tools.c).
+The model directly calls ten built-in tools (`read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`, `define_tool`, `codemode`, `subagent`) plus any custom and MCP tools; after a context cut, `recall` becomes available. Codemode scripts can call every tool except `codemode` and `subagent`. Tool definitions and execution are in [`tools.c`](tools.c). Reads, command output and provider responses have size caps (regular files only, 8 MiB of command output, 64 MiB per provider response) so a runaway source fails instead of exhausting memory.
 
 `subagent` runs one forked agent turn in a fresh context and pinned session, streams its progress as nested events (`"sub"` field), and returns the final reply plus `session: <id>`. Pass that id back as `session` to continue iterating; `model` and `tools` narrow the run (`tools` per call, never granting `subagent` itself). See [`docs/subagent.md`](docs/subagent.md); implementation in [`subagent.c`](subagent.c).
 
@@ -214,7 +214,7 @@ return {count = #lines, lines = lines}
 
 ## Sessions
 
-`.soloua_sess.json` in the working directory holds the current session: session ID, name, model parameters, full message history, token usage, compaction state, codemode store, and tool schema. Each session is mirrored to `.soloua_sessions/<session_id>.json` for `/resume` and `/fork`. Startup always begins a fresh session; `-r/--resume` or `/resume` restores one explicitly and prints the last user prompt and assistant response. The files contain the full conversation and may include secrets and are excluded by `.gitignore`; they must not be committed, and two Soloua processes should not run concurrently in the same directory.
+`.soloua_sess.json` in the working directory holds the current session: session ID, name, model parameters, full message history, token usage, compaction state, codemode store, and tool schema. Each session is mirrored to `.soloua_sessions/<session_id>.json` for `/resume` and `/fork`. Startup always begins a fresh session; `-r/--resume` or `/resume` restores one explicitly and prints the last user prompt and assistant response. The files contain the full conversation and may include secrets: they are created with owner-only permissions (0600, `.soloua_sessions` 0700) and are excluded by `.gitignore`; they must not be committed, and two Soloua CLI engines should not run concurrently in the same directory.
 
 ## Tests and Troubleshooting
 

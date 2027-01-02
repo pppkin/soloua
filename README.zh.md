@@ -114,7 +114,7 @@ Raemote 通知，点击通知会在 Raemote app 中打开该链接。
 | `session_header` | `SOLOUA_SESSION_HEADER` | `x-opencode-session` |
 | `context_window` | `SOLOUA_CONTEXT_WINDOW` | `auto`（读取 `/models`，回退 `128000`） |
 | `reserve_tokens` | `SOLOUA_RESERVE_TOKENS` | `16384` |
-| `cut_at` | `SOLOUA_CUT_AT` | `1.0` |
+| `cut_at` | `SOLOUA_CUT_AT` | `0.9` |
 | `shell` | `SOLOUA_SHELL` | 自动检测 |
 | `no_color` | `NO_COLOR` | `false` |
 | `reasoning_color` | `SOLOUA_REASONING_COLOR` | `2` |
@@ -191,7 +191,7 @@ cp bark-notify.so raemote-notify.so ~/.config/soloua/plugins/
 
 ## 工具与 Codemode
 
-模型可直接调用十个内置工具（`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`、`define_tool`、`codemode`、`subagent`）以及自定义工具与 MCP 工具；上下文 cut 之后 `recall` 可用。Codemode 脚本可调用除 `codemode` 和 `subagent` 之外的所有工具。工具定义与执行位于 [`tools.c`](tools.c)。
+模型可直接调用十个内置工具（`read`、`write`、`edit`、`find`、`grep`、`ls`、`bash`、`define_tool`、`codemode`、`subagent`）以及自定义工具与 MCP 工具；上下文 cut 之后 `recall` 可用。Codemode 脚本可调用除 `codemode` 和 `subagent` 之外的所有工具。工具定义与执行位于 [`tools.c`](tools.c)。读取文件、命令输出与 provider 响应都有大小上限（只读普通文件、命令输出 8 MiB、单次 provider 响应 64 MiB），失控的来源会直接失败而不是耗尽内存。
 
 `subagent` 在独立上下文与 pinned 会话中运行一次 fork 出的 agent turn，把进度作为嵌套事件（带 `"sub"` 字段）流回，并返回最终回复与 `session: <id>`。把该 id 作为 `session` 传回即可在同一子会话中继续迭代；`model` 与 `tools` 用于收窄本次运行（`tools` 仅在本次调用生效，且永远不能授予 `subagent` 自身）。详见 [`docs/subagent.md`](docs/subagent.md)；实现位于 [`subagent.c`](subagent.c)。
 
@@ -211,7 +211,7 @@ return {count = #lines, lines = lines}
 
 ## 会话
 
-工作目录中的 `.soloua_sess.json` 保存当前会话：会话 ID、名称、模型参数、完整消息历史、token 用量、压缩状态、codemode store 与工具 schema。每个会话同时镜像到 `.soloua_sessions/<session_id>.json`，供 `/resume` 与 `/fork` 使用。启动时总是开始新会话；`-r/--resume` 或 `/resume` 才会显式恢复旧会话，并打印最后一条用户提示与助手回复。这些文件包含完整对话，可能含有密钥，已被 `.gitignore` 排除；不应提交，也不应在同一目录并发运行两个 Soloua 进程。
+工作目录中的 `.soloua_sess.json` 保存当前会话：会话 ID、名称、模型参数、完整消息历史、token 用量、压缩状态、codemode store 与工具 schema。每个会话同时镜像到 `.soloua_sessions/<session_id>.json`，供 `/resume` 与 `/fork` 使用。启动时总是开始新会话；`-r/--resume` 或 `/resume` 才会显式恢复旧会话，并打印最后一条用户提示与助手回复。这些文件包含完整对话，可能含有密钥：它们以仅本人可读写的权限创建（文件 0600，`.soloua_sessions` 目录 0700）并被 `.gitignore` 排除；不应提交，也不应在同一目录并发运行两个 Soloua CLI 引擎。
 
 ## 测试与故障排查
 

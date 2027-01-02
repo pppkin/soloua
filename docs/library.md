@@ -179,6 +179,7 @@ lines, verbose blocks, truncation for display) belongs to the front end.
 | `clear` | | `ok` |
 | `resume` | `id`? | `sessions` array (rows carry `parent_session` for subagent sessions), or `resumed` |
 | `session_info` | | session_id, name, last_user, last_assistant |
+| `state` | | snapshot used by `soloua-web`: status, context, transcript |
 | `transcript` | | messages (role, content, reasoning, tool_calls, tool_call_id, images count; no system prompt, no image payloads), compaction (`first_kept_index`, `tokens_before`) when present |
 | `fork` | `name`? | session_id |
 | `export` | `path`? | ok, path |
@@ -190,7 +191,7 @@ lines, verbose blocks, truncation for display) belongs to the front end.
 | `plugins` | none, or `action` enable/disable + `name` | plugins array, or ok/name/enabled, or error |
 | `refresh` | `what`: all/tools/mcp/skills/plugins | counts per refreshed registry |
 | `compact` | | compacted |
-| `context` | | window, source, reserve_tokens, cut_at, estimated, band, room, compaction |
+| `context` | | window, source, reserve_tokens, cut_at, estimated, band, room, compaction (omitted when there is none) |
 | `models` | | models array (provider errors arrive as events) |
 | `model` | `set`? | model |
 | `reasoning` | `set`? | reasoning |
