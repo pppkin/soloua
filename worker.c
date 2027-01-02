@@ -37,21 +37,9 @@ static void on_term(int sig) {
   if(WCTX) soloua_cancel(WCTX);
 }
 
-static void write_all_fd(int fd, const char *p, size_t n) {
-  while(n) {
-    ssize_t w = write(fd, p, n);
-    if(w < 0) {
-      if(errno == EINTR) continue;
-      return;
-    }
-    p += w;
-    n -= (size_t)w;
-  }
-}
-
 static void write_line(const char *s) {
-  write_all_fd(1, s, strlen(s));
-  write_all_fd(1, "\n", 1);
+  write_all(1, s, strlen(s));
+  write_all(1, "\n", 1);
 }
 
 /* Events are already JSON objects; forward them verbatim. */

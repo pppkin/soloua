@@ -1083,64 +1083,6 @@ static int has_upper(const char *s) {
 }
 static int smart_icase(const char *pat) { return !has_upper(pat); }
 
-static int glob_match(const char *pat, const char *str, int icase) {
-  while(*pat) {
-    if(pat[0] == '*' && pat[1] == '*') {
-      while(*pat == '*') pat++;
-      if(*pat == '/') {
-        pat++;
-        if(glob_match(pat, str, icase)) return 1;
-        for(const char *p = str; *p; p++) {
-          if(*p == '/' && glob_match(pat, p + 1, icase)) return 1;
-        }
-        return 0;
-      }
-      if(!*pat) return 1;
-      for(const char *p = str;; p++) {
-        if(glob_match(pat, p, icase)) return 1;
-        if(!*p) break;
-      }
-      return 0;
-    } else if(pat[0] == '*') {
-      pat++;
-      for(const char *p = str;; p++) {
-        if(glob_match(pat, p, icase)) return 1;
-        if(!*p || *p == '/') break;
-      }
-      return 0;
-    } else if(pat[0] == '?') {
-      if(!*str || *str == '/') return 0;
-      pat++; str++;
-    } else if(pat[0] == '[') {
-      if(!*str || *str == '/') return 0;
-      const char *p = pat + 1;
-      int neg = 0;
-      if(*p == '!' || *p == '^') { neg = 1; p++; }
-      int matched = 0, first = 1;
-      while(*p && (*p != ']' || first)) {
-        first = 0;
-        unsigned char a = (unsigned char)*p++;
-        if(*p == '-' && p[1] && p[1] != ']') {
-          p++;
-          unsigned char b = (unsigned char)*p++;
-          unsigned char c = (unsigned char)*str;
-          if(icase) { if(tolower(c) >= tolower(a) && tolower(c) <= tolower(b)) matched = 1; }
-          else if(c >= a && c <= b) matched = 1;
-        } else {
-          if(icase ? tolower((unsigned char)*str) == tolower(a) : (unsigned char)*str == a) matched = 1;
-        }
-      }
-      if(*p == ']') p++;
-      if(matched == neg) return 0;
-      pat = p; str++;
-    } else {
-      char a = *pat++, b = *str++;
-      if(!b) return 0;
-      if(icase ? tolower((unsigned char)a) != tolower((unsigned char)b) : a != b) return 0;
-    }
-  }
-  return *str == 0;
-}
 static void ignore_load(IGNORE_STACK *st, const char *dir_full, const char *dir_rel) {
   char *gp = path_join(dir_full, ".gitignore");
   size_t len = 0; int e = 0;

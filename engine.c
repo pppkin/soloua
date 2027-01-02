@@ -21,17 +21,6 @@ soloua_ctx *SOLOUA_CUR = 0;
 
 void setstr(char **slot, const char *v) { free(*slot); *slot = xstrdup(v); }
 
-void oneline(char *dst, size_t n, const char *s, size_t max) {
-  size_t i = 0;
-  if(!n) return;
-  if(max >= n) max = n - 1;
-  for(; s && s[i] && i < max; i++) {
-    unsigned char c = (unsigned char)s[i];
-    dst[i] = (c < 0x20 || c == 0x7f) ? ' ' : s[i];
-  }
-  dst[i] = 0;
-}
-
 int parse_bool_value(const char *s, int *out) {
   if(!strcasecmp(s, "true") || !strcasecmp(s, "yes") || !strcasecmp(s, "on") || !strcmp(s, "1")) {
     *out = 1;

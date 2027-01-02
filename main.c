@@ -66,17 +66,6 @@ static int ci_hook(void) {
 }
 
 static void rtrim(char *s) { size_t n = strlen(s); while(n && isspace((unsigned char)s[n - 1])) s[--n] = 0; }
-static void oneline(char *dst, size_t n, const char *s, size_t max) {
-  size_t i = 0;
-  if(!n) return;
-  if(max >= n) max = n - 1;
-  for(; s && s[i] && i < max; i++) {
-    unsigned char c = (unsigned char)s[i];
-    dst[i] = (c < 0x20 || c == 0x7f) ? ' ' : s[i];
-  }
-  dst[i] = 0;
-}
-
 /* ------------------------------------------------------------------------- */
 /* Compact-mode live status: one line for consecutive tool uses and one for
    accumulated reasoning, redrawn in place on a terminal. */
@@ -350,14 +339,6 @@ static void status_free(void) {
 
 /* ------------------------------------------------------------------------- */
 /* Event rendering                                                           */
-
-static long long jll(json_object *o, const char *k) {
-  json_object *v = G(o, k);
-  if(!v) return 0;
-  if(json_object_get_type(v) == json_type_int) return (long long)json_object_get_int64(v);
-  if(json_object_get_type(v) == json_type_double) return (long long)json_object_get_double(v);
-  return 0;
-}
 
 static void print_tool_preview(const char *name, json_object *args) {
   char prev[300];

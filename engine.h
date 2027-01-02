@@ -75,7 +75,6 @@ enum {
 void emit_text(const char *type, const char *text);
 void emit_type(const char *type);
 json_object *ev_new(const char *type);
-void oneline(char *dst, size_t n, const char *s, size_t max);
 int parse_bool_value(const char *s, int *out);
 int parse_double_value(const char *s, double *out);
 void provider_error_msg(const char *method, const char *path, const char *msg, const char *body);
@@ -100,7 +99,6 @@ void ensure_session_id(int force);
 int export_session(const char *path);
 void fork_session(const char *name);
 void free_models(void);
-long long jll(json_object *o, const char *k);
 void record_usage(json_object *u);
 void refresh_models(void);
 void refresh_system_message(void);

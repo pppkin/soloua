@@ -351,14 +351,6 @@ void sync_globals_from_session(void) {
 /* ------------------------------------------------------------------------- */
 /* Session helpers: usage, defaults, resume, export                          */
 
-long long jll(json_object *o, const char *k) {
-  json_object *v = G(o, k);
-  if(!v) return 0;
-  if(json_object_get_type(v) == json_type_int) return (long long)json_object_get_int64(v);
-  if(json_object_get_type(v) == json_type_double) return (long long)json_object_get_double(v);
-  return 0;
-}
-
 void record_usage(json_object *u) {
   if(!SSN || !u || json_object_get_type(u) != json_type_object) return;
   json_object *us = G(SSN, "usage");

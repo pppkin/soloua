@@ -134,50 +134,11 @@ static const char *PUBLIC_ORIGIN[MAX_PUBLIC];
 static int N_PUBLIC;
 
 /* ------------------------------------------------------------------------- */
-/* Small local helpers (front ends only get inline helpers from util.h)      */
-
-static void fd_write_all(int fd, const char *p, size_t n) {
-  while(n) {
-    ssize_t w = write(fd, p, n);
-    if(w < 0) {
-      if(errno == EINTR) continue;
-      return;
-    }
-    p += w;
-    n -= (size_t)w;
-  }
-}
+/* Small local helpers: shared ones come inline from util.h                   */
 
 static void set_nonblock(int fd) {
   int fl = fcntl(fd, F_GETFL, 0);
   if(fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-}
-
-static char *join_path(const char *a, const char *b) {
-  BUF x; bg(&x);
-  bs(&x, a);
-  size_t n = strlen(a);
-  if(n && a[n - 1] != '/') bs(&x, "/");
-  bs(&x, b);
-  return x.p;
-}
-
-static int is_dir(const char *path) {
-  struct stat st;
-  return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-static char *read_file(const char *path, size_t *len_out) {
-  FILE *f = fopen(path, "rb");
-  if(!f) return 0;
-  BUF b; bg(&b);
-  char buf[16384];
-  size_t n;
-  while((n = fread(buf, 1, sizeof buf, f)) > 0) ba(&b, buf, n);
-  fclose(f);
-  if(!b.p) bg(&b);
-  if(len_out) *len_out = b.n;
-  return b.p;
 }
 
 static char *resolve_self(const char *argv0) {
@@ -875,7 +836,7 @@ static void handle_fs(CONN *c, const char *query) {
     conn_error(c, 404, "path not found");
     return;
   }
-  if(!is_dir(resolved)) {
+  if(!path_is_dir(resolved)) {
     conn_error(c, 400, "not a directory");
     return;
   }
@@ -900,18 +861,18 @@ static void handle_fs(CONN *c, const char *query) {
     struct dirent *e;
     while((e = readdir(d))) {
       if(!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-      char *full = join_path(resolved, e->d_name);
-      int ok = is_dir(full);
+      char *full = path_join(resolved, e->d_name);
+      int ok = path_is_dir(full);
       if(ok) {
         if(n == cap) {
           cap = cap ? cap * 2 : 32;
           rows = xrealloc(rows, cap * sizeof *rows);
         }
         rows[n].name = xstrdup(e->d_name);
-        char *g = join_path(full, ".git");
+        char *g = path_join(full, ".git");
         rows[n].git = access(g, F_OK) == 0;
         free(g);
-        char *s = join_path(full, ".soloua_sessions");
+        char *s = path_join(full, ".soloua_sessions");
         rows[n].sessions = access(s, F_OK) == 0;
         free(s);
         n++;
@@ -971,7 +932,7 @@ static void handle_fs_mkdir(CONN *c, const char *body, size_t len) {
     json_object_put(req);
     return;
   }
-  if(!is_dir(resolved)) {
+  if(!path_is_dir(resolved)) {
     conn_error(c, 400, "not a directory");
     json_object_put(req);
     return;
@@ -981,7 +942,7 @@ static void handle_fs_mkdir(CONN *c, const char *body, size_t len) {
     json_object_put(req);
     return;
   }
-  char *full = join_path(resolved, name);
+  char *full = path_join(resolved, name);
   if(strlen(full) >= PATH_MAX) {
     free(full);
     conn_error(c, 400, "path too long");
@@ -1007,22 +968,6 @@ static void handle_fs_mkdir(CONN *c, const char *body, size_t len) {
 /* ------------------------------------------------------------------------- */
 /* HTTP routing                                                              */
 
-/* Matches a whitelist entry where '*' stands for any run of characters, so a
-   proxy with a dynamic hostname can be named with a host wildcard. */
-static int glob_match(const char *pat, const char *s) {
-  for(; *pat; pat++, s++) {
-    if(*pat == '*') {
-      while(pat[1] == '*') pat++;
-      if(!pat[1]) return 1;
-      for(; *s; s++)
-        if(glob_match(pat + 1, s)) return 1;
-      return 0;
-    }
-    if(*s != *pat) return 0;
-  }
-  return *s == 0;
-}
-
 static int host_ok(const char *host) {
   if(!host) return 0;
   char want[64];
@@ -1031,7 +976,7 @@ static int host_ok(const char *host) {
   snprintf(want, sizeof want, "localhost:%d", PORT);
   if(!strcmp(host, want)) return 1;
   for(int i = 0; i < N_PUBLIC; i++)
-    if(glob_match(PUBLIC_HOST[i], host)) return 1;
+    if(glob_match(PUBLIC_HOST[i], host, 0)) return 1;
   return 0;
 }
 
@@ -1043,7 +988,7 @@ static int origin_ok(const char *origin) {
   snprintf(want, sizeof want, "http://localhost:%d", PORT);
   if(!strcmp(origin, want)) return 1;
   for(int i = 0; i < N_PUBLIC; i++)
-    if(glob_match(PUBLIC_ORIGIN[i], origin)) return 1;
+    if(glob_match(PUBLIC_ORIGIN[i], origin, 0)) return 1;
   return 0;
 }
 
@@ -1099,9 +1044,9 @@ static void serve_static(CONN *c, const char *path) {
     conn_error(c, 404, "not found");
     return;
   }
-  char *full = join_path(WEB_ROOT, file);
+  char *full = path_join(WEB_ROOT, file);
   size_t len = 0;
-  char *body = read_file(full, &len);
+  char *body = slurp_file(full, &len);
   free(full);
   if(!body) {
     conn_error(c, 404, "asset missing");
@@ -1159,7 +1104,7 @@ static void handle_pane_create(CONN *c, const char *body, size_t len) {
     json_object_put(req);
     return;
   }
-  if(!is_dir(resolved)) {
+  if(!path_is_dir(resolved)) {
     conn_error(c, 400, "not a directory");
     json_object_put(req);
     return;
@@ -1196,12 +1141,12 @@ static json_object *pane_transcript_snapshot(PANE *p) {
   A(out, "messages", arr);
   json_object *ssn = 0;
   if(p && p->session_id[0]) {
-    char *dir = join_path(p->workspace, ".soloua_sessions");
+    char *dir = path_join(p->workspace, ".soloua_sessions");
     BUF fp; bg(&fp);
     bf(&fp, "%s/%s.json", dir, p->session_id);
     free(dir);
     size_t len = 0;
-    char *raw = read_file(fp.p, &len);
+    char *raw = slurp_file(fp.p, &len);
     bfree(&fp);
     if(raw) {
       ssn = json_tokener_parse(raw);
@@ -1973,7 +1918,7 @@ static int resolve_dirs(const char *root_arg, const char *web_arg) {
     fprintf(stderr, "soloua-web: bad root %s\n", root);
     return -1;
   }
-  if(!is_dir(buf)) {
+  if(!path_is_dir(buf)) {
     fprintf(stderr, "soloua-web: root is not a directory: %s\n", buf);
     return -1;
   }
@@ -1991,17 +1936,17 @@ static int resolve_dirs(const char *root_arg, const char *web_arg) {
       exe_dir = xstrdup(".");
     }
   }
-  char *c1 = join_path(exe_dir ? exe_dir : ".", "web");
-  char *c2 = join_path(exe_dir ? exe_dir : ".", "../share/soloua/web");
+  char *c1 = path_join(exe_dir ? exe_dir : ".", "web");
+  char *c2 = path_join(exe_dir ? exe_dir : ".", "../share/soloua/web");
   free(exe_dir);
   cands[0] = web && *web ? web : c1;
   if(web && *web) {
-    if(realpath(cands[0], buf) && is_dir(buf)) {
+    if(realpath(cands[0], buf) && path_is_dir(buf)) {
       WEB_ROOT = xstrdup(buf);
     }
   } else {
-    if(realpath(c1, buf) && is_dir(buf)) WEB_ROOT = xstrdup(buf);
-    else if(realpath(c2, buf) && is_dir(buf)) WEB_ROOT = xstrdup(buf);
+    if(realpath(c1, buf) && path_is_dir(buf)) WEB_ROOT = xstrdup(buf);
+    else if(realpath(c2, buf) && path_is_dir(buf)) WEB_ROOT = xstrdup(buf);
   }
   bfree(&a);
   free(c1);
@@ -2090,13 +2035,13 @@ int web_broker_main(int argc, char **argv) {
   char line[256];
   snprintf(line, sizeof line, "soloua-web %s: listening on http://127.0.0.1:%d/\n",
            SOLOUA_VERSION, PORT);
-  fd_write_all(1, line, strlen(line));
+  write_all(1, line, strlen(line));
   snprintf(line, sizeof line, "soloua-web: access token: %s\n", TOKEN);
-  fd_write_all(1, line, strlen(line));
+  write_all(1, line, strlen(line));
   for(int i = 0; i < N_PUBLIC; i++) {
     snprintf(line, sizeof line, "soloua-web: public URL %s/\n",
              PUBLIC_ORIGIN[i]);
-    fd_write_all(1, line, strlen(line));
+    write_all(1, line, strlen(line));
   }
   loop(fd);
   close(fd);

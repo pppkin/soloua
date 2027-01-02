@@ -56,16 +56,6 @@ void close_extra_fds(int keep1, int keep2) {
     if(fcntl(fd, F_GETFD) != -1) close(fd);
   }
 }
-int write_all(int fd, const char *p, size_t n) {
-  while(n) {
-    ssize_t w = write(fd, p, n);
-    if(w > 0) { p += w; n -= (size_t)w; }
-    else if(w < 0 && errno == EINTR) continue;
-    else return -1;
-  }
-  return 0;
-}
-
 int env_name_sensitive(const char *entry) {
   const char *eq = strchr(entry, '=');
   size_t n = eq ? (size_t)(eq - entry) : strlen(entry);
@@ -256,47 +246,16 @@ int mkdir_p(const char *path) {
   return 0;
 }
 
-/* A regular file larger than this is refused: the tools and config readers
-   take whole files into memory, and devices like /dev/zero never end. */
-#define READ_FILE_MAX ((size_t)64 * 1024 * 1024)
-
 char *read_file_all(const char *path, size_t *len_out, int *err_out) {
-  if(len_out) *len_out = 0;
-  struct stat st;
-  if(!path || stat(path, &st) != 0) {
-    if(err_out) *err_out = errno;
+  errno = 0;
+  char *data = slurp_file(path, len_out);
+  if(!data) {
+    if(len_out) *len_out = 0;
+    if(err_out) *err_out = errno ? errno : EIO;
     return 0;
   }
-  if(!S_ISREG(st.st_mode)) {
-    if(err_out) *err_out = EINVAL;
-    return 0;
-  }
-  if(st.st_size > 0 && (size_t)st.st_size > READ_FILE_MAX) {
-    if(err_out) *err_out = EFBIG;
-    return 0;
-  }
-  FILE *f = fopen(path, "rb");
-  if(!f) { if(err_out) *err_out = errno; return 0; }
-  BUF b; bg(&b);
-  char tmp[65536];
-  for(;;) {
-    size_t r = fread(tmp, 1, sizeof tmp, f);
-    if(r == 0) break;
-    if(b.n + r > READ_FILE_MAX) {
-      fclose(f);
-      bfree(&b);
-      if(err_out) *err_out = EFBIG;
-      return 0;
-    }
-    ba(&b, tmp, r);
-  }
-  int e = ferror(f) ? (errno ? errno : EIO) : 0;
-  fclose(f);
-  if(e) { bfree(&b); if(err_out) *err_out = e; if(len_out) *len_out = 0; return 0; }
-  if(!b.p) { b.p = calloc(1, 1); b.c = 1; }
-  if(len_out) *len_out = b.n;
   if(err_out) *err_out = 0;
-  return b.p;
+  return data;
 }
 
 int write_file_all(const char *path, const char *data, size_t len, int mkparents) {
@@ -350,22 +309,6 @@ int write_file_atomic(const char *path, const char *data, size_t len, int mkpare
 int path_exists(const char *path) {
   struct stat st;
   return path && stat(path, &st) == 0;
-}
-int path_is_dir(const char *path) {
-  struct stat st;
-  return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
-}
-char *path_join(const char *a, const char *b) {
-  if(!a || !*a) return xstrdup(b ? b : "");
-  if(!b || !*b) return xstrdup(a);
-  if(*b == '/') return xstrdup(b);
-  size_t la = strlen(a);
-  int slash = a[la - 1] != '/';
-  BUF x; bg(&x);
-  bs(&x, a);
-  if(slash) ba(&x, "/", 1);
-  bs(&x, b);
-  return x.p;
 }
 char *path_dirname(const char *path) {
   if(!path) return xstrdup(".");
