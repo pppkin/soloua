@@ -671,17 +671,8 @@ static json_object *copy_message_without_images(json_object *m) {
   return out;
 }
 
-/* Tool messages stay text-only; queued images follow after the tool block as a
-   user message, matching pi's OpenAI-compatible image tool result handling. */
-static void flush_image_attachments(json_object *out, json_object **pending) {
-  if(!pending || !*pending) return;
-  json_object *imgs = *pending;
-  *pending = 0;
-  json_object *content = json_object_new_array();
-  json_object *tp = json_object_new_object();
-  A(tp, "type", S("text"));
-  A(tp, "text", S("Attached image(s) from tool result:"));
-  json_object_array_add(content, tp);
+/* Appends OpenAI-style image_url parts for a message's image attachments. */
+static void append_image_parts(json_object *content, json_object *imgs) {
   for(size_t i = 0; i < json_object_array_length(imgs); i++) {
     json_object *im = json_object_array_get_idx(imgs, (int)i);
     const char *mime = im ? GS(im, "mime_type") : 0;
@@ -697,6 +688,20 @@ static void flush_image_attachments(json_object *out, json_object **pending) {
     bfree(&u);
     json_object_array_add(content, part);
   }
+}
+
+/* Tool messages stay text-only; queued images follow after the tool block as a
+   user message, matching pi's OpenAI-compatible image tool result handling. */
+static void flush_image_attachments(json_object *out, json_object **pending) {
+  if(!pending || !*pending) return;
+  json_object *imgs = *pending;
+  *pending = 0;
+  json_object *content = json_object_new_array();
+  json_object *tp = json_object_new_object();
+  A(tp, "type", S("text"));
+  A(tp, "text", S("Attached image(s) from tool result:"));
+  json_object_array_add(content, tp);
+  append_image_parts(content, imgs);
   if(json_object_array_length(content) > 1) {
     json_object *um = json_object_new_object();
     A(um, "role", S("user"));
@@ -718,21 +723,7 @@ static json_object *user_message_with_images(json_object *m, json_object *imgs) 
     A(tp, "text", S(text));
     json_object_array_add(content, tp);
   }
-  for(size_t i = 0; i < json_object_array_length(imgs); i++) {
-    json_object *im = json_object_array_get_idx(imgs, (int)i);
-    const char *mime = im ? GS(im, "mime_type") : 0;
-    const char *data = im ? GS(im, "data") : 0;
-    if(!mime || !*mime || !data) continue;
-    BUF u; bg(&u);
-    bf(&u, "data:%s;base64,%s", mime, data);
-    json_object *part = json_object_new_object();
-    A(part, "type", S("image_url"));
-    json_object *iu = json_object_new_object();
-    A(iu, "url", S(u.p ? u.p : ""));
-    A(part, "image_url", iu);
-    bfree(&u);
-    json_object_array_add(content, part);
-  }
+  append_image_parts(content, imgs);
   A(out, "content", content);
   return out;
 }
