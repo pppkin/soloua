@@ -2531,6 +2531,31 @@ def test_codemode_options_and_limits():
     contains(r["result"], "not enough memory", "256MB memory limit enforced")
 
 
+def test_codemode_timeout_kills_nested_bash():
+    cmd = "sh -c 'echo $$ > nested.pid; sleep 30'"
+    code = ('-- @options: {"timeout_ms": 500}\n'
+            'local ok, e = pcall(function() return tools.bash({command="' + cmd + '"}) end)\n'
+            'return {ok=ok, e=tostring(e)}')
+    r = cm(code, timeout=30)
+    contains(r["result"], "Script timed out", "the sandbox times out")
+    pidfile = os.path.join(r["dir"], "nested.pid")
+    check(os.path.isfile(pidfile), "nested bash started before the timeout", r["dir"])
+    if not os.path.isfile(pidfile):
+        return
+    with open(pidfile) as f:
+        pid = int(f.read().strip())
+    gone = False
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            gone = True
+            break
+        time.sleep(0.05)
+    check(gone, "a timed-out sandbox kills the bash command it started", str(pid))
+
+
 def test_codemode_errors_and_failures():
     # syntax error
     r = cm("this is not lua")
@@ -4842,6 +4867,7 @@ def main():
         test_codemode_store,
         test_codemode_discovery,
         test_codemode_options_and_limits,
+        test_codemode_timeout_kills_nested_bash,
         test_codemode_errors_and_failures,
         test_private_session_files_and_atomic_writes,
         test_dynamic_tools,
