@@ -22,7 +22,9 @@ void __gcov_dump(void);
 #endif
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,7 +132,32 @@ static inline char *xstrdup(const char *s) {
   return p;
 }
 char *xstrndup(const char *s, size_t n);
-void close_extra_fds(int keep1, int keep2);
+/* Closes every fd >= 3 except keep1/keep2, for freshly forked children. */
+static inline void close_extra_fds(int keep1, int keep2) {
+  const char *preload = getenv("LD_PRELOAD");
+  int vg = preload && strstr(preload, "vgpreload");
+  DIR *d = opendir("/proc/self/fd");
+  if(d) {
+    int dfd = dirfd(d);
+    struct dirent *e;
+    while((e = readdir(d))) {
+      char *end = 0;
+      long fd = strtol(e->d_name, &end, 10);
+      /* Valgrind lists its reserved descriptors in /proc/self/fd. */
+      if(!end || *end || fd < 3 || fd >= (1L << 20) || fd == dfd ||
+         fd == keep1 || fd == keep2 || (vg && fd >= 2048)) continue;
+      close((int)fd);
+    }
+    closedir(d);
+    return;
+  }
+  long max = sysconf(_SC_OPEN_MAX);
+  if(max < 0 || max > 65536) max = 65536;
+  for(int fd = 3; fd < max; fd++) {
+    if(fd == keep1 || fd == keep2) continue;
+    if(fcntl(fd, F_GETFD) != -1) close(fd);
+  }
+}
 /* Writes everything or reports -1; inline so front ends share it. */
 static inline int write_all(int fd, const char *p, size_t n) {
   while(n) {

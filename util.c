@@ -31,31 +31,6 @@ char *xstrndup(const char *s, size_t n) {
   p[n] = 0;
   return p;
 }
-void close_extra_fds(int keep1, int keep2) {
-  const char *preload = getenv("LD_PRELOAD");
-  int vg = preload && strstr(preload, "vgpreload");
-  DIR *d = opendir("/proc/self/fd");
-  if(d) {
-    int dfd = dirfd(d);
-    struct dirent *e;
-    while((e = readdir(d))) {
-      char *end = 0;
-      long fd = strtol(e->d_name, &end, 10);
-      /* Valgrind lists its reserved descriptors in /proc/self/fd. */
-      if(!end || *end || fd < 3 || fd >= (1L << 20) || fd == dfd ||
-         fd == keep1 || fd == keep2 || (vg && fd >= 2048)) continue;
-      close((int)fd);
-    }
-    closedir(d);
-    return;
-  }
-  long max = sysconf(_SC_OPEN_MAX);
-  if(max < 0 || max > 65536) max = 65536;
-  for(int fd = 3; fd < max; fd++) {
-    if(fd == keep1 || fd == keep2) continue;
-    if(fcntl(fd, F_GETFD) != -1) close(fd);
-  }
-}
 int env_name_sensitive(const char *entry) {
   const char *eq = strchr(entry, '=');
   size_t n = eq ? (size_t)(eq - entry) : strlen(entry);

@@ -523,9 +523,7 @@ static PANE *pane_spawn(CONN *waiter, const char *workspace, const char *sid) {
     setpgid(0, 0);
     dup2(to_child[0], 0);
     dup2(from_child[1], 1);
-    long maxfd = sysconf(_SC_OPEN_MAX);
-    if(maxfd < 0 || maxfd > 1024) maxfd = 1024;
-    for(int fd = 3; fd < maxfd; fd++) close(fd);
+    close_extra_fds(-1, -1);
     char *argv[] = { SELF_EXE, (char *)"--engine-worker", (char *)workspace,
                      (char *)(sid ? sid : ""), CONFIG_FILE ? CONFIG_FILE : (char *)"", 0 };
     execv(SELF_EXE, argv);
