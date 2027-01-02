@@ -152,7 +152,7 @@ static int liner_read(LINER *l, BUF *out, double deadline, int check_in, int *st
     }
     if(pr == 0) {
       if(check_in && IN) { *status = LINER_INTERRUPTED; return -1; }
-      *status = 2;
+      *status = LINER_TIMEOUT;
       return -1;
     }
     if(pf.revents & (POLLERR | POLLNVAL)) { *status = LINER_ERROR; return -1; }
@@ -521,6 +521,9 @@ static int spawn_worker(const char *event, const char *path, pid_t *pid_out, int
   posix_spawn_file_actions_init(&fa);
   posix_spawn_file_actions_addclose(&fa, pfd);
   posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+  /* A plugin (or a library it loads) must not corrupt the IPC channel or the
+     front end's output by printing to stdout. */
+  posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
   pid_t pid = -1;
   int rc = posix_spawn(&pid, exe, &fa, 0, argv, environ);
   posix_spawn_file_actions_destroy(&fa);

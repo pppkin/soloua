@@ -321,6 +321,7 @@ void soloua_close(soloua_ctx *ctx) {
   SOLOUA_CUR = ctx;
   plugin_shutdown();
   mcp_shutdown();
+  tool_custom_unload();
   free_user_commands();
   free_skills();
   free_models();

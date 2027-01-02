@@ -339,6 +339,14 @@ static void custom_merge_file(json_object *arr, const char *path) {
   json_object_put(g);
 }
 
+/* Releases the merged custom tools; called when the engine closes. */
+void tool_custom_unload(void) {
+  if(CUSTOM_ACTIVE) {
+    json_object_put(CUSTOM_ACTIVE);
+    CUSTOM_ACTIVE = 0;
+  }
+}
+
 void tool_custom_load_layers(void) {
   json_object *old = CUSTOM_ACTIVE;
   CUSTOM_ACTIVE = json_object_new_array();
@@ -1038,6 +1046,10 @@ static void tool_edit(json_object *args, TOOLRES *res) {
   if(!edits) return;
   size_t n_edits = json_object_array_length(edits);
   EDIT_ITEM *items = calloc(n_edits, sizeof *items);
+  if(!items) {
+    terr(res, "edit: out of memory");
+    return;
+  }
   BUF norm; bg(&norm);
   char *raw = 0;
   int has_bom = 0, had_crlf = 0;

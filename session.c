@@ -34,8 +34,16 @@ static int session_has_conversation(json_object *o) {
 #define SESSION_FILE_MODE 0600
 #define SESSION_DIR_MODE 0700
 
-static void session_write(const char *path, const char *data, size_t len) {
-  if(write_file_atomic(path, data, len, 1, SESSION_FILE_MODE) != 0) return;
+static int session_write(const char *path, const char *data, size_t len) {
+  return write_file_atomic(path, data, len, 1, SESSION_FILE_MODE);
+}
+
+static void session_save_failed(const char *path, int err) {
+  char msg[512];
+  snprintf(msg, sizeof msg, "session save failed: %s: %s", path ? path : "?", strerror(err));
+  json_object *o = ev_new("notice");
+  A(o, "text", S(msg));
+  eng_emit(o);
 }
 
 /* A session id names a file in .soloua_sessions and travels in a provider
@@ -56,7 +64,7 @@ static void session_save_file(const char *dir, const char *sid, const char *j) {
   sprintf(mp, "%s/%s.json", dir, sid);
   mkdir_p(dir);
   chmod(dir, SESSION_DIR_MODE);
-  session_write(mp, j, strlen(j));
+  if(session_write(mp, j, strlen(j)) != 0) session_save_failed(mp, errno);
   free(mp);
 }
 
@@ -71,7 +79,7 @@ void session_save(void) {
     session_save_file(SDIR, sid, j);
     return;
   }
-  session_write(SF, j, strlen(j));
+  if(session_write(SF, j, strlen(j)) != 0) session_save_failed(SF, errno);
   if(session_has_conversation(SSN)) session_save_file(SDIR, sid, j);
 }
 

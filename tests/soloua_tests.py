@@ -1893,6 +1893,16 @@ def test_session_id_is_validated():
     check(bool(sid) and uuid_re.fullmatch(sid) is not None, "empty stored session_id is replaced", repr(sid))
 
 
+def test_session_save_failure_notice():
+    # A regular file where the session directory belongs makes saving fail.
+    d = make_workdir({".soloua_sessions": "not a directory\n"})
+    srv = Server([{"role": "assistant", "content": "ok"}])
+    r = run(None, args=["-p", "go"], server=srv, workdir=d)
+    srv.close()
+    contains(r["out"], "session save failed", "a failed session save is reported")
+    check(r["rc"] == 0, "a failed session save does not fail the turn", str(r["rc"]))
+
+
 def test_session_persistence_and_clear():
     # First process stores a value and sets a model.
     srv = Server([tool_call("codemode", {"code": 'store("k", {v=42}); return "saved"'}),
@@ -3386,6 +3396,35 @@ int soloua_hook_turn_end(const soloua_api *api, const char *ctx) {
 '''
 
 
+def test_plugin_worker_stdout_is_isolated():
+    d = make_workdir()
+    pdir = os.path.join(d, ".soloua", "plugins")
+    src = r"""#include "soloua_plugin.h"
+#include <stdio.h>
+const soloua_plugin_desc soloua_plugin = {
+  SOLOUA_PLUGIN_ABI, sizeof(soloua_plugin_desc),
+  "noisy", "prints to stdout", 0, 0
+};
+int soloua_hook_user_prompt(const soloua_api *api, const char *ctx) {
+  printf("PLUGIN_STDOUT_NOISE\n");
+  fflush(stdout);
+  if(strstr(ctx, "\"event\":\"user_prompt\""))
+    api->set_result(api->ctx, "{\"prompt\":\"go [noisy]\"}");
+  return 0;
+}
+"""
+    build_test_plugin(os.path.join(pdir, "noisy.so"), src.replace("#include <stdio.h>",
+                      "#include <stdio.h>\n#include <string.h>"))
+    srv = Server([{"role": "assistant", "content": "final"}])
+    r = run(None, args=["-p", "go"], server=srv, workdir=d)
+    srv.close()
+    check(r["rc"] == 0, "noisy plugin run exits 0", r)
+    check("PLUGIN_STDOUT_NOISE" not in r["out"] and "PLUGIN_STDOUT_NOISE" not in r["err"],
+          "plugin stdout does not reach the front end", r["out"][:200])
+    msgs = [m for m in r["requests"][0]["messages"] if m.get("role") == "user"]
+    contains(msgs[-1].get("content"), "go [noisy]", "plugin decision still applies")
+
+
 def test_plugins_hooks_and_abi():
     d = make_workdir({"note.txt": "note-content"})
     pdir = os.path.join(d, ".soloua", "plugins")
@@ -4774,6 +4813,7 @@ def main():
         test_status_line_width_and_control_chars,
         test_status_colors_and_config,
         test_skills_discovery_and_invocation,
+        test_plugin_worker_stdout_is_isolated,
         test_plugins_hooks_and_abi,
         test_plugin_discovery_override,
         test_plugin_failures_and_timeout,
@@ -4787,6 +4827,7 @@ def main():
         test_command_table_consistency,
         test_provider_errors_reported,
         test_session_id_is_validated,
+        test_session_save_failure_notice,
         test_session_persistence_and_clear,
         test_basic_tools_direct,
         test_read_edges,

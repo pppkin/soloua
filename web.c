@@ -1868,7 +1868,10 @@ static void loop(int listen_fd) {
             break;
           }
           set_nonblock(fd);
-          conn_new(fd);
+          if(!conn_new(fd)) {
+            close(fd);
+            break;
+          }
           nc++;
         }
       } else if(kind[i] == 1) {

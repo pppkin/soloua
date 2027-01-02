@@ -202,7 +202,7 @@ static json_object *lua2json(L2J *st, int idx) {
   idx = absidx(L, idx);
   int type = lua_type(L, idx);
   switch(type) {
-    case LUA_TNIL: return json_object_new_null();
+    case LUA_TNIL: l2j_err(st, "cannot serialize nil"); return NULL;
     case LUA_TBOOLEAN: return json_object_new_boolean(lua_toboolean(L, idx));
     case LUA_TNUMBER: {
       double d = (double)lua_tonumber(L, idx);
