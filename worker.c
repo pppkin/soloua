@@ -21,9 +21,19 @@
 #include <unistd.h>
 
 static soloua_ctx *WCTX;
+static volatile sig_atomic_t WQUIT;
 
 static void on_cancel(int sig) {
   (void)sig;
+  if(WCTX) soloua_cancel(WCTX);
+}
+
+/* Broker shutdown: stop the running turn (its tools kill their own child
+   process groups) so the main loop can exit and soloua_close can stop MCP
+   servers and plugin workers. */
+static void on_term(int sig) {
+  (void)sig;
+  WQUIT = 1;
   if(WCTX) soloua_cancel(WCTX);
 }
 
@@ -92,7 +102,12 @@ int web_worker_main(int argc, char **argv) {
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = on_cancel;
   sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART; /* an idle cancel must not break the read loop */
   sigaction(SIGUSR1, &sa, 0);
+  sa.sa_handler = on_term;
+  sa.sa_flags = 0; /* let getline return EINTR so the loop sees WQUIT */
+  sigaction(SIGTERM, &sa, 0);
+  sigaction(SIGINT, &sa, 0);
   /* Tools and shell commands work in the process cwd. */
   if(chdir(ws) != 0) {
     BUF b; bg(&b);
@@ -125,8 +140,15 @@ int web_worker_main(int argc, char **argv) {
   char *line = 0;
   size_t cap = 0;
   ssize_t n;
-  while((n = getline(&line, &cap, stdin)) > 0) {
-    if(n && line[n - 1] == '\n') line[n - 1] = 0;
+  while(!WQUIT) {
+    errno = 0;
+    n = getline(&line, &cap, stdin);
+    if(n <= 0) {
+      if(WQUIT) break;
+      if(errno == EINTR) { clearerr(stdin); continue; }
+      break;
+    }
+    if(line[n - 1] == '\n') line[n - 1] = 0;
     if(!*line) continue;
     json_object *o = json_tokener_parse(line);
     if(!o || json_object_get_type(o) != json_type_object) {
@@ -170,7 +192,8 @@ int web_worker_main(int argc, char **argv) {
     json_object_put(o);
   }
   free(line);
-  soloua_close(WCTX);
-  WCTX = 0;
+  soloua_ctx *ctx = WCTX;
+  WCTX = 0; /* a signal during close must not reach a freed context */
+  soloua_close(ctx);
   return 0;
 }

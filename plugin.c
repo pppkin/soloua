@@ -541,14 +541,14 @@ static void wait_worker(pid_t pid, double deadline) {
   double min_until = now_mono() + 0.1;
   double until = deadline > 0 && deadline > min_until ? deadline : min_until;
   for(;;) {
-    pid_t w = waitpid(pid, &st, WNOHANG);
+    pid_t w = waitpid_nointr(pid, &st, WNOHANG);
     if(w == pid || w < 0) return;
     if(now_mono() >= until || IN) break;
     struct timespec ts = { 0, 1000000L };
     nanosleep(&ts, 0);
   }
   kill(pid, SIGKILL);
-  waitpid(pid, &st, 0);
+  waitpid_nointr(pid, &st, 0);
 }
 
 static void kill_worker(pid_t pid, int fd) {
@@ -556,7 +556,7 @@ static void kill_worker(pid_t pid, int fd) {
   if(pid > 0) {
     kill(pid, SIGKILL);
     int st = 0;
-    waitpid(pid, &st, 0);
+    waitpid_nointr(pid, &st, 0);
   }
 }
 

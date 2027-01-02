@@ -230,7 +230,7 @@ static json_object *hq_to(const char *m, const char *p, const char *body, int ti
   n = http_read(f[0], &buf, dl, &st);
   close(f[0]);
   if(st == READ_INTERRUPTED || st == READ_TIMEOUT || IN) kill(k, SIGKILL);
-  waitpid(k, 0, 0);
+  waitpid_nointr(k, 0, 0);
   r = n > 0 && buf ? json_tokener_parse(buf) : 0;
   free(buf);
   if(!r || json_object_get_type(r) != json_type_object) {
@@ -563,7 +563,7 @@ json_object *hq_chat(const char *body, int *live) {
   if(IN) st = 1;
   close(f[0]);
   if(st == 1 || IN) kill(k, SIGKILL);
-  waitpid(k, 0, 0);
+  waitpid_nointr(k, 0, 0);
   bfree(&pend);
   if(hstate == HDR_SSE) {
     if(!st && eof) {

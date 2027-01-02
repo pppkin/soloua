@@ -1498,9 +1498,12 @@ static void sandbox_session(SB_RESULT *sb, pid_t pid, int to_child, int from_chi
     json_object_put(msg);
   }
   bfree(&inbuf);
-  if(!done_received) kill(pid, SIGKILL);
+  if(!done_received) {
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+  }
   int ws = 0;
-  waitpid(pid, &ws, 0);
+  waitpid_nointr(pid, &ws, 0);
   close(to_child);
   close(from_child);
   sb->wall = now_mono() - started;

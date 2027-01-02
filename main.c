@@ -53,6 +53,13 @@ static struct {
 #define OF "\e[0m"
 
 static void onint(int s) { (void)s; STOP = 1; if(CAS) soloua_cancel(CAS); }
+/* Clear the signal-visible global before freeing: a signal during close must
+   not reach a freed context. */
+static void close_engine(void) {
+  soloua_ctx *c = CAS;
+  CAS = 0;
+  soloua_close(c);
+}
 static int ci_hook(void) {
   if(STOP) { rl_replace_line("", 1); rl_redisplay(); }
   return 0;
@@ -1633,7 +1640,7 @@ int main(int argc, char **argv) {
   if(cli.config_cmd) {
     print_config_text(cli.config_cmd);
     json_object_put(st);
-    soloua_close(CAS);
+    close_engine();
     return 0;
   }
   const char *cfgdir = GS(st, "config_dir");
@@ -1654,7 +1661,7 @@ int main(int argc, char **argv) {
     else fprintf(stderr, "soloua: failed to resume session: %s\n",
                  (sess_file && *sess_file) ? sess_file : ".soloua_sess.json");
     json_object_put(st);
-    soloua_close(CAS);
+    close_engine();
     return 1;
   }
   char *task = xstrdup(cli.prompt ? cli.prompt : "");
@@ -1683,7 +1690,7 @@ int main(int argc, char **argv) {
     rc = dispatch(task);
     free(task);
     status_free();
-    soloua_close(CAS);
+    close_engine();
     return rc;
   }
   free(task);
@@ -1697,7 +1704,7 @@ int main(int argc, char **argv) {
   free_names(&GS_NAMES, &NGS_NAMES);
   free_names(&MODEL_IDS, &NMODEL_IDS);
   free_names(&SESSION_IDS, &NSESSION_IDS);
-  soloua_close(CAS);
+  close_engine();
   return 0;
 }
 

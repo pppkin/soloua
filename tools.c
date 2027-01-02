@@ -638,7 +638,7 @@ int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
     if(outcome) *outcome = SHELL_INTERRUPTED;
     *rc = 130;
     kill(-k, SIGKILL);
-    waitpid(k, 0, 0);
+    waitpid_nointr(k, 0, 0);
   } else if(st == READ_TIMEOUT) {
     if(outcome) *outcome = SHELL_TIMED_OUT;
     *rc = 124;
@@ -646,10 +646,10 @@ int tool_run_shell(const char *cmd, double timeout_secs, char **out, int *rc,
     kill(-k, SIGTERM);
     nanosleep(&ts, 0);
     kill(-k, SIGKILL);
-    waitpid(k, 0, 0);
+    waitpid_nointr(k, 0, 0);
   } else {
     int ws = 0;
-    if(waitpid(k, &ws, 0) < 0) *rc = 1;
+    if(waitpid_nointr(k, &ws, 0) < 0) *rc = 1;
     else if(WIFEXITED(ws)) *rc = WEXITSTATUS(ws);
     else if(WIFSIGNALED(ws)) *rc = 128 + WTERMSIG(ws);
     else *rc = 1;

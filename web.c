@@ -578,6 +578,9 @@ static PANE *pane_spawn(CONN *waiter, const char *workspace, const char *sid) {
   if(!p) {
     close(to_child[1]);
     close(from_child[0]);
+    kill(-pid, SIGTERM);
+    kill(pid, SIGTERM);
+    waitpid_nointr(pid, 0, 0);
     return 0;
   }
   snprintf(p->id, sizeof p->id, "p%d", NEXT_PANE++);
@@ -770,7 +773,8 @@ static void pane_flush(PANE *p) {
 static void pane_free(PANE *p) {
   if(p->to_child >= 0) close(p->to_child);
   if(p->from_child >= 0) close(p->from_child);
-  if(pane_alive(p)) kill(-p->pid, SIGTERM);
+  /* Also reached after pane_died(): the worker may still be running a tool. */
+  if(p->pid > 0) kill(-p->pid, SIGTERM);
   for(CONN *k = CONNS; k; k = k->next)
     if(k->sse && k->pane == p) {
       k->pane = 0;
@@ -1437,7 +1441,7 @@ static void handle_pane_action(CONN *c, const char *method, const char *id, cons
     return;
   }
   if(!strcmp(action, "cancel")) {
-    if(pane_alive(p)) kill(p->pid, SIGUSR1);
+    if(pane_alive(p) && p->busy && p->cur && p->cur->send) kill(p->pid, SIGUSR1);
     conn_json(c, 200, "{\"ok\":true}");
     return;
   }
@@ -1894,8 +1898,13 @@ static void loop(int listen_fd) {
         free(c);
       } else pp = &c->next;
     }
-    int st;
-    while(waitpid(-1, &st, WNOHANG) > 0) {}
+    for(;;) {
+      int st;
+      pid_t w = waitpid_nointr(-1, &st, WNOHANG);
+      if(w <= 0) break;
+      for(PANE *p = PANES; p; p = p->next)
+        if(p->pid == w) p->pid = 0; /* reaped: never signal this pid again */
+    }
   }
 }
 
@@ -2069,7 +2078,7 @@ int web_broker_main(int argc, char **argv) {
 
   while(PANES) pane_kill(PANES, "server stopped");
   int st;
-  while(waitpid(-1, &st, 0) > 0) {}
+  while(waitpid_nointr(-1, &st, 0) > 0) {}
   while(CONNS) conn_close(CONNS);
   free(SELF_EXE);
   free(ROOT_DIR);

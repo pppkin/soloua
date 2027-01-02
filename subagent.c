@@ -255,7 +255,7 @@ static void sa_parent_loop(SA_RESULT *r, pid_t pid, int fd, double deadline, dou
     kill(pid, SIGKILL);
   }
   int ws = 0;
-  waitpid(pid, &ws, 0);
+  waitpid_nointr(pid, &ws, 0);
   close(fd);
   r->wall = now_mono() - started;
 }

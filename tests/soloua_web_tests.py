@@ -791,6 +791,112 @@ def worker_children(pid):
         return None
 
 
+def test_cancel_idle_pane_stays_alive():
+    ws = make_dir()
+    root = os.path.dirname(ws)
+    srv = RuleServer({})
+    web = Web(root, srv)
+    try:
+        st, created = web.create(ws)
+        p = created["id"]
+        for _ in range(3):
+            st, res = web.post(f"/api/panes/{p}/cancel", {})
+        base.check(st == 200 and res.get("ok") is True, "idle cancel accepted", str(res))
+        kids = worker_children(web.proc.pid)
+        if kids:
+            # A stray cancel signal must not break the worker's idle read loop
+            os.kill(kids[0], signal.SIGUSR1)
+            time.sleep(0.2)
+        st, status = web.op(p, "status")
+        base.check(st == 200 and status.get("workspace") == os.path.realpath(ws),
+                   "idle cancel keeps the pane alive", str(status))
+        st, sent = web.send(p, "hello")
+        base.check(st == 200, "pane still accepts turns after an idle cancel", str(sent))
+    finally:
+        web.close()
+        srv.close()
+
+
+def test_pane_close_kills_running_children():
+    ws = make_dir()
+    root = os.path.dirname(ws)
+    srv = RuleServer({"long": [base.tool_call("bash", {"command": "sleep 60"}, "b1"),
+                                {"role": "assistant", "content": "done"}]})
+    web = Web(root, srv)
+    try:
+        st, created = web.create(ws)
+        p = created["id"]
+        web.send(p, "long")
+        bash_pid = None
+        deadline = time.time() + 10
+        while time.time() < deadline and not bash_pid:
+            kids = worker_children(web.proc.pid)
+            for kid in kids or []:
+                grandkids = worker_children(kid) or []
+                if grandkids:
+                    bash_pid = grandkids[0]
+                    break
+            if not bash_pid:
+                time.sleep(0.05)
+        base.check(bash_pid is not None, "bash tool child is running")
+        if bash_pid is None:
+            return
+        st, closed = web.post(f"/api/panes/{p}/close", {})
+        base.check(st == 200, "pane close accepted", str(closed))
+        gone = False
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.kill(bash_pid, 0)
+            except ProcessLookupError:
+                gone = True
+                break
+            time.sleep(0.05)
+        base.check(gone, "closing the pane kills the running bash child", str(bash_pid))
+    finally:
+        web.close()
+        srv.close()
+
+
+def test_pane_close_stops_mcp_servers():
+    script = 'import json\nimport sys\nfor line in sys.stdin:\n    line = line.strip()\n    if not line:\n        continue\n    try:\n        msg = json.loads(line)\n    except Exception:\n        continue\n    if "id" not in msg:\n        continue\n    m = msg.get("method")\n    if m == "initialize":\n        r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "idle", "version": "0.1"}}\n    elif m == "tools/list":\n        r = {"tools": []}\n    else:\n        r = {}\n    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}), flush=True)\n'
+    ws = make_dir({
+        "mcp_idle.py": script,
+        ".mcp.json": json.dumps({"mcpServers": {"idle": {"command": "python3", "args": ["mcp_idle.py"]}}}),
+    })
+    root = os.path.dirname(ws)
+    srv = RuleServer({})
+    web = Web(root, srv)
+    try:
+        st, created = web.create(ws)
+        p = created["id"]
+        mcp_pid = None
+        deadline = time.time() + 10
+        while time.time() < deadline and not mcp_pid:
+            for kid in worker_children(web.proc.pid) or []:
+                for grandkid in worker_children(kid) or []:
+                    mcp_pid = grandkid
+            if not mcp_pid:
+                time.sleep(0.05)
+        base.check(mcp_pid is not None, "pane spawns its MCP stdio server")
+        if mcp_pid is None:
+            return
+        web.post(f"/api/panes/{p}/close", {})
+        gone = False
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.kill(mcp_pid, 0)
+            except ProcessLookupError:
+                gone = True
+                break
+            time.sleep(0.05)
+        base.check(gone, "closing the pane stops the MCP server", str(mcp_pid))
+    finally:
+        web.close()
+        srv.close()
+
+
 def test_dead_pane_request_fails_fast():
     ws = make_dir()
     root = os.path.dirname(ws)
@@ -1683,6 +1789,9 @@ def main():
         test_resume_new_and_attach_pane,
         test_parallel_panes,
         test_cancel_running_turn,
+        test_cancel_idle_pane_stays_alive,
+        test_pane_close_kills_running_children,
+        test_pane_close_stops_mcp_servers,
         test_transcript_during_running_turn,
         test_dead_pane_request_fails_fast,
         test_pane_ops_used_by_ui,

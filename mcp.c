@@ -500,13 +500,13 @@ static void stop_server(MSRV *s) {
   kill(s->pid, SIGTERM);
   int st = 0;
   for(int i = 0; i < 20; i++) {
-    if(waitpid(s->pid, &st, WNOHANG) == s->pid) { s->pid = 0; return; }
+    if(waitpid_nointr(s->pid, &st, WNOHANG) == s->pid) { s->pid = 0; return; }
     struct timespec ts = { 0, 10000000 };
     nanosleep(&ts, 0);
   }
   kill(-s->pid, SIGKILL);
   kill(s->pid, SIGKILL);
-  waitpid(s->pid, &st, 0);
+  waitpid_nointr(s->pid, &st, 0);
   s->pid = 0;
 }
 

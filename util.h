@@ -21,12 +21,15 @@ void __gcov_dump(void);
 #define COV_DUMP() ((void)0)
 #endif
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
 #include <signal.h>
 #include <time.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <json-c/json.h>
 
 /* Compact JSON helpers. A steals v, as json_object_object_add does. */
@@ -126,6 +129,14 @@ static inline char *xstrdup(const char *s) {
 char *xstrndup(const char *s, size_t n);
 void close_extra_fds(int keep1, int keep2);
 int write_all(int fd, const char *p, size_t n);
+/* waitpid that retries on EINTR: a cancel signal must not lose a child. */
+static inline pid_t waitpid_nointr(pid_t pid, int *status, int options) {
+  for(;;) {
+    pid_t w = waitpid(pid, status, options);
+    if(w < 0 && errno == EINTR) continue;
+    return w;
+  }
+}
 int is_json_number(json_object *v);
 void normalize_name(const char *s, char *out, size_t n);
 /* read_fd_until() outcome. EOF and I/O errors both finish with READ_OK. */
